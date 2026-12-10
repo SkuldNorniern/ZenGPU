@@ -1,6 +1,6 @@
 //! ZSL kernels for small ops that sit between bigger kernels: packing to f16, gated linear units and
-//! summing the slices of a split reduction. Each thread takes four neighbouring elements; launch
-//! `ceil(n / 4)` threads in workgroups of 256.
+//! summing the slices of a split reduction. Each thread takes eight neighbouring elements; launch
+//! `ceil(n / 8)` threads in workgroups of 256.
 
 use zengpu_shader::{ZslShader, zsl};
 
@@ -9,11 +9,17 @@ pub const TO_F16: ZslShader = zsl!(
     push P { n: u32 }
     @workgroup_size(256)
     kernel to_f16(x: device buffer<f32>, y: device mut buffer<f16>, p: P, id: global_id) {
-        let i0 = id.x * 4u
-        for e in 0..4 {
-            let i = i0 + e
-            if i < p.n {
-                y[i] = x[i]
+        let i0 = id.x * 8u
+        if i0 + 8u <= p.n {
+            for e in 0..8 {
+                y[i0 + e] = x[i0 + e]
+            }
+        } else {
+            for e in 0..8 {
+                let i = i0 + e
+                if i < p.n {
+                    y[i] = x[i]
+                }
             }
         }
     }
@@ -24,18 +30,25 @@ pub const GLU_F16: ZslShader = zsl!(
     push P { n: u32, gelu: u32 }
     @workgroup_size(256)
     kernel glu_f16(gate: device buffer<f32>, up: device buffer<f32>, y: device mut buffer<f16>, p: P, id: global_id) {
-        let i0 = id.x * 4u
-        for e in 0..4 {
-            let i = i0 + e
-            if i < p.n {
-                let g = gate[i]
-                let a: f32 = 0.0
-                if p.gelu == 0u {
-                    a = g / (1.0 + exp(0.0 - g))
-                } else {
-                    a = 0.5 * g * (1.0 + tanh(0.7978845608 * (g + 0.044715 * g * g * g)))
+        let i0 = id.x * 8u
+        let full = i0 + 8u <= p.n
+        if p.gelu == 0u {
+            for e in 0..8 {
+                let i = i0 + e
+                if full || i < p.n {
+                    let g = gate[i]
+                    let a = g / (1.0 + fast_exp(0.0 - g))
+                    y[i] = a * up[i]
                 }
-                y[i] = a * up[i]
+            }
+        } else {
+            for e in 0..8 {
+                let i = i0 + e
+                if full || i < p.n {
+                    let g = gate[i]
+                    let a = 0.5 * g * (1.0 + tanh(0.7978845608 * (g + 0.044715 * g * g * g)))
+                    y[i] = a * up[i]
+                }
             }
         }
     }
@@ -46,8 +59,8 @@ pub const SUM_SLICES: ZslShader = zsl!(
     push P { n: u32, parts: u32 }
     @workgroup_size(256)
     kernel sum_slices(y: device mut buffer<f32>, part: device buffer<f32>, p: P, id: global_id) {
-        let i0 = id.x * 4u
-        for e in 0..4 {
+        let i0 = id.x * 8u
+        for e in 0..8 {
             let i = i0 + e
             if i < p.n {
                 let s = y[i]
@@ -65,8 +78,8 @@ pub const SUM_SLICES_F16: ZslShader = zsl!(
     push P { n: u32, parts: u32 }
     @workgroup_size(256)
     kernel sum_slices_f16(y: device mut buffer<f32>, part: device buffer<f32>, half: device mut buffer<f16>, p: P, id: global_id) {
-        let i0 = id.x * 4u
-        for e in 0..4 {
+        let i0 = id.x * 8u
+        for e in 0..8 {
             let i = i0 + e
             if i < p.n {
                 let s = y[i]
@@ -164,7 +177,7 @@ mod tests {
                 images: &[],
                 scalars,
             },
-            [(N as u32).div_ceil(4 * 256), 1, 1],
+            [(N as u32).div_ceil(8 * 256), 1, 1],
         )
         .unwrap();
     }
