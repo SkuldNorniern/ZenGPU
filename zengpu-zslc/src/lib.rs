@@ -335,7 +335,7 @@ int main() {{
     if (hipMalloc(&dsrc, src.size()*sizeof(unsigned short)) != hipSuccess ||
         hipMalloc(&dout, out.size()*sizeof(unsigned short)) != hipSuccess) return 2;
     hipMemcpy(dsrc, src.data(), src.size()*sizeof(unsigned short), hipMemcpyHostToDevice);
-    zsl_kernel<<<dim3((N+63)/64), dim3(64)>>>(dsrc, dout);
+    zsl_copy_bf16<<<dim3((N+63)/64), dim3(64)>>>(dsrc, dout);
     if (hipDeviceSynchronize() != hipSuccess) return 3;
     hipMemcpy(out.data(), dout, out.size()*sizeof(unsigned short), hipMemcpyDeviceToHost);
     unsigned mismatches = 0;
@@ -437,7 +437,7 @@ int main() {{
     if (hipMalloc(&dsrc, src.size()*sizeof(unsigned short)) != hipSuccess ||
         hipMalloc(&dout, out.size()*sizeof(unsigned short)) != hipSuccess) return 2;
     hipMemcpy(dsrc, src.data(), src.size()*sizeof(unsigned short), hipMemcpyHostToDevice);
-    zsl_kernel<<<dim3((N+63)/64), dim3(64)>>>(dsrc, dout);
+    zsl_copy_f16<<<dim3((N+63)/64), dim3(64)>>>(dsrc, dout);
     if (hipDeviceSynchronize() != hipSuccess) return 3;
     hipMemcpy(out.data(), dout, out.size()*sizeof(unsigned short), hipMemcpyDeviceToHost);
     unsigned mismatches = 0;
@@ -1743,6 +1743,262 @@ int main() {{
         spirv::lower_compute(&module).expect("SPIR-V");
     }
 
+    /// Builds `harness` with hipcc and runs it. `None` when hipcc is absent; panics on failure.
+    fn hip_proof(tag: &str, harness: &str) -> Option<String> {
+        let rocm = var("ROCM_PATH").unwrap_or_else(|_| "/opt/rocm".into());
+        let hipcc = Path::new(&rocm).join("bin/hipcc");
+        if !hipcc.exists() {
+            eprintln!("skipping HIP {tag} proof: {} not found", hipcc.display());
+            return None;
+        }
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let src_path = temp_dir().join(format!("zsl_{tag}_{}_{n}.hip", id()));
+        let exe_path = temp_dir().join(format!("zsl_{tag}_{}_{n}", id()));
+        write(&src_path, harness).expect("write HIP proof source");
+        let compile = Command::new(&hipcc)
+            .arg("-O2")
+            .arg(&src_path)
+            .arg("-o")
+            .arg(&exe_path)
+            .output()
+            .expect("run hipcc");
+        let _ = remove_file(&src_path);
+        assert!(
+            compile.status.success(),
+            "HIP {tag} compilation failed:\n{}",
+            String::from_utf8_lossy(&compile.stderr)
+        );
+        let run = Command::new(&exe_path).output().expect("run HIP proof");
+        let _ = remove_file(&exe_path);
+        let stdout = String::from_utf8_lossy(&run.stdout).into_owned();
+        assert!(
+            run.status.success(),
+            "HIP {tag} failed: {stdout}\n{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        eprintln!("HIP {tag}: {}", stdout.trim());
+        Some(stdout)
+    }
+
+    #[test]
+    fn byte_perm_hip_matches_reference_when_gpu_present() {
+        let module = parse_compute(
+            r#"
+            @workgroup_size(64)
+            kernel perm(x: device buffer<u32>, y: device buffer<u32>, z: device buffer<u32>, o: device mut buffer<u32>, id: global_id) {
+                o[id.x] = byte_perm(x[id.x], y[id.x], z[id.x])
+            }
+        "#,
+        )
+        .expect("parse byte_perm");
+        let shader = hip::lower_compute(&module).expect("lower byte_perm to HIP");
+        assert!(shader.source.contains("__builtin_amdgcn_perm"));
+        let harness = format!(
+            r#"
+#include <hip/hip_runtime.h>
+#include <cstdio>
+#include <vector>
+{}
+static unsigned ref_perm(unsigned a, unsigned b, unsigned sel) {{
+    unsigned r = 0;
+    for (unsigned i = 0; i < 4; ++i) {{
+        unsigned k = (sel >> (4 * i)) & 7u;
+        unsigned w = k < 4u ? a : b;
+        r |= ((w >> (8 * (k & 3u))) & 0xffu) << (8 * i);
+    }}
+    return r;
+}}
+int main() {{
+    int count = 0;
+    if (hipGetDeviceCount(&count) != hipSuccess || count == 0) {{ std::puts("SKIP_NO_HIP_GPU"); return 0; }}
+    const unsigned N = 1u << 17;
+    std::vector<unsigned> x(N), y(N), z(N), o(N, 0);
+    unsigned s = 0x9e3779b9u;
+    auto next = [&]() {{ s ^= s << 13; s ^= s >> 17; s ^= s << 5; return s; }};
+    for (unsigned i = 0; i < N; ++i) {{
+        x[i] = next();
+        y[i] = next();
+        unsigned nib = i & 0xffffu;
+        z[i] = i < 0x10000u ? nib | (next() & 0xffff0000u) : next();
+    }}
+    unsigned *dx, *dy, *dz, *dout;
+    hipMalloc(&dx, N * 4); hipMalloc(&dy, N * 4); hipMalloc(&dz, N * 4); hipMalloc(&dout, N * 4);
+    hipMemcpy(dx, x.data(), N * 4, hipMemcpyHostToDevice);
+    hipMemcpy(dy, y.data(), N * 4, hipMemcpyHostToDevice);
+    hipMemcpy(dz, z.data(), N * 4, hipMemcpyHostToDevice);
+    zsl_perm<<<dim3(N / 64), dim3(64)>>>(dx, dy, dz, dout);
+    if (hipDeviceSynchronize() != hipSuccess) return 3;
+    hipMemcpy(o.data(), dout, N * 4, hipMemcpyDeviceToHost);
+    unsigned bad = 0;
+    for (unsigned i = 0; i < N; ++i) bad += o[i] != ref_perm(x[i], y[i], z[i]);
+    std::printf("BYTE_PERM mismatches=%u\n", bad);
+    return bad == 0 ? 0 : 4;
+}}
+"#,
+            shader.source
+        );
+        hip_proof("byte_perm", &harness);
+    }
+
+    const PRIVATE_ARRAY: &str = r#"
+        push P { n: u32 }
+        @workgroup_size(64)
+        kernel slots(src: device buffer<f32>, idx: device buffer<u32>, out: device mut buffer<f32>, cnt: device mut buffer<i32>, p: P, id: global_id) {
+            let acc: array<f32, 8>
+            let hits: array<i32, 8>
+            let i = id.x
+            if i < p.n {
+                for k in 0..16 {
+                    let s = idx[i * 16 + k] % 8
+                    acc[s] = acc[s] + src[i * 16 + k]
+                    hits[s] = hits[s] + 1
+                }
+                for s in 0..8 {
+                    out[i * 8 + s] = acc[s] * f32(s + 1)
+                    cnt[i * 8 + s] = hits[s]
+                }
+            }
+        }
+    "#;
+
+    #[test]
+    fn private_arrays_lower_everywhere_and_reject_misuse() {
+        let module = parse_compute(PRIVATE_ARRAY).expect("parse private arrays");
+        let hip_source = hip::lower_compute(&module).expect("HIP").source;
+        let cuda_source = cuda::lower_compute(&module).expect("CUDA").source;
+        let msl_source = msl::lower_compute(&module).expect("MSL").source;
+        for source in [&hip_source, &cuda_source, &msl_source] {
+            assert!(source.contains("float acc[8] = {};"), "{source}");
+            assert!(source.contains("int hits[8] = {};"), "{source}");
+        }
+        validate(&spirv::lower_compute(&module).expect("SPIR-V"));
+        for (body, what) in [
+            ("let a: array<f32, 4>\n o[0] = a", "bare array"),
+            ("let a: array<f32, 4> = 0.0", "initializer"),
+            ("let a: array<f16, 4>", "element type"),
+            ("let a: array<f32, 0>", "zero length"),
+            ("let a: array<f32, 4>\n a[0] = 1u", "element mismatch"),
+            ("let a: array<f32, 4>\n o[0] = a[i32(1u)]", "signed index"),
+        ] {
+            let src =
+                format!("@workgroup_size(1)\nkernel k(o: device mut buffer<f32>) {{ {body} }}");
+            assert!(parse_compute(&src).is_err(), "{what} must not parse");
+        }
+    }
+
+    #[test]
+    fn private_array_hip_matches_reference_when_gpu_present() {
+        let module = parse_compute(PRIVATE_ARRAY).expect("parse private arrays");
+        let shader = hip::lower_compute(&module).expect("lower private arrays to HIP");
+        let harness = format!(
+            r#"
+#include <hip/hip_runtime.h>
+#include <cstdio>
+#include <vector>
+{}
+int main() {{
+    int count = 0;
+    if (hipGetDeviceCount(&count) != hipSuccess || count == 0) {{ std::puts("SKIP_NO_HIP_GPU"); return 0; }}
+    const unsigned N = 4096;
+    std::vector<float> src(N * 16), out(N * 8, -1.0f), ref(N * 8, 0.0f);
+    std::vector<unsigned> idx(N * 16);
+    std::vector<int> cnt(N * 8, -1), refc(N * 8, 0);
+    unsigned s = 12345u;
+    for (unsigned j = 0; j < N * 16; ++j) {{
+        s = s * 1664525u + 1013904223u;
+        idx[j] = s >> 8;
+        src[j] = (float)((s >> 4) % 1000u) * 0.125f;
+    }}
+    for (unsigned i = 0; i < N; ++i) {{
+        float acc[8] = {{}};
+        for (unsigned k = 0; k < 16; ++k) {{
+            unsigned b = idx[i * 16 + k] % 8u;
+            acc[b] = acc[b] + src[i * 16 + k];
+            refc[i * 8 + b] += 1;
+        }}
+        for (unsigned b = 0; b < 8; ++b) ref[i * 8 + b] = acc[b] * (float)(b + 1);
+    }}
+    float *dsrc, *dout; unsigned *didx; int *dcnt;
+    hipMalloc(&dsrc, src.size() * 4); hipMalloc(&didx, idx.size() * 4);
+    hipMalloc(&dout, out.size() * 4); hipMalloc(&dcnt, cnt.size() * 4);
+    hipMemcpy(dsrc, src.data(), src.size() * 4, hipMemcpyHostToDevice);
+    hipMemcpy(didx, idx.data(), idx.size() * 4, hipMemcpyHostToDevice);
+    zsl_slots<<<dim3(N / 64), dim3(64)>>>(dsrc, didx, dout, dcnt, N);
+    if (hipDeviceSynchronize() != hipSuccess) return 3;
+    hipMemcpy(out.data(), dout, out.size() * 4, hipMemcpyDeviceToHost);
+    hipMemcpy(cnt.data(), dcnt, cnt.size() * 4, hipMemcpyDeviceToHost);
+    unsigned bad = 0;
+    for (unsigned j = 0; j < N * 8; ++j) bad += out[j] != ref[j] || cnt[j] != refc[j];
+    std::printf("PRIVATE_ARRAY mismatches=%u\n", bad);
+    return bad == 0 ? 0 : 4;
+}}
+"#,
+            shader.source
+        );
+        hip_proof("private_array", &harness);
+    }
+
+    #[test]
+    fn load_u32_at_hip_matches_reference_when_gpu_present() {
+        let module = parse_compute(
+            r#"
+            push P { n: u32 }
+            @workgroup_size(64)
+            kernel unaligned(bytes: device buffer<u8>, words: device buffer<u32>, ob: device mut buffer<u32>, ow: device mut buffer<u32>, p: P, id: global_id) {
+                let i = id.x
+                if i < p.n {
+                    ob[i] = load_u32_at(bytes, i)
+                    ow[i] = load_u32_at(words, i * 3)
+                }
+            }
+        "#,
+        )
+        .expect("parse load_u32_at");
+        assert!(spirv::lower_compute(&module).is_err());
+        assert!(msl::lower_compute(&module).is_err());
+        let cuda_source = cuda::lower_compute(&module).expect("CUDA").source;
+        assert!(cuda_source.contains("zsl_load_u32_at((const unsigned int*)(bytes), i)"));
+        let shader = hip::lower_compute(&module).expect("lower load_u32_at to HIP");
+        let harness = format!(
+            r#"
+#include <hip/hip_runtime.h>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+{}
+int main() {{
+    int count = 0;
+    if (hipGetDeviceCount(&count) != hipSuccess || count == 0) {{ std::puts("SKIP_NO_HIP_GPU"); return 0; }}
+    const unsigned N = 4093, BYTES = N + 3, WORDS = (3 * N + 3 + 3) / 4;
+    std::vector<unsigned char> bytes((BYTES + 3) & ~3u);
+    std::vector<unsigned> words(WORDS), ob(N), ow(N);
+    for (unsigned j = 0; j < bytes.size(); ++j) bytes[j] = (unsigned char)(j * 131u + 7u);
+    for (unsigned j = 0; j < WORDS; ++j) words[j] = j * 2654435761u;
+    unsigned char *db; unsigned *dw, *dob, *dow;
+    hipMalloc(&db, bytes.size()); hipMalloc(&dw, WORDS * 4); hipMalloc(&dob, N * 4); hipMalloc(&dow, N * 4);
+    hipMemcpy(db, bytes.data(), bytes.size(), hipMemcpyHostToDevice);
+    hipMemcpy(dw, words.data(), WORDS * 4, hipMemcpyHostToDevice);
+    zsl_unaligned<<<dim3((N + 63) / 64), dim3(64)>>>(db, dw, dob, dow, N);
+    if (hipDeviceSynchronize() != hipSuccess) return 3;
+    hipMemcpy(ob.data(), dob, N * 4, hipMemcpyDeviceToHost);
+    hipMemcpy(ow.data(), dow, N * 4, hipMemcpyDeviceToHost);
+    unsigned bad = 0;
+    for (unsigned i = 0; i < N; ++i) {{
+        unsigned rb, rw;
+        std::memcpy(&rb, bytes.data() + i, 4);
+        std::memcpy(&rw, (const unsigned char*)words.data() + 3 * i, 4);
+        bad += ob[i] != rb || ow[i] != rw;
+    }}
+    std::printf("LOAD_U32_AT mismatches=%u\n", bad);
+    return bad == 0 ? 0 : 4;
+}}
+"#,
+            shader.source
+        );
+        hip_proof("load_u32_at", &harness);
+    }
+
     const PACKED: &str = r#"
         @workgroup_size(64)
         kernel packed(x: device buffer<u32>, y: device buffer<u32>, z: device buffer<u32>, f: device buffer<f32>, o1: device mut buffer<u32>, o2: device mut buffer<u32>, o3: device mut buffer<u32>, o4: device mut buffer<u32>, o5: device mut buffer<u32>, o6: device mut buffer<u32>, o7: device mut buffer<u32>, o8: device mut buffer<u32>, of: device mut buffer<f32>, id: global_id) {
@@ -1776,6 +2032,7 @@ int main() {{
         assert!(hip_source.contains("zsl_byte_perm("));
         assert!(cuda_source.contains("__hfma2("));
         assert!(cuda_source.contains("__funnelshift_r("));
+        assert!(cuda_source.contains("__byte_perm(a, b, sel & 0x7777u)"));
         assert!(msl_source.contains("as_type<ushort2>"));
         assert!(msl_source.contains("zsl_byte_perm("));
         spirv::lower_compute(&module).expect("lower packed ops to SPIR-V");
@@ -1825,7 +2082,7 @@ int main() {{
     if (hipMalloc(&dsize, N*sizeof(unsigned)) != hipSuccess ||
         hipMalloc(&did, N*sizeof(unsigned)) != hipSuccess ||
         hipMalloc(&dlane, N*sizeof(unsigned)) != hipSuccess) return 2;
-    zsl_kernel<<<dim3(N/WG), dim3(WG)>>>(dsize, did, dlane);
+    zsl_query<<<dim3(N/WG), dim3(WG)>>>(dsize, did, dlane);
     if (hipDeviceSynchronize() != hipSuccess) return 3;
     hipMemcpy(size.data(), dsize, N*sizeof(unsigned), hipMemcpyDeviceToHost);
     hipMemcpy(id.data(), did, N*sizeof(unsigned), hipMemcpyDeviceToHost);
@@ -1903,7 +2160,7 @@ int main() {{
     unsigned *dany = nullptr, *dall = nullptr;
     if (hipMalloc(&dany, N*sizeof(unsigned)) != hipSuccess ||
         hipMalloc(&dall, N*sizeof(unsigned)) != hipSuccess) return 2;
-    zsl_kernel<<<dim3(GROUPS), dim3(WG)>>>(dany, dall, GROUPS);
+    zsl_vote<<<dim3(GROUPS), dim3(WG)>>>(dany, dall, GROUPS);
     if (hipDeviceSynchronize() != hipSuccess) return 3;
     hipMemcpy(any.data(), dany, N*sizeof(unsigned), hipMemcpyDeviceToHost);
     hipMemcpy(all.data(), dall, N*sizeof(unsigned), hipMemcpyDeviceToHost);
@@ -1988,7 +2245,7 @@ int main() {{
         hipMalloc(&d_scan_exclusive, N*sizeof(unsigned)) != hipSuccess ||
         hipMalloc(&d_reduce_min, N*sizeof(unsigned)) != hipSuccess ||
         hipMalloc(&d_reduce_max, N*sizeof(unsigned)) != hipSuccess) return 2;
-    zsl_kernel<<<dim3(GROUPS), dim3(WG)>>>(
+    zsl_subgroup_arithmetic_proof<<<dim3(GROUPS), dim3(WG)>>>(
         d_reduce_add, d_scan_inclusive, d_scan_exclusive, d_reduce_min, d_reduce_max);
     if (hipDeviceSynchronize() != hipSuccess) return 3;
     hipMemcpy(reduce_add.data(), d_reduce_add, N*sizeof(unsigned), hipMemcpyDeviceToHost);
@@ -2091,7 +2348,7 @@ int main() {{
     if (hipMalloc(&d_add, N*sizeof(float)) != hipSuccess ||
         hipMalloc(&d_min, N*sizeof(float)) != hipSuccess ||
         hipMalloc(&d_max, N*sizeof(float)) != hipSuccess) return 2;
-    zsl_kernel<<<dim3(GROUPS), dim3(WG)>>>(d_add, d_min, d_max);
+    zsl_workgroup_reduce_proof<<<dim3(GROUPS), dim3(WG)>>>(d_add, d_min, d_max);
     if (hipDeviceSynchronize() != hipSuccess) return 3;
     hipMemcpy(add.data(), d_add, N*sizeof(float), hipMemcpyDeviceToHost);
     hipMemcpy(min.data(), d_min, N*sizeof(float), hipMemcpyDeviceToHost);
@@ -2212,7 +2469,7 @@ int main() {{
     hipMemcpy(da, a.data(), a.size()*sizeof(float), hipMemcpyHostToDevice);
     hipMemcpy(db, b.data(), b.size()*sizeof(float), hipMemcpyHostToDevice);
     hipMemcpy(dc, c.data(), c.size()*sizeof(float), hipMemcpyHostToDevice);
-    zsl_kernel<<<dim3((N+63)/64), dim3(64)>>>(da, db, dc, dout);
+    zsl_fma3<<<dim3((N+63)/64), dim3(64)>>>(da, db, dc, dout);
     if (hipDeviceSynchronize() != hipSuccess) return 3;
     hipMemcpy(out.data(), dout, out.size()*sizeof(float), hipMemcpyDeviceToHost);
     unsigned mismatches = 0;
@@ -2387,7 +2644,7 @@ int main() {{
     hipMemcpy(didx, idx.data(), idx.size()*sizeof(float), hipMemcpyHostToDevice);
     hipMemcpy(dval, val.data(), val.size()*sizeof(float), hipMemcpyHostToDevice);
     hipMemset(dout, 0, out.size()*sizeof(float));
-    zsl_kernel<<<dim3((N+255)/256), dim3(256)>>>(didx, dval, dout, N);
+    zsl_scatter_add<<<dim3((N+255)/256), dim3(256)>>>(didx, dval, dout, N);
     if (hipDeviceSynchronize() != hipSuccess) return 3;
     hipMemcpy(out.data(), dout, out.size()*sizeof(float), hipMemcpyDeviceToHost);
     unsigned mismatches = 0;
@@ -2554,7 +2811,7 @@ int main() {{
     hipMemcpy(da, a.data(), a.size()*sizeof(float), hipMemcpyHostToDevice);
     hipMemcpy(db, b.data(), b.size()*sizeof(float), hipMemcpyHostToDevice);
     hipMemset(dc, 0, c.size()*sizeof(float));
-    zsl_kernel<<<dim3((N+15)/16, (M+15)/16), dim3(16,16)>>>(da, db, dc, M, N, K);
+    zsl_tiled_gemm<<<dim3((N+15)/16, (M+15)/16), dim3(16,16)>>>(da, db, dc, M, N, K);
     if (hipDeviceSynchronize() != hipSuccess) return 3;
     hipMemcpy(c.data(), dc, c.size()*sizeof(float), hipMemcpyDeviceToHost);
     float max_err = 0.0f;

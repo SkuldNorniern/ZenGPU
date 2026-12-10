@@ -785,6 +785,7 @@ fn lower_stmt(ctx: &mut Ctx<'_>, stmt: &IrStmt) -> R<()> {
         IrStmt::AssignShared { .. } | IrStmt::Barrier | IrStmt::SharedBarrier => {
             Err("workgroup operations are only available in compute shaders".into())
         }
+        IrStmt::AssignIndex { .. } => Err("array element stores are compute-only".into()),
         IrStmt::Atomic {
             op: aop,
             buf,
@@ -1166,6 +1167,7 @@ fn lower_builtin(ctx: &mut Ctx<'_>, func: BuiltinFn, args: &[IrExpr]) -> R<GVal>
         | BuiltinFn::Dot2F16
         | BuiltinFn::FunnelShr
         | BuiltinFn::BytePerm
+        | BuiltinFn::LoadU32At
         | BuiltinFn::F16Lo
         | BuiltinFn::F16Hi
         | BuiltinFn::PackF16x2

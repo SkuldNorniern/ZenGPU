@@ -32,6 +32,8 @@ pub(crate) const CUDA_ERROR_CONTEXT_IS_DESTROYED: CUresult = 709;
 pub(crate) const CUDA_ERROR_LAUNCH_FAILED: CUresult = 719;
 pub(crate) const CUDA_ERROR_COOPERATIVE_LAUNCH_TOO_LARGE: CUresult = 720;
 
+pub(crate) const CU_CTX_SCHED_SPIN: u32 = 1;
+pub(crate) const CU_CTX_SCHED_YIELD: u32 = 2;
 pub(crate) const CU_CTX_SCHED_BLOCKING_SYNC: u32 = 4;
 pub(crate) const CU_STREAM_NON_BLOCKING: u32 = 1;
 pub(crate) const CU_EVENT_DISABLE_TIMING: u32 = 2;
@@ -40,6 +42,7 @@ pub(crate) const CU_MEMORYTYPE_DEVICE: u32 = 2;
 pub(crate) const CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK: u32 = 1;
 pub(crate) const CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK: u32 = 8;
 pub(crate) const CU_DEVICE_ATTRIBUTE_WARP_SIZE: u32 = 10;
+pub(crate) const CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT: u32 = 16;
 pub(crate) const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: u32 = 75;
 pub(crate) const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: u32 = 76;
 

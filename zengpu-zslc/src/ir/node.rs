@@ -132,6 +132,12 @@ pub enum IrStmt {
         index: IrExpr,
         value: IrExpr,
     },
+    /// Store to one element of a private `array<T, N>` local. Compute only.
+    AssignIndex {
+        array: String,
+        index: IrExpr,
+        value: IrExpr,
+    },
     Barrier,
     /// Workgroup barrier that orders shared memory only, not device buffers or textures.
     SharedBarrier,
@@ -260,6 +266,9 @@ pub enum BuiltinFn {
     FunnelShr,
     /// Like `__byte_perm` without sign mode. Byte i is picked by selector nibble i from `b:a`.
     BytePerm,
+    /// `load_u32_at(buf, off)`: little-endian u32 from bytes `off..off + 4` of a `buffer<u8>` or
+    /// `buffer<u32>`, any alignment. Its one arg is a [`IrExpr::BufferLoad`] whose index is `off`.
+    LoadU32At,
     /// Low 16 bits read as f16, widened exactly. Compute only.
     F16Lo,
     /// High 16 bits read as f16, widened exactly.
@@ -385,6 +394,7 @@ impl BuiltinFn {
             BuiltinFn::Dot2F16 => "dot2_f16",
             BuiltinFn::FunnelShr => "funnel_shr",
             BuiltinFn::BytePerm => "byte_perm",
+            BuiltinFn::LoadU32At => "load_u32_at",
             BuiltinFn::F16Lo => "f16_lo",
             BuiltinFn::F16Hi => "f16_hi",
             BuiltinFn::PackF16x2 => "pack_f16x2",
@@ -442,7 +452,9 @@ fn stmt_uses_subgroup_query(stmt: &IrStmt) -> bool {
         IrStmt::Let { init, .. } | IrStmt::AssignLocal { value: init, .. } | IrStmt::Eval(init) => {
             expr_uses_subgroup_query(init)
         }
-        IrStmt::AssignBuffer { index, value, .. } | IrStmt::AssignShared { index, value, .. } => {
+        IrStmt::AssignBuffer { index, value, .. }
+        | IrStmt::AssignShared { index, value, .. }
+        | IrStmt::AssignIndex { index, value, .. } => {
             expr_uses_subgroup_query(index) || expr_uses_subgroup_query(value)
         }
         IrStmt::Atomic {
@@ -546,7 +558,9 @@ fn stmt_uses_workgroup_reduce(stmt: &IrStmt) -> bool {
         IrStmt::Let { init, .. } | IrStmt::AssignLocal { value: init, .. } | IrStmt::Eval(init) => {
             expr_uses_workgroup_reduce(init)
         }
-        IrStmt::AssignBuffer { index, value, .. } | IrStmt::AssignShared { index, value, .. } => {
+        IrStmt::AssignBuffer { index, value, .. }
+        | IrStmt::AssignShared { index, value, .. }
+        | IrStmt::AssignIndex { index, value, .. } => {
             expr_uses_workgroup_reduce(index) || expr_uses_workgroup_reduce(value)
         }
         IrStmt::Atomic {
@@ -655,12 +669,12 @@ fn stmt_uses_subgroup_collectives(stmt: &IrStmt) -> (bool, bool, bool, bool, boo
         IrStmt::Let { init, .. } | IrStmt::AssignLocal { value: init, .. } | IrStmt::Eval(init) => {
             expr_uses_subgroup_collectives(init)
         }
-        IrStmt::AssignBuffer { index, value, .. } | IrStmt::AssignShared { index, value, .. } => {
-            merge_subgroup_collective_uses(
-                expr_uses_subgroup_collectives(index),
-                expr_uses_subgroup_collectives(value),
-            )
-        }
+        IrStmt::AssignBuffer { index, value, .. }
+        | IrStmt::AssignShared { index, value, .. }
+        | IrStmt::AssignIndex { index, value, .. } => merge_subgroup_collective_uses(
+            expr_uses_subgroup_collectives(index),
+            expr_uses_subgroup_collectives(value),
+        ),
         IrStmt::Atomic {
             index,
             value,
@@ -865,7 +879,9 @@ fn stmt_any_expr(stmt: &IrStmt, pred: &impl Fn(&IrExpr) -> bool) -> bool {
         IrStmt::Let { init: e, .. } | IrStmt::AssignLocal { value: e, .. } | IrStmt::Eval(e) => {
             expr_any(e, pred)
         }
-        IrStmt::AssignBuffer { index, value, .. } | IrStmt::AssignShared { index, value, .. } => {
+        IrStmt::AssignBuffer { index, value, .. }
+        | IrStmt::AssignShared { index, value, .. }
+        | IrStmt::AssignIndex { index, value, .. } => {
             expr_any(index, pred) || expr_any(value, pred)
         }
         IrStmt::Atomic {

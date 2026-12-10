@@ -3,12 +3,13 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
-use crate::backend::hip::{ENTRY, HipShader};
+use crate::backend::hip::HipShader;
+use crate::backend::{ENTRY_SLOT, name_kernel};
 use crate::frontend::diagnostic::{Diagnostic, DiagnosticCode};
 use crate::ir::arena::TypeArena;
 use crate::ir::node::{AtomicOp, BuiltinFn, IrBinOp, IrExpr, IrStmt, stmts_use_workgroup_reduce};
 use crate::ir::typeck::{
-    ComputeTypeCtx, StorageElem, storage_elem, type_of_compute_expr, u32_vec_lanes,
+    ComputeTypeCtx, StorageElem, private_array, storage_elem, type_of_compute_expr, u32_vec_lanes,
 };
 use crate::ir::types::{FloatFormat, IntWidth, Signedness, Type, TypeId};
 use crate::ir::validate::check_uniformity;
@@ -35,10 +36,16 @@ pub fn lower_compute(module: &Module) -> Result<HipShader, Diagnostic> {
     }
 
     let mut locals: HashMap<&str, &'static str> = HashMap::new();
+    let mut arrays: HashMap<&str, u32> = HashMap::new();
     for (n, t) in &e.locals {
-        let cty = match frag::hip_frag_type(&module.types, *t) {
-            Some(cty) => cty,
-            None => hip_scalar(module.types.get(*t))?,
+        let cty = if let Some((elem, len)) = private_array(&module.types, *t) {
+            arrays.insert(n.as_str(), len);
+            hip_scalar(module.types.get(elem))?
+        } else {
+            match frag::hip_frag_type(&module.types, *t) {
+                Some(cty) => cty,
+                None => hip_scalar(module.types.get(*t))?,
+            }
         };
         locals.insert(n.as_str(), cty);
     }
@@ -223,7 +230,16 @@ __device__ __forceinline__ float zsl_dot2_f16(unsigned int a, unsigned int b, fl
 __device__ __forceinline__ unsigned int zsl_funnel_shr(unsigned int hi, unsigned int lo, unsigned int s) {
     return __builtin_amdgcn_alignbit(hi, lo, s);
 }
+__device__ __forceinline__ unsigned int zsl_load_u32_at(const unsigned int* w, unsigned int off) {
+    unsigned int lo = w[off >> 2];
+    unsigned int hi = w[(off + 3u) >> 2];
+    return __builtin_amdgcn_alignbyte(hi, lo, off & 3u);
+}
 __device__ __forceinline__ unsigned int zsl_byte_perm(unsigned int a, unsigned int b, unsigned int sel) {
+#if __has_builtin(__builtin_amdgcn_perm)
+    unsigned int bytes = (sel & 7u) | ((sel & 0x70u) << 4) | ((sel & 0x700u) << 8) | ((sel & 0x7000u) << 12);
+    return __builtin_amdgcn_perm(b, a, bytes);
+#else
     unsigned int r = 0;
     for (unsigned int i = 0; i < 4; ++i) {
         unsigned int k = (sel >> (4 * i)) & 7u;
@@ -231,6 +247,7 @@ __device__ __forceinline__ unsigned int zsl_byte_perm(unsigned int a, unsigned i
         r |= ((w >> (8 * (k & 3u))) & 0xffu) << (8 * i);
     }
     return r;
+#endif
 }
 "#);
 
@@ -245,7 +262,7 @@ __device__ __forceinline__ unsigned int zsl_byte_perm(unsigned int a, unsigned i
         s,
         "extern \"C\" __global__ __launch_bounds__({bounds}){waves}"
     );
-    let _ = writeln!(s, "void {ENTRY}(");
+    let _ = writeln!(s, "{ENTRY_SLOT}");
 
     for (i, (name, mutability, elem)) in buffers.iter().enumerate() {
         let comma = if i + 1 < buffers.len() + scalars.len() {
@@ -268,7 +285,7 @@ __device__ __forceinline__ unsigned int zsl_byte_perm(unsigned int a, unsigned i
     for (i, (name, ty)) in scalars.iter().enumerate() {
         let comma = if i + 1 < scalars.len() { "," } else { "" };
         let cty = hip_scalar(module.types.get(*ty))?;
-        let _ = writeln!(s, "    {cty} {name}{comma}");
+        let _ = writeln!(s, "    {cty} zsl_pc_{name}{comma}");
     }
 
     s.push_str(") {\n");
@@ -314,6 +331,7 @@ __device__ __forceinline__ unsigned int zsl_byte_perm(unsigned int a, unsigned i
 
     let ctx = Ctx {
         locals,
+        arrays,
         bf16_buffers,
         f16_buffers,
         type_ctx: ComputeTypeCtx {
@@ -346,9 +364,10 @@ __device__ __forceinline__ unsigned int zsl_byte_perm(unsigned int a, unsigned i
         s.insert_str(kernel_start, frag::FRAG_PRELUDE);
     }
 
+    let (source, entry) = name_kernel(s, &e.name);
     Ok(HipShader {
-        source: s,
-        entry: ENTRY,
+        source,
+        entry,
         buffer_count: buffers.len() as u32,
         has_scalars: !scalars.is_empty(),
         local_size,
@@ -357,6 +376,8 @@ __device__ __forceinline__ unsigned int zsl_byte_perm(unsigned int a, unsigned i
 
 struct Ctx<'a> {
     locals: HashMap<&'a str, &'static str>,
+    /// Private `array<T, N>` locals and their lengths; `locals` holds the element type.
+    arrays: HashMap<&'a str, u32>,
     bf16_buffers: HashSet<&'a str>,
     f16_buffers: HashSet<&'a str>,
     type_ctx: ComputeTypeCtx,
@@ -414,6 +435,26 @@ fn buffer_is_u8(ctx: &Ctx<'_>, buf: &str) -> bool {
                 width: IntWidth::W8,
                 signedness: Signedness::Unsigned,
             }
+    })
+}
+
+/// A device-buffer index with its `+` and `*` chains in 64 bits, so constant terms fold into
+/// address offsets instead of each needing its own wrapped 32-bit address.
+fn emit_buffer_index(ctx: &Ctx<'_>, e: &IrExpr) -> Result<String, Diagnostic> {
+    let u32_id = ctx.types.borrow_mut().u32_id();
+    Ok(match e {
+        IrExpr::LitU32(v) => format!("{v}ull"),
+        IrExpr::Binary {
+            op: op @ (IrBinOp::Add | IrBinOp::Mul),
+            lhs,
+            rhs,
+        } if expr_type_id(ctx, e) == u32_id => format!(
+            "({} {} {})",
+            emit_buffer_index(ctx, lhs)?,
+            if *op == IrBinOp::Add { "+" } else { "*" },
+            emit_buffer_index(ctx, rhs)?
+        ),
+        _ => format!("(unsigned long long)({})", emit_expr(ctx, e)?),
     })
 }
 
@@ -578,6 +619,10 @@ fn emit_stmt(s: &mut String, ctx: &Ctx<'_>, stmt: &IrStmt, depth: usize) -> Resu
                 .copied()
                 .unwrap_or("unsigned int");
             indent(s, depth);
+            if let Some(len) = ctx.arrays.get(name.as_str()) {
+                let _ = writeln!(s, "{ty} {name}[{len}] = {{}};");
+                return Ok(());
+            }
             if is_frag_zero_acc(init) {
                 let _ = writeln!(s, "{ty} {name} = {{}};");
             } else {
@@ -608,7 +653,7 @@ fn emit_stmt(s: &mut String, ctx: &Ctx<'_>, stmt: &IrStmt, depth: usize) -> Resu
         }
         IrStmt::AssignBuffer { buf, index, value } => {
             indent(s, depth);
-            let idx = emit_expr(ctx, index)?;
+            let idx = emit_buffer_index(ctx, index)?;
             let val = emit_expr(ctx, value)?;
             let val = if ctx.bf16_buffers.contains(buf.as_str()) {
                 format!("f32_to_bf16({val})")
@@ -663,6 +708,15 @@ fn emit_stmt(s: &mut String, ctx: &Ctx<'_>, stmt: &IrStmt, depth: usize) -> Resu
                 format!("{name}(&{buf}[(unsigned int)({idx})], ({cty})({val}))")
             };
             let _ = writeln!(s, "{call};");
+        }
+        IrStmt::AssignIndex {
+            array,
+            index,
+            value,
+        } => {
+            indent(s, depth);
+            let idx = emit_expr(ctx, index)?;
+            let _ = writeln!(s, "{array}[{idx}] = {};", emit_expr(ctx, value)?);
         }
         IrStmt::AssignShared { name, index, value } => {
             indent(s, depth);
@@ -746,7 +800,7 @@ fn emit_expr(ctx: &Ctx<'_>, e: &IrExpr) -> Result<String, Diagnostic> {
             }
         }
         IrExpr::Local(n) => n.clone(),
-        IrExpr::ScalarParam(n) => n.clone(),
+        IrExpr::ScalarParam(n) => format!("zsl_pc_{n}"),
         IrExpr::BufferLoad { buf, index } => {
             let inner = format!("{}[{}]", buf, emit_expr(ctx, index)?);
             if ctx.bf16_buffers.contains(buf.as_str()) {
@@ -783,11 +837,14 @@ fn emit_expr(ctx: &Ctx<'_>, e: &IrExpr) -> Result<String, Diagnostic> {
                 .unwrap_or("x");
             format!("{}.{}", emit_expr(ctx, base)?, field)
         }
+        IrExpr::Index { array, index } if ctx.type_ctx.buffers.contains_key(array) => {
+            format!("{array}[{}]", emit_buffer_index(ctx, index)?)
+        }
+        IrExpr::Index { array, index } => format!("{array}[{}]", emit_expr(ctx, index)?),
         IrExpr::Swizzle { .. }
         | IrExpr::Sample { .. }
         | IrExpr::SampleCompare { .. }
-        | IrExpr::ArrayLit(_)
-        | IrExpr::Index { .. } => {
+        | IrExpr::ArrayLit(_) => {
             return Err(Diagnostic::new(
                 DiagnosticCode::Internal,
                 "swizzles, arrays and texture samples are graphics-only and never reach a compute backend",
@@ -966,6 +1023,16 @@ fn emit_expr(ctx: &Ctx<'_>, e: &IrExpr) -> Result<String, Diagnostic> {
                         args_s[0], args_s[1], args_s[2]
                     )
                 }
+                BuiltinFn::LoadU32At => {
+                    let [IrExpr::BufferLoad { buf, index }] = args.as_slice() else {
+                        return Err(Diagnostic::new(
+                            DiagnosticCode::Internal,
+                            "load_u32_at takes one buffer load",
+                        ));
+                    };
+                    let off = emit_expr(ctx, index)?;
+                    format!("zsl_load_u32_at((const unsigned int*)({buf}), {off})")
+                }
                 BuiltinFn::BytePerm => {
                     format!("zsl_byte_perm({}, {}, {})", args_s[0], args_s[1], args_s[2])
                 }
@@ -987,9 +1054,12 @@ fn emit_expr(ctx: &Ctx<'_>, e: &IrExpr) -> Result<String, Diagnostic> {
                 BuiltinFn::SubgroupBroadcast | BuiltinFn::SubgroupShuffle => {
                     format!("__shfl({}, (int)({}))", args_s[0], args_s[1])
                 }
-                BuiltinFn::SubgroupShuffleXor => {
-                    format!("__shfl_xor({}, (int)({}))", args_s[0], args_s[1])
-                }
+                BuiltinFn::SubgroupShuffleXor => match args.get(1) {
+                    Some(IrExpr::LitU32(m)) if *m < 32 => {
+                        format!("__shfl_xor({}, (int)({m}u), 32)", args_s[0])
+                    }
+                    _ => format!("__shfl_xor({}, (int)({}))", args_s[0], args_s[1]),
+                },
                 BuiltinFn::SubgroupShuffleUp => {
                     format!("__shfl_up({}, (unsigned int)({}))", args_s[0], args_s[1])
                 }

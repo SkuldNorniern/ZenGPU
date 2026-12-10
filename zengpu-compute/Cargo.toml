@@ -21,4 +21,5 @@ zengpu-shader.workspace = true
 
 [dev-dependencies]
 zengpu-cpu.workspace = true
-zengpu-shader = { workspace = true, features = ["hip", "metal"] }
+zengpu-hip.workspace = true
+zengpu-shader = { workspace = true, features = ["hip", "metal", "cuda"] }

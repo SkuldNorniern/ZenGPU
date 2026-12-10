@@ -92,6 +92,17 @@ pub fn storage_value_type(arena: &mut TypeArena, elem: TypeId) -> TypeId {
     }
 }
 
+/// Element type and length of a private `array<T, N>` local.
+pub fn private_array(arena: &TypeArena, ty: TypeId) -> Option<(TypeId, u32)> {
+    match arena.get(ty) {
+        Type::Array {
+            element,
+            length: ArrayLen::Const(len),
+        } => Some((*element, *len)),
+        _ => None,
+    }
+}
+
 pub fn u32_vec_lanes(arena: &TypeArena, ty: TypeId) -> Option<u8> {
     match arena.get(ty) {
         Type::Vector { element, lanes }
@@ -228,6 +239,7 @@ pub fn type_of_compute_expr(expr: &IrExpr, ctx: &ComputeTypeCtx, arena: &mut Typ
             | BuiltinFn::PkFmaF16
             | BuiltinFn::FunnelShr
             | BuiltinFn::BytePerm
+            | BuiltinFn::LoadU32At
             | BuiltinFn::PackF16x2
             | BuiltinFn::BitcastU32
             | BuiltinFn::Byte => u32_id,
@@ -307,6 +319,11 @@ pub fn type_of_compute_expr(expr: &IrExpr, ctx: &ComputeTypeCtx, arena: &mut Typ
                 }
             }
         },
+        IrExpr::Index { array, .. } => ctx
+            .locals
+            .get(array)
+            .and_then(|&t| private_array(arena, t))
+            .map_or(u32_id, |(elem, _)| elem),
         _ => u32_id,
     }
 }

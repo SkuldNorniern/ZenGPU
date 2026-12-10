@@ -248,6 +248,9 @@ impl<'a> Parser<'a> {
                             IrExpr::GroupId(comp)
                         });
                     }
+                    if name == "load_u32_at" {
+                        return self.parse_load_u32_at(ctx);
+                    }
                     if let Some(load) = self.parse_frag_load(ctx, &name)? {
                         return Ok(load);
                     }
@@ -333,11 +336,28 @@ impl<'a> Parser<'a> {
                             index: Box::new(index),
                         });
                     }
+                    if ctx
+                        .locals
+                        .get(&name)
+                        .is_some_and(|&t| private_array(&self.types, t).is_some())
+                    {
+                        let idx_ty = type_of_compute_expr(&index, &ctx.type_ctx(), &mut self.types);
+                        if idx_ty != self.types.u32_id() {
+                            return self.err("private array index must be u32");
+                        }
+                        return Ok(IrExpr::Index {
+                            array: name,
+                            index: Box::new(index),
+                        });
+                    }
                     return self.err(format!(
-                        "`{name}` is not a buffer or shared array; cannot index"
+                        "`{name}` is not a buffer, shared or private array; cannot index"
                     ));
                 }
-                if ctx.locals.contains_key(&name) {
+                if let Some(&ty) = ctx.locals.get(&name) {
+                    if private_array(&self.types, ty).is_some() {
+                        return self.err(format!("`{name}` is an array; index it as `{name}[i]`"));
+                    }
                     Ok(IrExpr::Local(name))
                 } else {
                     self.err(format!("unknown identifier `{name}`"))
@@ -345,6 +365,34 @@ impl<'a> Parser<'a> {
             }
             _ => self.err("expected an expression"),
         }
+    }
+
+    /// `(buf, off)` after `load_u32_at`, for a `buffer<u8>` or `buffer<u32>` and a u32 byte offset.
+    fn parse_load_u32_at(&mut self, ctx: &Ctx) -> Result<IrExpr, ParseError> {
+        self.expect(&Tok::LParen, "`(` after load_u32_at")?;
+        let buf = ctx.resolve(self.ident()?);
+        let u8_id = self.types.intern(u8_type());
+        let u32_id = self.types.u32_id();
+        if !ctx
+            .buffers
+            .get(&buf)
+            .is_some_and(|b| b.elem == u8_id || b.elem == u32_id)
+        {
+            return self.err("load_u32_at reads a buffer<u8> or buffer<u32>");
+        }
+        self.expect(&Tok::Comma, "`,` after load_u32_at buffer")?;
+        let off = self.parse_expr(ctx)?;
+        self.expect(&Tok::RParen, "`)` after load_u32_at offset")?;
+        if type_of_compute_expr(&off, &ctx.type_ctx(), &mut self.types) != u32_id {
+            return self.err("load_u32_at byte offset must be u32");
+        }
+        Ok(IrExpr::Builtin {
+            func: BuiltinFn::LoadU32At,
+            args: vec![IrExpr::BufferLoad {
+                buf,
+                index: Box::new(off),
+            }],
+        })
     }
 
     pub(super) fn parse_texel_args(
