@@ -155,6 +155,12 @@ impl Device {
         self.inner.create_texture(desc)
     }
 
+    /// Creates `descs` in order, all or none. Cheaper than one `create_texture` per texture when
+    /// several are `STORAGE`.
+    pub fn create_textures(&self, descs: &[TextureDesc]) -> Result<Vec<TextureHandle>> {
+        self.inner.create_textures(descs)
+    }
+
     pub fn upload_texture_data(&self, texture: TextureHandle, data: &[u8]) -> Result<()> {
         self.inner.upload_texture_data(texture, data)
     }
@@ -398,6 +404,10 @@ impl GpuDevice for Device {
 
     fn create_texture(&self, desc: TextureDesc) -> Result<TextureHandle> {
         self.inner.create_texture(desc)
+    }
+
+    fn create_textures(&self, descs: &[TextureDesc]) -> Result<Vec<TextureHandle>> {
+        self.inner.create_textures(descs)
     }
 
     fn upload_texture_data(&self, texture: TextureHandle, data: &[u8]) -> Result<()> {
