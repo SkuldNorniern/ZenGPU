@@ -366,6 +366,23 @@ mod tests {
     }
 
     #[test]
+    fn host_buffer_round_trips_through_device_memory() {
+        let _guard = crate::test_gpu_lock();
+        let Some(device) = device() else { return };
+        let both = BufferUsage::TRANSFER_SRC | BufferUsage::TRANSFER_DST | BufferUsage::READBACK;
+        let host = buffer(&*device, 1 << 20, both, MemoryUsage::Host);
+        let vram = buffer(&*device, 1 << 20, both, MemoryUsage::GpuOnly);
+        let data: Vec<u8> = (0..1u32 << 20).map(|i| (i * 7) as u8).collect();
+        device.write_buffer(host, 0, &data).unwrap();
+        device.copy_buffer(host, 0, vram, 0, 1 << 20).unwrap();
+        device.write_buffer(host, 0, &vec![0; 1 << 20]).unwrap();
+        device.copy_buffer(vram, 0, host, 0, 1 << 20).unwrap();
+        assert_eq!(device.read_buffer(host, 0, 1 << 20).unwrap(), data);
+        device.destroy_buffer(host);
+        device.destroy_buffer(vram);
+    }
+
+    #[test]
     fn async_reads_preserve_unaligned_ranges_and_validate_requests() {
         let _guard = crate::test_gpu_lock();
         let Some(device) = device() else { return };
