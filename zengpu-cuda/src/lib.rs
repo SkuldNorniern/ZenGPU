@@ -538,9 +538,7 @@ impl GpuAdapter for CudaAdapter {
         );
         let mut raw_ctx: sys::CUcontext = ptr::null_mut();
         // SAFETY: writes one context, which the driver also makes current on this thread.
-        cu(unsafe {
-            sys::cuCtxCreate_v2(&mut raw_ctx, schedule_flags(self.wait), self.dev)
-        })?;
+        cu(unsafe { sys::cuCtxCreate_v2(&mut raw_ctx, schedule_flags(self.wait), self.dev) })?;
         let mut streams = [ptr::null_mut(); 3];
         let created = streams.iter_mut().try_for_each(|stream| {
             // SAFETY: the new context is current; writes one stream.
@@ -2521,7 +2519,7 @@ impl GpuDevice for CudaDevice {
     }
 
     fn create_buffer(&self, desc: BufferDesc) -> Result<BufferHandle> {
-        self.alloc_buffer(desc, false)
+        self.alloc_buffer(desc, desc.memory == zengpu_hal::MemoryUsage::Host)
     }
 
     fn buffer_size(&self, buffer: BufferHandle) -> Result<u64> {
