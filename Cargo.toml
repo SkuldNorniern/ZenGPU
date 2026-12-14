@@ -81,6 +81,8 @@ cuda = ["zengpu-cuda", "zengpu-shader/cuda"]
 metal = ["zengpu-metal", "zengpu-shader/metal"]
 # AMD ROCm/HIP compute backend (compute HAL only).
 hip = ["zengpu-hip", "zengpu-shader/hip"]
+# Compile ZSL text at runtime, for kernels shaped from device queries.
+zsl-runtime = ["zengpu-shader/runtime"]
 
 [dependencies]
 zengpu-hal.workspace = true

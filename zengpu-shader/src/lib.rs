@@ -38,6 +38,11 @@ use zengpu_hal::{
 #[cfg(test)]
 extern crate self as zengpu_shader;
 
+#[cfg(feature = "runtime")]
+mod runtime;
+#[cfg(feature = "runtime")]
+pub use runtime::create_zsl;
+
 /// Buffer element kind in `ZslShader` reflection. Own copy: `zengpu-zsl` is a proc-macro crate and
 /// exports no types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
