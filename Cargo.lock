@@ -1852,8 +1852,10 @@ dependencies = [
 name = "zengpu-shader"
 version = "0.2.0"
 dependencies = [
+ "zengpu-cpu",
  "zengpu-hal",
  "zengpu-zsl",
+ "zengpu-zslc",
 ]
 
 [[package]]

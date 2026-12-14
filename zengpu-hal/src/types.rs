@@ -56,6 +56,9 @@ pub enum MemoryUsage {
     Readback,
     /// Host-visible device-local where available. For small frequent writes.
     CpuToGpu,
+    /// System memory the device reads and writes in place over the bus, only slower. For data
+    /// larger than device memory; such buffers do not count against it.
+    Host,
 }
 
 /// Bitflags over `u32`, combined with `|`.

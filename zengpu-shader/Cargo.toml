@@ -17,12 +17,18 @@ workspace = true
 
 [features]
 default = ["spirv"]
-spirv = ["zengpu-zsl/spirv"]
-hip = ["zengpu-zsl/hip"]
-cuda = ["zengpu-zsl/cuda"]
-metal = ["zengpu-zsl/metal"]
-dx = ["zengpu-zsl/dx"]
+spirv = ["zengpu-zsl/spirv", "zengpu-zslc?/spirv"]
+hip = ["zengpu-zsl/hip", "zengpu-zslc?/hip"]
+cuda = ["zengpu-zsl/cuda", "zengpu-zslc?/cuda"]
+metal = ["zengpu-zsl/metal", "zengpu-zslc?/metal"]
+dx = ["zengpu-zsl/dx", "zengpu-zslc?/dx"]
+# ZSL text compiled at runtime, for kernels shaped from device queries.
+runtime = ["dep:zengpu-zslc"]
 
 [dependencies]
 zengpu-zsl = { path = "../zengpu-zsl", version = "0.2.0" }
 zengpu-hal.workspace = true
+zengpu-zslc = { workspace = true, optional = true }
+
+[dev-dependencies]
+zengpu-cpu.workspace = true

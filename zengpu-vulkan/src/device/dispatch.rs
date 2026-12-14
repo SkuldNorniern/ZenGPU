@@ -754,6 +754,17 @@ impl VulkanDevice {
         size: u64,
     ) -> Vec<u32> {
         let mem_props = &self.inner.memory_properties;
+        if usage == MemoryUsage::Host {
+            let wanted = memory_usage_to_vk(usage);
+            return (0..mem_props.memory_type_count)
+                .filter(|&i| {
+                    let flags = mem_props.memory_types[i as usize].property_flags;
+                    type_bits & (1 << i) != 0
+                        && flags.contains(wanted)
+                        && !flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+                })
+                .collect();
+        }
         let mut candidates = Vec::with_capacity(2);
         if let Some(preferred) = self.find_memory_type(type_bits, memory_usage_to_vk(usage)) {
             let heap = mem_props.memory_heaps
