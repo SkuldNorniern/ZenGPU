@@ -857,12 +857,12 @@ impl HipCore {
     }
 
     fn free(&self, buffer: HipBuffer) {
-        self.allocated
-            .fetch_sub(buffer.size as u64, Ordering::Relaxed);
         if !buffer.host.is_null() {
             alloc::free_host_later(buffer.host);
             return;
         }
+        self.allocated
+            .fetch_sub(buffer.size as u64, Ordering::Relaxed);
         if buffer.ptr.is_null() {
             return;
         }
@@ -1691,13 +1691,29 @@ impl GpuDevice for HipDevice {
         let mut ptr: *mut c_void = ptr::null_mut();
         let mut host: *mut c_void = ptr::null_mut();
         let mut block = size;
-        if size >= alloc::CACHE_MIN_BYTES
+        let in_host = desc.memory == MemoryUsage::Host;
+        if !in_host
+            && size >= alloc::CACHE_MIN_BYTES
             && let Some((cached, cached_block)) = lock(&self.core.block_cache)?.take(size)
         {
             ptr = cached;
             block = cached_block;
         }
-        if size != 0 && ptr.is_null() {
+        if size != 0 && in_host {
+            unsafe {
+                self.core.check(
+                    hipHostMalloc(&mut host, size, HIP_HOST_MALLOC_MAPPED),
+                    "hipHostMalloc",
+                )?;
+                if let Err(e) = self.core.check(
+                    hipHostGetDevicePointer(&mut ptr, host, 0),
+                    "hipHostGetDevicePointer",
+                ) {
+                    hipHostFree(host);
+                    return Err(e);
+                }
+            }
+        } else if size != 0 && ptr.is_null() {
             let mut rc = unsafe { hipMalloc(&mut ptr, size) };
             if rc == HIP_ERROR_OUT_OF_MEMORY {
                 self.core.release_cached_memory();
@@ -1722,9 +1738,11 @@ impl GpuDevice for HipDevice {
                 self.core.check(rc, "hipMalloc")?;
             }
         }
-        self.core
-            .allocated
-            .fetch_add(size as u64, Ordering::Relaxed);
+        if host.is_null() {
+            self.core
+                .allocated
+                .fetch_add(size as u64, Ordering::Relaxed);
+        }
         Ok(lock(&self.core.buffers)?.insert(HipBuffer {
             ptr,
             size,
@@ -3484,6 +3502,54 @@ extern "C" __global__ void slow_copy(const float* in, float* out, unsigned int n
     if (i < n) out[i] = in[i];
 }
 "#;
+
+    #[test]
+    fn kernel_reads_and_writes_host_buffer_in_place() {
+        let Some(device) = open_device() else { return };
+        let device = &*device;
+        const N: usize = 1 << 20;
+        let size = (N * 4) as u64;
+        let before = device.memory_budget().map(|b| b.usage);
+        let host = device
+            .create_buffer(BufferDesc {
+                size,
+                usage: BufferUsage::STORAGE | BufferUsage::TRANSFER_DST | BufferUsage::READBACK,
+                memory: MemoryUsage::Host,
+            })
+            .unwrap();
+        assert_eq!(device.memory_budget().map(|b| b.usage), before);
+        let y = rw_buffer(device, size);
+        let (shader, copy) = kernel(device, COPY_SRC, "copy_add");
+        device
+            .write_buffer(host, 0, &float_bytes((0..N).map(|i| i as f32)))
+            .unwrap();
+        dispatch(
+            device,
+            copy,
+            &[host, y],
+            &[Scalar::F32(1.0), Scalar::U32(N as u32)],
+            N as u32,
+        )
+        .wait(Duration::from_secs(10))
+        .unwrap();
+        let want: Vec<f32> = (0..N).map(|i| i as f32 + 1.0).collect();
+        assert_eq!(floats(&device.read_buffer(y, 0, size).unwrap()), want);
+        dispatch(
+            device,
+            copy,
+            &[y, host],
+            &[Scalar::F32(1.0), Scalar::U32(N as u32)],
+            N as u32,
+        )
+        .wait(Duration::from_secs(10))
+        .unwrap();
+        let want: Vec<f32> = (0..N).map(|i| i as f32 + 2.0).collect();
+        assert_eq!(floats(&device.read_buffer(host, 0, size).unwrap()), want);
+        device.destroy_pipeline(copy);
+        device.destroy_shader(shader);
+        device.destroy_buffer(host);
+        device.destroy_buffer(y);
+    }
 
     #[test]
     fn async_write_dispatch_read_stay_ordered() {
