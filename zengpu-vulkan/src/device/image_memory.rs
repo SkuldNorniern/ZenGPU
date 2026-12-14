@@ -1,13 +1,15 @@
 //! Suballocations for optimal-tiling images only. Buffers and linear images never
 //! enter these blocks, so no buffer/image granularity padding is needed.
 
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 
 use ash::{Device, vk};
 use zengpu_hal::{GpuError, MemoryUsage, Result};
 
 const BLOCK_BYTES: u64 = 16 << 20;
 const MIN_BLOCK_BYTES: u64 = 1 << 20;
+/// Empty blocks kept for reuse; alloc/free of block memory costs far more than a suballocation.
+const IDLE_BYTES: u64 = 64 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Span {
@@ -121,17 +123,48 @@ impl Drop for ImageAllocation {
 
 #[derive(Default)]
 pub(crate) struct ImageMemory {
-    // Weak references retain neither an idle block nor the device. The last live
-    // allocation frees the block immediately, including deferred GPU allocations.
-    blocks: Vec<Weak<Block>>,
+    // Blocks stay alive here so churn reuses them. A block nobody else holds is idle, and at
+    // most `IDLE_BYTES` of idle blocks are kept; the rest are freed on the next allocate.
+    blocks: Vec<Arc<Block>>,
     #[cfg(test)]
     pub(crate) force_dedicated: bool,
 }
 
 impl ImageMemory {
+    /// True when no allocation lives in any block.
     #[cfg(test)]
     pub(crate) fn blocks_empty(&self) -> bool {
-        self.blocks.iter().all(|block| block.strong_count() == 0)
+        self.blocks
+            .iter()
+            .all(|block| Arc::strong_count(block) == 1)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn block_count(&self) -> usize {
+        self.blocks.len()
+    }
+
+    /// Frees idle blocks beyond `keep` bytes, and returns the bytes freed.
+    pub(crate) fn trim(&mut self, mut keep: u64) -> u64 {
+        let mut freed = 0;
+        self.blocks.retain(|block| {
+            if Arc::strong_count(block) > 1 {
+                return true;
+            }
+            if block.size <= keep {
+                keep -= block.size;
+                return true;
+            }
+            freed += block.size;
+            false
+        });
+        freed
+    }
+
+    /// Lets go of every block, so only live allocations keep one. The device calls this before it
+    /// goes away.
+    pub(crate) fn release_all(&mut self) {
+        self.blocks.clear();
     }
 
     pub(crate) fn allocate(
@@ -153,11 +186,9 @@ impl ImageMemory {
             requirements.size
         };
         if pooled {
-            self.blocks.retain(|block| block.strong_count() > 0);
-            for weak in &self.blocks {
-                if let Some(block) = weak.upgrade()
-                    && block.memory_type == memory_type
-                {
+            let _ = self.trim(IDLE_BYTES);
+            for block in &self.blocks {
+                if block.memory_type == memory_type {
                     block_bytes = block_bytes.max((block.size * 2).min(BLOCK_BYTES));
                     let span = block
                         .free
@@ -165,7 +196,10 @@ impl ImageMemory {
                         .unwrap()
                         .take(requirements.size, requirements.alignment);
                     if let Some(span) = span {
-                        return Ok(ImageAllocation { block, span });
+                        return Ok(ImageAllocation {
+                            block: Arc::clone(block),
+                            span,
+                        });
                     }
                 }
             }
@@ -187,7 +221,13 @@ impl ImageMemory {
             }
             unsafe { device.allocate_memory(&info, None) }
         };
-        let memory = match make(size, !pooled) {
+        let mut made = make(size, !pooled);
+        if made.is_err() && !self.blocks.is_empty() {
+            // idle blocks are only a cache: give them back before giving up
+            let _ = self.trim(0);
+            made = make(size, !pooled);
+        }
+        let memory = match made {
             Ok(memory) => memory,
             Err(_) if pooled => {
                 size = requirements.size;
@@ -209,7 +249,7 @@ impl ImageMemory {
             .take(requirements.size, requirements.alignment)
             .ok_or(GpuError::OutOfMemory(MemoryUsage::GpuOnly))?;
         if pooled && size == block_bytes {
-            self.blocks.push(Arc::downgrade(&block));
+            self.blocks.push(Arc::clone(&block));
         }
         Ok(ImageAllocation { block, span })
     }

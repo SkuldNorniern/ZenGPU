@@ -553,6 +553,9 @@ impl Drop for VulkanDevice {
             deferred,
         );
         let _ = self.recover_raw_waits();
+        if let Ok(memory) = self.image_memory.get_mut() {
+            memory.release_all();
+        }
         if let Some(slots) = self.transfer_slots.get_mut().ok().and_then(Option::take) {
             slots.destroy(&self.inner.device);
         }
@@ -4180,6 +4183,65 @@ mod tests {
             device.image_memory.lock().unwrap().blocks_empty(),
             "last texture frees its entire block"
         );
+    }
+
+    #[test]
+    fn emptied_blocks_are_kept_for_the_next_textures() {
+        let Some(dev) = try_device() else { return };
+        let device = vulkan(&dev);
+        let desc = TextureDesc {
+            width: 256,
+            height: 256,
+            ..tex_desc(TexDim::D2)
+        };
+        let make = || -> Vec<_> {
+            (0..32)
+                .map(|_| device.create_texture(desc).unwrap())
+                .collect()
+        };
+        let first = make();
+        let blocks = device.image_memory.lock().unwrap().block_count();
+        for texture in first {
+            device.destroy_texture(texture);
+        }
+        device.wait_idle().unwrap();
+        device.collect_garbage();
+        assert!(device.image_memory.lock().unwrap().blocks_empty());
+        let second = make();
+        assert_eq!(device.image_memory.lock().unwrap().block_count(), blocks);
+        for texture in second {
+            device.destroy_texture(texture);
+        }
+    }
+
+    #[test]
+    fn create_textures_batches_storage_textures_and_rolls_back() {
+        let Some(dev) = try_device() else { return };
+        let device = vulkan(&dev);
+        if device.bindless.storage_capacity == 0 {
+            return;
+        }
+        let desc = TextureDesc {
+            width: 64,
+            height: 64,
+            usage: TextureUsage::SAMPLED | TextureUsage::TRANSFER_DST | TextureUsage::STORAGE,
+            mip_levels: 4,
+            ..tex_desc(TexDim::D2)
+        };
+        let made = device.create_textures(&[desc; 5]).unwrap();
+        assert_eq!(made.len(), 5);
+        for &texture in &made {
+            assert_ne!(device.storage_level(texture, 3).unwrap(), texture.index());
+        }
+        let bad = TextureDesc {
+            dimension: TexDim::Cube,
+            array_layers: 1,
+            ..desc
+        };
+        assert!(device.create_textures(&[desc, bad]).is_err());
+        for texture in made {
+            device.destroy_texture(texture);
+        }
     }
 
     #[test]

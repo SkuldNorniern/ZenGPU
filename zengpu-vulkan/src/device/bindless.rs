@@ -10,7 +10,7 @@ pub(super) const MIN_BINDLESS_BUFFERS: u32 = 64;
 pub(super) const MIN_BINDLESS_TEXTURES: u32 = 64;
 
 /// Storage-image slots for single-level views (`storage_level`), past the texture-index range.
-pub(super) const MAX_LEVEL_VIEW_SLOTS: u32 = 256;
+pub(super) const MAX_LEVEL_VIEW_SLOTS: u32 = 1024;
 
 /// Bindless SSBO table for `buffer<f32>` access. Every `STORAGE` buffer is registered here,
 /// whatever its ZSL element type: buffers are untyped at the HAL.

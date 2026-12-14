@@ -167,7 +167,8 @@ impl GpuDevice for VulkanDevice {
     }
 
     fn trim_memory(&self) -> u64 {
-        self.trim_staging_memory() + self.trim_buffer_staging()
+        let images = self.image_memory.lock().map_or(0, |mut memory| memory.trim(0));
+        self.trim_staging_memory() + self.trim_buffer_staging() + images
     }
 
     fn create_buffer(&self, desc: BufferDesc) -> Result<BufferHandle> {
@@ -526,269 +527,30 @@ impl GpuDevice for VulkanDevice {
     }
 
     fn create_texture(&self, desc: TextureDesc) -> Result<TextureHandle> {
-        desc.check_transfer()?;
-        self.collect_garbage();
-        if desc.format.is_compressed() {
-            let caps = self.format_caps(desc.format);
-            let drawn_or_stored = [
-                TextureUsage::RENDER_TARGET,
-                TextureUsage::DEPTH_STENCIL,
-                TextureUsage::STORAGE,
-            ]
-            .into_iter()
-            .any(|u| desc.usage.contains(u));
-            if !caps.sampled {
-                return Err(GpuError::Unsupported(format!(
-                    "{:?} is not supported on this device",
-                    desc.format
-                )));
-            }
-            if drawn_or_stored {
-                return Err(GpuError::Unsupported(format!(
-                    "{:?} is sampled only: no render target, depth or storage use",
-                    desc.format
-                )));
-            }
-        }
-        let depth_stencil = desc.format.is_depth_stencil();
-        if desc.usage.contains(TextureUsage::DEPTH_STENCIL) && !depth_stencil {
-            return Err(GpuError::InvalidUsage(UsageError::BindingMismatch(
-                "DEPTH_STENCIL usage requires a depth/stencil format".into(),
-            )));
-        }
-        let mip_levels = desc.mip_levels.max(1);
-        let array_layers = desc.array_layers.max(1);
-        let depth = if desc.dimension == TexDim::D3 {
-            desc.depth.max(1)
-        } else {
-            1
-        };
-        if desc.dimension == TexDim::Cube && array_layers != 6 {
-            return Err(GpuError::InvalidUsage(UsageError::BindingMismatch(
-                format!("TexDim::Cube requires array_layers == 6, got {array_layers}"),
-            )));
-        }
-        let storage = desc.usage.contains(TextureUsage::STORAGE);
-        if storage {
-            if desc.dimension != TexDim::D2 || array_layers != 1 {
-                return Err(GpuError::InvalidUsage(UsageError::BindingMismatch(
-                    "a STORAGE texture must be 2D with one layer".into(),
-                )));
-            }
-            if desc.usage.contains(TextureUsage::RENDER_TARGET)
-                || desc.usage.contains(TextureUsage::DEPTH_STENCIL)
-            {
-                return Err(GpuError::InvalidUsage(UsageError::BindingMismatch(
-                    "a STORAGE texture cannot also be drawn into".into(),
-                )));
-            }
-            if self.bindless.storage_capacity == 0 {
-                return Err(GpuError::Unsupported(
-                    "this device cannot store to textures from compute".into(),
-                ));
-            }
-            if !self.format_caps(desc.format).storage {
-                return Err(GpuError::Unsupported(format!(
-                    "{:?} cannot be a storage texture on this device",
-                    desc.format
-                )));
-            }
-        }
+        self.create_texture_with(desc, None)
+    }
 
-        let format = self.inner.vk_format(desc.format);
-        let mut usage = vk::ImageUsageFlags::empty();
-        if desc.usage.contains(TextureUsage::SAMPLED) {
-            usage |= vk::ImageUsageFlags::SAMPLED;
-        }
-        if desc.usage.contains(TextureUsage::STORAGE) {
-            usage |= vk::ImageUsageFlags::STORAGE;
-        }
-        if desc.usage.contains(TextureUsage::RENDER_TARGET) {
-            usage |= if depth_stencil {
-                vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
-            } else {
-                vk::ImageUsageFlags::COLOR_ATTACHMENT
-            };
-        }
-        if desc.usage.contains(TextureUsage::DEPTH_STENCIL) {
-            usage |= vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
-        }
-        if desc.usage.contains(TextureUsage::TRANSFER_SRC) {
-            usage |= vk::ImageUsageFlags::TRANSFER_SRC;
-        }
-        if desc.usage.contains(TextureUsage::TRANSFER_DST) {
-            usage |= vk::ImageUsageFlags::TRANSFER_DST;
-        }
-
-        let image_type = match desc.dimension {
-            TexDim::D2 | TexDim::Cube => vk::ImageType::TYPE_2D,
-            TexDim::D3 => vk::ImageType::TYPE_3D,
-        };
-        let flags = if desc.dimension == TexDim::Cube {
-            vk::ImageCreateFlags::CUBE_COMPATIBLE
-        } else {
-            vk::ImageCreateFlags::empty()
-        };
-
-        let (sharing_mode, families) = self.inner.sharing();
-        let image_info = vk::ImageCreateInfo {
-            flags,
-            image_type,
-            format,
-            extent: vk::Extent3D {
-                width: desc.width,
-                height: desc.height,
-                depth,
-            },
-            mip_levels,
-            array_layers,
-            samples: vk::SampleCountFlags::TYPE_1,
-            tiling: vk::ImageTiling::OPTIMAL,
-            usage,
-            initial_layout: vk::ImageLayout::UNDEFINED,
-            sharing_mode,
-            queue_family_index_count: families.len() as u32,
-            p_queue_family_indices: families.as_ptr(),
-            ..Default::default()
-        };
-        let image = unsafe {
-            self.inner
-                .device
-                .create_image(&image_info, None)
-                .map_err(|e| GpuError::Backend(format!("vkCreateImage: {e}")))?
-        };
-        let mut dedicated = vk::MemoryDedicatedRequirements::default();
-        let mut requirements = vk::MemoryRequirements2::default().push_next(&mut dedicated);
-        unsafe {
-            self.inner.device.get_image_memory_requirements2(
-                &vk::ImageMemoryRequirementsInfo2::default().image(image),
-                &mut requirements,
-            );
-        }
-        let mem_reqs = requirements.memory_requirements;
-        let Some(type_index) = self.find_memory_type(
-            mem_reqs.memory_type_bits,
-            vk::MemoryPropertyFlags::DEVICE_LOCAL,
-        ) else {
-            unsafe { self.inner.device.destroy_image(image, None) };
-            return Err(GpuError::OutOfMemory(MemoryUsage::GpuOnly));
-        };
-        let allocation = match self.image_memory.lock().unwrap().allocate(
-            &self.inner.device,
-            image,
-            mem_reqs,
-            type_index,
-            dedicated.requires_dedicated_allocation == vk::TRUE
-                || dedicated.prefers_dedicated_allocation == vk::TRUE,
-        ) {
-            Ok(allocation) => allocation,
-            Err(error) => {
-                unsafe { self.inner.device.destroy_image(image, None) };
-                return Err(error);
-            }
-        };
-        if let Err(e) = unsafe {
-            self.inner
-                .device
-                .bind_image_memory(image, allocation.memory(), allocation.offset())
-        } {
-            unsafe { self.inner.device.destroy_image(image, None) };
-            return Err(GpuError::Backend(format!("vkBindImageMemory: {e}")));
-        }
-        let view_type = match desc.dimension {
-            TexDim::D2 if array_layers > 1 => vk::ImageViewType::TYPE_2D_ARRAY,
-            TexDim::D2 => vk::ImageViewType::TYPE_2D,
-            TexDim::D3 => vk::ImageViewType::TYPE_3D,
-            TexDim::Cube => vk::ImageViewType::CUBE,
-        };
-        let view = unsafe {
-            match self.inner.device.create_image_view(
-                &vk::ImageViewCreateInfo {
-                    image,
-                    view_type,
-                    format,
-                    subresource_range: vk::ImageSubresourceRange {
-                        aspect_mask: if depth_stencil {
-                            if desc.format == Format::Depth24PlusStencil8
-                                && !desc.usage.contains(TextureUsage::SAMPLED)
-                            {
-                                vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL
-                            } else {
-                                vk::ImageAspectFlags::DEPTH
-                            }
-                        } else {
-                            vk::ImageAspectFlags::COLOR
-                        },
-                        base_mip_level: 0,
-                        level_count: mip_levels,
-                        base_array_layer: 0,
-                        layer_count: array_layers,
-                    },
-                    ..Default::default()
-                },
-                None,
-            ) {
-                Ok(v) => v,
+    fn create_textures(&self, descs: &[TextureDesc]) -> Result<Vec<TextureHandle>> {
+        let mut made = Vec::with_capacity(descs.len());
+        let mut storage = Vec::new();
+        for &desc in descs {
+            match self.create_texture_with(desc, Some(&mut storage)) {
+                Ok(texture) => made.push(texture),
                 Err(e) => {
-                    self.inner.device.destroy_image(image, None);
-                    return Err(GpuError::Backend(format!("vkCreateImageView: {e}")));
-                }
-            }
-        };
-        let storage_view = if storage && mip_levels > 1 {
-            unsafe {
-                match self.inner.device.create_image_view(
-                    &vk::ImageViewCreateInfo {
-                        image,
-                        view_type: vk::ImageViewType::TYPE_2D,
-                        format,
-                        subresource_range: vk::ImageSubresourceRange {
-                            aspect_mask: vk::ImageAspectFlags::COLOR,
-                            base_mip_level: 0,
-                            level_count: 1,
-                            base_array_layer: 0,
-                            layer_count: 1,
-                        },
-                        ..Default::default()
-                    },
-                    None,
-                ) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        self.inner.device.destroy_image_view(view, None);
-                        self.inner.device.destroy_image(image, None);
-                        return Err(GpuError::Backend(format!("vkCreateImageView: {e}")));
+                    for texture in made {
+                        self.destroy_texture(texture);
                     }
+                    return Err(e);
                 }
             }
-        } else {
-            vk::ImageView::null()
-        };
-        let handle = self.textures.lock().unwrap().insert(VulkanTexture {
-            image,
-            view,
-            _allocation: allocation,
-            format,
-            extent: vk::Extent2D {
-                width: desc.width,
-                height: desc.height,
-            },
-            depth,
-            mip_levels,
-            array_layers,
-            usage,
-            hal_format: desc.format,
-            ready: vec![0; array_layers as usize],
-            resting: VulkanTexture::resting_layout(usage),
-            storage_view,
-            level_views: Vec::new(),
-            bound_sampler: None,
-        });
-        if storage && let Err(e) = self.init_storage_texture(handle) {
-            self.destroy_texture(handle);
+        }
+        if let Err(e) = self.init_storage_textures(&storage) {
+            for texture in made {
+                self.destroy_texture(texture);
+            }
             return Err(e);
         }
-        Ok(handle)
+        Ok(made)
     }
 
     fn upload_texture_data(&self, texture: TextureHandle, data: &[u8]) -> Result<()> {

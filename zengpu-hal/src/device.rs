@@ -227,6 +227,24 @@ pub trait GpuDevice: Send + Sync {
 
     fn create_texture(&self, desc: TextureDesc) -> Result<TextureHandle>;
 
+    /// Creates `descs` in order, all or none: on error nothing is left behind. Backends may share
+    /// setup work across the batch. The default calls `create_texture` for each.
+    fn create_textures(&self, descs: &[TextureDesc]) -> Result<Vec<TextureHandle>> {
+        let mut made = Vec::with_capacity(descs.len());
+        for &desc in descs {
+            match self.create_texture(desc) {
+                Ok(texture) => made.push(texture),
+                Err(e) => {
+                    for texture in made {
+                        self.destroy_texture(texture);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        Ok(made)
+    }
+
     /// Uploads tightly packed pixels in the texture's creation format (RGBA8 is 4 bytes per pixel).
     /// Blocks until done.
     fn upload_texture_data(&self, texture: TextureHandle, data: &[u8]) -> Result<()>;
