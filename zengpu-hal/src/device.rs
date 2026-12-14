@@ -2,6 +2,7 @@
 //! select at runtime.
 
 use core::any::Any;
+use core::ptr::NonNull;
 use core::time::Duration;
 
 use crate::caps::ComputeCaps;
@@ -107,6 +108,14 @@ pub trait GpuDevice: Send + Sync {
     /// Never blocks. The default returns `false`.
     fn buffer_busy(&self, _buffer: BufferHandle) -> bool {
         false
+    }
+
+    /// Address and length of `buffer` in host memory, for a buffer the CPU can read in place, such
+    /// as one of `MemoryUsage::Host`. It stays valid until the buffer is destroyed. Reading it
+    /// races with device work that writes the buffer, so the caller waits for that work first.
+    /// The default returns `None`.
+    fn host_address(&self, _buffer: BufferHandle) -> Option<(NonNull<u8>, usize)> {
+        None
     }
 
     /// Copies `data` into `buffer` and returns once it is visible to later work. Waits only for
