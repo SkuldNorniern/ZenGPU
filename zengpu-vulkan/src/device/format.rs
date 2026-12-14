@@ -86,7 +86,7 @@ pub(crate) fn buffer_usage_to_vk(usage: BufferUsage) -> vk::BufferUsageFlags {
 pub(crate) fn memory_usage_to_vk(usage: MemoryUsage) -> vk::MemoryPropertyFlags {
     match usage {
         MemoryUsage::GpuOnly => vk::MemoryPropertyFlags::DEVICE_LOCAL,
-        MemoryUsage::Upload => {
+        MemoryUsage::Upload | MemoryUsage::Host => {
             vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT
         }
         MemoryUsage::CpuToGpu => {
