@@ -264,6 +264,8 @@ pub(crate) struct VulkanBuffer {
     pub size: u64,
     pub usage: BufferUsage,
     pub mapped: *mut u8,
+    /// Host memory the host reads at memory speed, for `MemoryUsage::Host`.
+    pub cached: bool,
 }
 
 unsafe impl Send for VulkanBuffer {}

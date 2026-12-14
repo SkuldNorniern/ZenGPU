@@ -332,6 +332,7 @@ impl VulkanDevice {
 mod tests {
     use super::*;
     use crate::instance::VulkanInstance;
+    use std::slice;
     use zengpu_hal::{AdapterRequest, BufferCopyOp, DeviceRequest, GpuInstance};
 
     fn device() -> Option<Box<dyn GpuDevice>> {
@@ -378,6 +379,12 @@ mod tests {
         device.write_buffer(host, 0, &vec![0; 1 << 20]).unwrap();
         device.copy_buffer(vram, 0, host, 0, 1 << 20).unwrap();
         assert_eq!(device.read_buffer(host, 0, 1 << 20).unwrap(), data);
+        if let Some((at, len)) = device.host_address(host) {
+            // SAFETY: the buffer is alive and no device work is pending on it.
+            let seen = unsafe { slice::from_raw_parts(at.as_ptr(), len) };
+            assert_eq!(seen, &data[..]);
+        }
+        assert!(device.host_address(vram).is_none());
         device.destroy_buffer(host);
         device.destroy_buffer(vram);
     }

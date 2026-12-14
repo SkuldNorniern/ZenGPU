@@ -756,7 +756,7 @@ impl VulkanDevice {
         let mem_props = &self.inner.memory_properties;
         if usage == MemoryUsage::Host {
             let wanted = memory_usage_to_vk(usage);
-            return (0..mem_props.memory_type_count)
+            let mut types: Vec<u32> = (0..mem_props.memory_type_count)
                 .filter(|&i| {
                     let flags = mem_props.memory_types[i as usize].property_flags;
                     type_bits & (1 << i) != 0
@@ -764,6 +764,13 @@ impl VulkanDevice {
                         && !flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
                 })
                 .collect();
+            // Cached first, so the host reads its own buffers at memory speed.
+            types.sort_by_key(|&i| {
+                !mem_props.memory_types[i as usize]
+                    .property_flags
+                    .contains(vk::MemoryPropertyFlags::HOST_CACHED)
+            });
+            return types;
         }
         let mut candidates = Vec::with_capacity(2);
         if let Some(preferred) = self.find_memory_type(type_bits, memory_usage_to_vk(usage)) {

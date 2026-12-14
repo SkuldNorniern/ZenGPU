@@ -1,4 +1,5 @@
 use super::*;
+use std::ptr::NonNull;
 use zengpu_hal::{
     BackendPreference, ComputeCaps, DType, Format, FormatCaps, MmaShape, PipelineStats,
     ReadSubmission, Reduction, TextureRegion, TextureWrite, TransferCaps,
@@ -167,7 +168,10 @@ impl GpuDevice for VulkanDevice {
     }
 
     fn trim_memory(&self) -> u64 {
-        let images = self.image_memory.lock().map_or(0, |mut memory| memory.trim(0));
+        let images = self
+            .image_memory
+            .lock()
+            .map_or(0, |mut memory| memory.trim(0));
         self.trim_staging_memory() + self.trim_buffer_staging() + images
     }
 
@@ -274,12 +278,20 @@ impl GpuDevice for VulkanDevice {
             size: desc.size,
             usage: desc.usage,
             mapped,
+            cached: desc.memory == MemoryUsage::Host
+                && actual_flags.contains(vk::MemoryPropertyFlags::HOST_CACHED),
         });
         drop(buffers);
         if desc.usage.contains(BufferUsage::STORAGE) {
             self.bind_buffer_to_bindless(handle.index(), vk_buf, alloc_size);
         }
         Ok(handle)
+    }
+
+    fn host_address(&self, buffer: BufferHandle) -> Option<(NonNull<u8>, usize)> {
+        let buffers = self.buffers.lock().ok()?;
+        let b = buffers.get(buffer).filter(|b| b.cached)?;
+        Some((NonNull::new(b.mapped)?, usize::try_from(b.size).ok()?))
     }
 
     fn buffer_size(&self, buffer: BufferHandle) -> Result<u64> {
