@@ -14,6 +14,7 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::mem::{take, zeroed};
 use std::path::{Path, PathBuf};
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, yield_now};
@@ -579,6 +580,8 @@ struct CudaBuffer {
     ptr: u64,
     len: u64,
     usage: BufferUsage,
+    /// Managed memory kept on the host, for `MemoryUsage::Host`.
+    host: bool,
 }
 
 struct CudaShader {
@@ -2102,6 +2105,7 @@ impl CudaDevice {
                         ptr,
                         len: desc.size,
                         usage: desc.usage,
+                        host,
                     })
                 })
         })
@@ -2520,6 +2524,26 @@ impl GpuDevice for CudaDevice {
 
     fn create_buffer(&self, desc: BufferDesc) -> Result<BufferHandle> {
         self.alloc_buffer(desc, desc.memory == zengpu_hal::MemoryUsage::Host)
+    }
+
+    fn host_address(&self, buffer: BufferHandle) -> Option<(NonNull<u8>, usize)> {
+        let (ptr, len) = {
+            let buffers = self.buffers.lock().ok()?;
+            let b = buffers.get(buffer).filter(|b| b.host)?;
+            (b.ptr, usize::try_from(b.len).ok()?)
+        };
+        // Without concurrent managed access the host may not touch managed
+        // memory while any kernel runs.
+        let concurrent = self.shared.with_current(|| {
+            let mut dev: sys::CUdevice = 0;
+            // SAFETY: the context is current; writes one device ordinal.
+            cu(unsafe { sys::cuCtxGetDevice(&mut dev) })?;
+            device_attribute(dev, sys::CU_DEVICE_ATTRIBUTE_CONCURRENT_MANAGED_ACCESS)
+        });
+        match concurrent {
+            Ok(1) => NonNull::new(ptr as usize as *mut u8).map(|p| (p, len)),
+            _ => None,
+        }
     }
 
     fn buffer_size(&self, buffer: BufferHandle) -> Result<u64> {

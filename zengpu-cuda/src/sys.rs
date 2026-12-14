@@ -45,6 +45,7 @@ pub(crate) const CU_DEVICE_ATTRIBUTE_WARP_SIZE: u32 = 10;
 pub(crate) const CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT: u32 = 16;
 pub(crate) const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: u32 = 75;
 pub(crate) const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: u32 = 76;
+pub(crate) const CU_DEVICE_ATTRIBUTE_CONCURRENT_MANAGED_ACCESS: u32 = 89;
 
 /// Version 1 layout, taken by the unversioned graph kernel node entry points.
 #[repr(C)]
