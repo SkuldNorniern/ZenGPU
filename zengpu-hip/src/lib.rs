@@ -24,6 +24,7 @@ use std::hint::spin_loop;
 use std::mem::take;
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::{sleep, yield_now};
@@ -1754,6 +1755,11 @@ impl GpuDevice for HipDevice {
 
     fn buffer_size(&self, buffer: BufferHandle) -> Result<u64> {
         Ok(self.core.buffer(buffer)?.size as u64)
+    }
+
+    fn host_address(&self, buffer: BufferHandle) -> Option<(NonNull<u8>, usize)> {
+        let b = self.core.buffer(buffer).ok()?;
+        Some((NonNull::new(b.host.cast())?, b.size))
     }
 
     fn write_buffer(&self, buffer: BufferHandle, offset: u64, data: &[u8]) -> Result<()> {
@@ -3545,6 +3551,10 @@ extern "C" __global__ void slow_copy(const float* in, float* out, unsigned int n
         .unwrap();
         let want: Vec<f32> = (0..N).map(|i| i as f32 + 2.0).collect();
         assert_eq!(floats(&device.read_buffer(host, 0, size).unwrap()), want);
+        let (at, len) = device.host_address(host).unwrap();
+        let seen = unsafe { std::slice::from_raw_parts(at.as_ptr(), len) };
+        assert_eq!(floats(seen), want);
+        assert!(device.host_address(y).is_none());
         device.destroy_pipeline(copy);
         device.destroy_shader(shader);
         device.destroy_buffer(host);
