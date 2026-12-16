@@ -582,6 +582,8 @@ struct HipBuffer {
     host: *mut c_void,
     /// Allocated bytes at `ptr`: `size`, or more for a cached block.
     block: usize,
+    /// Host memory another device owns, left to it on free.
+    borrowed: bool,
 }
 
 impl HipBuffer {
@@ -858,6 +860,9 @@ impl HipCore {
     }
 
     fn free(&self, buffer: HipBuffer) {
+        if buffer.borrowed {
+            return;
+        }
         if !buffer.host.is_null() {
             alloc::free_host_later(buffer.host);
             return;
@@ -1750,6 +1755,7 @@ impl GpuDevice for HipDevice {
             usage: desc.usage,
             host,
             block,
+            borrowed: false,
         }))
     }
 
@@ -1760,6 +1766,25 @@ impl GpuDevice for HipDevice {
     fn host_address(&self, buffer: BufferHandle) -> Option<(NonNull<u8>, usize)> {
         let b = self.core.buffer(buffer).ok()?;
         Some((NonNull::new(b.host.cast())?, b.size))
+    }
+
+    /// ROCm maps pinned host memory into every device, so this device takes its own address of it.
+    fn adopt_host(&self, ptr: NonNull<u8>, len: usize, usage: BufferUsage) -> Result<BufferHandle> {
+        self.core.activate()?;
+        let mut dev: *mut c_void = ptr::null_mut();
+        // SAFETY: writes one device address for a host pointer the caller vouches for.
+        self.core.check(
+            unsafe { hipHostGetDevicePointer(&mut dev, ptr.as_ptr().cast(), 0) },
+            "hipHostGetDevicePointer (adopted)",
+        )?;
+        Ok(lock(&self.core.buffers)?.insert(HipBuffer {
+            ptr: dev,
+            size: len,
+            usage,
+            host: ptr.as_ptr().cast(),
+            block: len,
+            borrowed: true,
+        }))
     }
 
     fn write_buffer(&self, buffer: BufferHandle, offset: u64, data: &[u8]) -> Result<()> {
@@ -3432,6 +3457,50 @@ extern "C" __global__ __launch_bounds__(64) void small(unsigned int* out) {
         assert_eq!(dst_dev.read_buffer(dst, 0, bytes as u64).unwrap(), data);
         src_dev.destroy_buffer(src);
         dst_dev.destroy_buffer(dst);
+    }
+
+    /// One host buffer on two devices: each writes its half through its own handle.
+    #[test]
+    fn adopted_host_buffer_is_shared() {
+        let Some(inst) = try_instance() else { return };
+        let adapters = inst.enumerate_adapters();
+        if adapters.len() < 2 {
+            return;
+        }
+        let a = adapters[0].open(DeviceRequest::default()).unwrap();
+        let b = adapters[1].open(DeviceRequest::default()).unwrap();
+        let usage = BufferUsage::STORAGE | BufferUsage::TRANSFER_SRC | BufferUsage::TRANSFER_DST;
+        let shared = a
+            .create_buffer(BufferDesc {
+                size: 8192,
+                usage,
+                memory: MemoryUsage::Host,
+            })
+            .unwrap();
+        let (ptr, len) = a.host_address(shared).unwrap();
+        let other = b.adopt_host(ptr, len, usage).unwrap();
+        let src_a = buffer(
+            a.as_ref(),
+            4096,
+            BufferUsage::STORAGE | BufferUsage::TRANSFER_SRC,
+        );
+        let src_b = buffer(
+            b.as_ref(),
+            4096,
+            BufferUsage::STORAGE | BufferUsage::TRANSFER_SRC,
+        );
+        a.write_buffer(src_a, 0, &[1u8; 4096]).unwrap();
+        b.write_buffer(src_b, 0, &[2u8; 4096]).unwrap();
+        a.copy_buffer(src_a, 0, shared, 0, 4096).unwrap();
+        b.copy_buffer(src_b, 0, other, 4096, 4096).unwrap();
+        // SAFETY: both copies are done and nothing else writes the buffer.
+        let host = unsafe { from_raw_parts(ptr.as_ptr(), len) };
+        assert!(host[..4096].iter().all(|&v| v == 1));
+        assert!(host[4096..].iter().all(|&v| v == 2));
+        b.destroy_buffer(other);
+        a.destroy_buffer(shared);
+        a.destroy_buffer(src_a);
+        b.destroy_buffer(src_b);
     }
 
     fn open_device() -> Option<Box<dyn GpuDevice>> {

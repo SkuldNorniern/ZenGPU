@@ -118,6 +118,22 @@ pub trait GpuDevice: Send + Sync {
         None
     }
 
+    /// A buffer of this device over `len` bytes of host memory at `ptr`, which another device of
+    /// the same backend gave from `host_address` of a `MemoryUsage::Host` buffer, so both devices
+    /// read and write one allocation. Destroying it leaves the memory to its owner, whose buffer
+    /// must outlive it and every submission that uses it. The default returns
+    /// `GpuError::Unsupported`.
+    fn adopt_host(
+        &self,
+        _ptr: NonNull<u8>,
+        _len: usize,
+        _usage: BufferUsage,
+    ) -> Result<BufferHandle> {
+        Err(GpuError::Unsupported(
+            "adopting host memory of another device".into(),
+        ))
+    }
+
     /// Copies `data` into `buffer` and returns once it is visible to later work. Waits only for
     /// pending submissions that use `buffer`, never for unrelated work.
     fn write_buffer(&self, buffer: BufferHandle, offset: u64, data: &[u8]) -> Result<()>;
