@@ -3552,7 +3552,7 @@ extern "C" __global__ void slow_copy(const float* in, float* out, unsigned int n
         let want: Vec<f32> = (0..N).map(|i| i as f32 + 2.0).collect();
         assert_eq!(floats(&device.read_buffer(host, 0, size).unwrap()), want);
         let (at, len) = device.host_address(host).unwrap();
-        let seen = unsafe { std::slice::from_raw_parts(at.as_ptr(), len) };
+        let seen = unsafe { from_raw_parts(at.as_ptr(), len) };
         assert_eq!(floats(seen), want);
         assert!(device.host_address(y).is_none());
         device.destroy_pipeline(copy);
