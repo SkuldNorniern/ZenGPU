@@ -253,6 +253,7 @@ impl Drop for VulkanDeviceInner {
         unsafe {
             let _ = self.device.device_wait_idle();
             self.device.destroy_fence(self.probe, None);
+            let _lifecycle = crate::instance::lifecycle();
             self.device.destroy_device(None);
         }
     }

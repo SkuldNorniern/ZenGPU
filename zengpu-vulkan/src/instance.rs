@@ -3,7 +3,7 @@ use std::{
     cmp::Reverse,
     ffi::{CStr, c_char, c_void},
     ptr,
-    sync::Arc,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
 use ash::{Entry, Instance, ext, khr, vk};
@@ -26,6 +26,13 @@ fn validation_asked() -> bool {
         Ok("0") => false,
         _ => cfg!(debug_assertions),
     }
+}
+
+/// Held while an instance or device is made or destroyed. The validation layer crashes when
+/// several threads do that at once.
+pub(crate) fn lifecycle() -> MutexGuard<'static, ()> {
+    static LIFECYCLE: Mutex<()> = Mutex::new(());
+    LIFECYCLE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 unsafe extern "system" fn vulkan_debug_callback(
@@ -63,6 +70,7 @@ unsafe impl Sync for VulkanShared {}
 
 impl Drop for VulkanShared {
     fn drop(&mut self) {
+        let _lifecycle = lifecycle();
         unsafe {
             if let Some((du, messenger)) = self.debug_utils.take() {
                 du.destroy_debug_utils_messenger(messenger, None);
@@ -206,6 +214,7 @@ impl VulkanInstance {
             ..Default::default()
         };
 
+        let _lifecycle = lifecycle();
         let instance = unsafe {
             entry
                 .create_instance(&create_info, None)

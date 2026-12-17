@@ -385,6 +385,7 @@ impl VulkanDevice {
         };
 
         let device = unsafe {
+            let _lifecycle = crate::instance::lifecycle();
             shared
                 .instance
                 .create_device(physical, &device_create_info, None)
