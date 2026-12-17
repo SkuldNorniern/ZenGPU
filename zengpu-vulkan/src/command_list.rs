@@ -1138,18 +1138,24 @@ impl RenderCommands for VulkanCommandList {
             return;
         }
         if desc.color.len() > MAX_COLOR_ATTACHMENTS {
-            self.fail(GpuError::InvalidUsage(UsageError::BindingMismatch(format!(
-                "render pass has {} color attachments, at most {} are supported",
-                desc.color.len(),
-                MAX_COLOR_ATTACHMENTS
-            ))));
+            self.fail(GpuError::InvalidUsage(UsageError::BindingMismatch(
+                format!(
+                    "render pass has {} color attachments, at most {} are supported",
+                    desc.color.len(),
+                    MAX_COLOR_ATTACHMENTS
+                ),
+            )));
             return;
         }
         // every attachment live and one size, before anything is recorded
         {
             let targets = self.render_targets.lock().unwrap();
             let mut extent = None;
-            let handles = desc.color.iter().map(|a| a.target).chain(desc.depth.map(|d| d.target));
+            let handles = desc
+                .color
+                .iter()
+                .map(|a| a.target)
+                .chain(desc.depth.map(|d| d.target));
             for handle in handles {
                 let Some(rt) = targets.get(handle) else {
                     let error = stale(handle, &targets);
@@ -1211,7 +1217,10 @@ impl RenderCommands for VulkanCommandList {
             .chain(desc.depth.map(|d| d.target))
             .filter_map(|target| targets.get(target)?.texture)
             .collect();
-        let depth_stale = depth_info.is_none().then(|| desc.depth.map(|d| d.target)).flatten();
+        let depth_stale = depth_info
+            .is_none()
+            .then(|| desc.depth.map(|d| d.target))
+            .flatten();
         let depth_error = depth_stale.map(|t| stale(t, &targets));
         drop(targets);
         if let Some(error) = depth_error {

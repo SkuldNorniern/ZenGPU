@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 
 use ash::vk;
 use zengpu_hal::{
-    Acquire, Frame, GpuError, Result, SlotMap, Surface, SurfaceConfig, SurfaceError,
-    TargetHandle, UsageError, WindowHandles, marker,
+    Acquire, Frame, GpuError, Result, SlotMap, Surface, SurfaceConfig, SurfaceError, TargetHandle,
+    UsageError, WindowHandles, marker,
 };
 
 use crate::command_list::{COLOR_SUBRESOURCE, CmdListPool, VulkanCommandList};
