@@ -139,6 +139,9 @@ pub struct DeviceLimits {
     /// Storage texture slots (`Bindings::images`). 0 if compute cannot store to textures.
     pub max_storage_textures: u32,
     pub max_update_after_bind_descriptors: u32,
+    /// Layers of a 2D-array texture that a shader can sample through the array table. 0 if the
+    /// device cannot: callers fall back to one texture per tile.
+    pub max_texture_array_layers: u32,
     pub max_memory_allocations: u32,
     pub timestamp_supported: bool,
     /// Nanoseconds per timestamp tick.

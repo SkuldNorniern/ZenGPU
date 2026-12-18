@@ -377,6 +377,21 @@ pub trait GpuDevice: Send + Sync {
         ))
     }
 
+    /// Copies layers `0..layers` of every mip level `src` and `dst` share, on the device. Both
+    /// need the same format and size; `src` needs `TRANSFER_SRC`, `dst` `TRANSFER_DST`, and
+    /// they must be different textures. Later work sees the copy.
+    ///
+    /// This is how a layered texture grows: create a bigger one, copy the old layers over, destroy
+    /// the old one. The default refuses.
+    fn copy_texture_layers(
+        &self,
+        _src: TextureHandle,
+        _dst: TextureHandle,
+        _layers: u32,
+    ) -> Result<Submission> {
+        Err(GpuError::Unsupported("texture layer copy".into()))
+    }
+
     /// Fills the mip chain by blitting each level from the previous one at half size. Needs
     /// `mip_levels > 1` and `TRANSFER_SRC | TRANSFER_DST`.
     ///
