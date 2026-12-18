@@ -37,6 +37,12 @@ pub const MAX_GRAPHICS_BUFFERS: u32 = 31 - GRAPHICS_BUFFER_INDEX;
 pub fn lower_graphics(module: &GraphicsModule) -> Result<MslShader, Diagnostic> {
     let module = &*escape::graphics(module);
     let e = &module.entry;
+    if e.texture_arrays.is_some() {
+        return Err(Diagnostic::new(
+            DiagnosticCode::Unsupported,
+            "MSL graphics backend: texture array tables are not supported yet",
+        ));
+    }
     let mut locals: HashMap<&str, &'static str> = HashMap::new();
     let mut arrays: HashMap<&str, (&'static str, u32)> = HashMap::new();
     for (n, tid) in &e.locals {

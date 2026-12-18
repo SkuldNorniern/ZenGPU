@@ -120,6 +120,8 @@ struct Ctx<'a> {
     bufs_i32: Option<BufView>,
     bufs_u64: Option<BufView>,
     textures: Option<TextureTable>,
+    /// The 2D-array table; a sample with an `f32x3` coordinate reads it.
+    texture_arrays: Option<TextureTable>,
     is_fragment: bool,
     pc_var: Option<Id>,
     pc_ptrs: HashMap<u32, Id>,
@@ -284,7 +286,7 @@ fn lower_graphics_inner(module: &GraphicsModule) -> R<Vec<u32>> {
     };
 
     let n_buf_params = e.buf_params.len() as u32;
-    if !e.buf_params.is_empty() || e.textures.is_some() {
+    if !e.buf_params.is_empty() || e.textures.is_some() || e.texture_arrays.is_some() {
         spv.capability_runtime_descriptor_array();
     }
 
@@ -413,6 +415,22 @@ fn lower_graphics_inner(module: &GraphicsModule) -> R<Vec<u32>> {
         let var = spv.global_variable(t_ptr_table, sc::UNIFORM_CONSTANT);
         spv.decorate(var, deco::DESCRIPTOR_SET, &[0]);
         spv.decorate(var, deco::BINDING, &[1]);
+        TextureTable {
+            var,
+            t_sampled,
+            t_ptr: spv.type_pointer(sc::UNIFORM_CONSTANT, t_sampled),
+        }
+    });
+    let texture_arrays = e.texture_arrays.as_ref().map(|_| {
+        spv.capability_non_uniform_sampled_images();
+        let t_image = spv.type_image_2d_array(t_f32);
+        let t_sampled = spv.type_sampled_image(t_image);
+        let t_table = spv.type_runtime_array(t_sampled);
+        let t_ptr_table = spv.type_pointer(sc::UNIFORM_CONSTANT, t_table);
+        let var = spv.global_variable(t_ptr_table, sc::UNIFORM_CONSTANT);
+        spv.decorate(var, deco::DESCRIPTOR_SET, &[0]);
+        // the bindless set's array-image table, `SSBO_BINDING_TEXTURE_ARRAYS` in zengpu-vulkan
+        spv.decorate(var, deco::BINDING, &[6]);
         TextureTable {
             var,
             t_sampled,
@@ -593,6 +611,7 @@ fn lower_graphics_inner(module: &GraphicsModule) -> R<Vec<u32>> {
         bufs_i32,
         bufs_u64,
         textures,
+        texture_arrays,
         is_fragment,
         pc_var,
         pc_ptrs: HashMap::new(),
@@ -1055,13 +1074,18 @@ fn lower_value(ctx: &mut Ctx<'_>, expr: &IrExpr) -> R<GVal> {
             Ok(GVal { id, ty: element })
         }
         IrExpr::Sample { index, uv, lod } => {
-            let table = ctx.textures.ok_or("internal: no texture table")?;
             let slot = lower_expr(ctx, index)?;
             let slot = scalar_to_u32(ctx, slot);
             let uv = lower_expr(ctx, uv)?;
-            if uv.ty != ctx.vec2_id {
+            // the parser builds the `(u, v, layer)` coordinate for the array table only
+            let table = if uv.ty == ctx.vec3_id {
+                ctx.texture_arrays
+            } else if uv.ty == ctx.vec2_id {
+                ctx.textures
+            } else {
                 return Err("texture coordinates must be f32x2".into());
             }
+            .ok_or("internal: no texture table")?;
             let ptr = ctx.spv.op_access_chain(table.t_ptr, table.var, &[slot]);
             let image = ctx.spv.op_load(table.t_sampled, ptr);
             // the slot is an expression, it may differ across a draw's invocations
@@ -2276,6 +2300,48 @@ pub(crate) mod tests {
         }
         assert_eq!(dref_samples, 1, "OpImageSampleDrefExplicitLod");
         assert_eq!(depth_images, 1, "table image declared Depth=1");
+    }
+
+    #[test]
+    fn array_samples_use_an_arrayed_image_at_binding_6() {
+        let words = lower(
+            r#"
+            push P { slot: u32, layer: u32 }
+            fragment fs(@location(0) uv: f32x2, arr: texture_arrays, p: P) -> f32x4 {
+                arr[p.slot].sample(uv, p.layer) + arr[p.slot].sample_level(uv, p.layer, 1.0)
+            }
+            "#,
+        );
+        validate(&words);
+        // OpTypeImage: id, sampled type, dim (1 = 2D), depth, arrayed, ms, sampled
+        let (mut samples, mut arrayed, mut at) = (0, 0, 5);
+        let mut binding = None;
+        while at < words.len() {
+            let (count, opcode) = ((words[at] >> 16) as usize, words[at] & 0xffff);
+            if opcode == 87 || opcode == 88 {
+                samples += 1;
+            }
+            if opcode == 25 && words[at + 3] == 1 && words[at + 5] == 1 {
+                arrayed += 1;
+            }
+            if opcode == 71 && words.get(at + 2) == Some(&super::deco::BINDING) {
+                binding = Some(words[at + 3]);
+            }
+            at += count.max(1);
+        }
+        assert_eq!(samples, 2, "implicit and explicit lod samples");
+        assert_eq!(arrayed, 1, "one 2D arrayed image type");
+        assert_eq!(binding, Some(6));
+    }
+
+    #[test]
+    fn array_tables_refuse_comparison_samples() {
+        assert!(
+            parse_zsl(
+                "fragment fs(@location(0) uv: f32x2, arr: texture_arrays) -> f32x4 { f32x4(arr[0].sample_compare(uv, 0, 0.5)) }"
+            )
+            .is_err()
+        );
     }
 
     #[test]

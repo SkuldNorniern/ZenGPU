@@ -466,6 +466,7 @@ pub fn graphics(module: &GraphicsModule) -> Cow<'_, GraphicsModule> {
     names.extend(e.scalar_params.iter().map(|s| s.name.as_str()));
     names.extend(e.buf_params.iter().map(String::as_str));
     names.extend(e.textures.as_deref());
+    names.extend(e.texture_arrays.as_deref());
     names.extend(e.locals.iter().map(|(n, _)| n.as_str()));
     stmt_names(&e.body, &mut names);
     let map = spellings(names.into_iter());
@@ -480,6 +481,9 @@ pub fn graphics(module: &GraphicsModule) -> Cow<'_, GraphicsModule> {
         .for_each(|s| rename(&mut s.name, &map));
     e.buf_params.iter_mut().for_each(|b| rename(b, &map));
     if let Some(t) = &mut e.textures {
+        rename(t, &map);
+    }
+    if let Some(t) = &mut e.texture_arrays {
         rename(t, &map);
     }
     e.locals.iter_mut().for_each(|(n, _)| rename(n, &map));

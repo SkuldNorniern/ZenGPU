@@ -14,6 +14,7 @@ impl<'a> Parser<'a> {
             push_param: None,
             buffers: HashMap::new(),
             textures: None,
+            texture_arrays: None,
             locals: HashMap::new(),
             locals_order: Vec::new(),
             renames: HashMap::new(),
@@ -80,6 +81,7 @@ impl<'a> Parser<'a> {
                 buf_params,
                 textures: ctx.textures.clone(),
                 compare_textures: ctx.compares.get(),
+                texture_arrays: ctx.texture_arrays.clone(),
                 varyings,
                 locals,
                 body,
@@ -155,6 +157,11 @@ impl<'a> Parser<'a> {
                     return self.err("only one `textures` parameter is supported");
                 }
                 ctx.textures = Some(name);
+            } else if self.eat_kw("texture_arrays") {
+                if ctx.texture_arrays.is_some() {
+                    return self.err("only one `texture_arrays` parameter is supported");
+                }
+                ctx.texture_arrays = Some(name);
             } else if self.eat_kw("device") {
                 let writable = self.eat_kw("mut");
                 if !self.eat_kw("buffer") {

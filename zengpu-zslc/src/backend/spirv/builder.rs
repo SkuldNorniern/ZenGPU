@@ -942,6 +942,17 @@ impl SpvBuilder {
         id
     }
 
+    /// A sampled colour image, 2D and arrayed: sampled with an `f32x3` of `(u, v, layer)`.
+    pub fn type_image_2d_array(&mut self, sampled: Id) -> Id {
+        let id = self.fresh_id();
+        emit(
+            &mut self.types,
+            op::TYPE_IMAGE,
+            &[id.0, sampled.0, 1, 0, 1, 0, 1, 0],
+        );
+        id
+    }
+
     pub fn type_storage_image_2d(&mut self, sampled: Id) -> Id {
         let id = self.fresh_id();
         emit(

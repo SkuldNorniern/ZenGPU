@@ -203,8 +203,9 @@ impl<'a> Parser<'a> {
                     }
                     return self.parse_g_postfix(ctx, IrExpr::ScalarParam(field));
                 }
-                if ctx.textures.as_deref() == Some(name.as_str()) {
-                    let sample = self.parse_g_sample(ctx)?;
+                let plain = ctx.textures.as_deref() == Some(name.as_str());
+                if plain || ctx.texture_arrays.as_deref() == Some(name.as_str()) {
+                    let sample = self.parse_g_sample(ctx, !plain)?;
                     if matches!(sample, IrExpr::SampleCompare { .. }) {
                         return Ok(sample);
                     }
@@ -240,7 +241,9 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_g_sample(&mut self, ctx: &GfxCtx) -> Result<IrExpr, ParseError> {
+    /// `arrays` picks the texture-array table: `.sample(uv, layer)` and
+    /// `.sample_level(uv, layer, lod)`. The layer rides as the third coordinate.
+    fn parse_g_sample(&mut self, ctx: &GfxCtx, arrays: bool) -> Result<IrExpr, ParseError> {
         self.expect(&Tok::LBracket, "`[` to pick a texture slot")?;
         let index = self.parse_g_expr(ctx)?;
         self.expect(&Tok::RBracket, "`]`")?;
@@ -258,6 +261,9 @@ impl<'a> Parser<'a> {
         };
         self.expect(&Tok::LParen, "`(`")?;
         let uv = self.parse_g_expr(ctx)?;
+        if compare && arrays {
+            return self.err("`.sample_compare` is not available on texture arrays");
+        }
         if compare {
             self.expect(&Tok::Comma, "`,` before the depth reference")?;
             let depth = self.parse_g_expr(ctx)?;
@@ -270,6 +276,23 @@ impl<'a> Parser<'a> {
                 depth: Box::new(depth),
             });
         }
+        let uv = if arrays {
+            self.expect(&Tok::Comma, "`,` before the layer")?;
+            let layer = self.parse_g_expr(ctx)?;
+            IrExpr::Construct {
+                ty: None,
+                dim: 3,
+                args: vec![
+                    uv,
+                    IrExpr::Builtin {
+                        func: BuiltinFn::F32,
+                        args: vec![layer],
+                    },
+                ],
+            }
+        } else {
+            uv
+        };
         let lod = if explicit {
             self.expect(&Tok::Comma, "`,` before the level")?;
             Some(Box::new(self.parse_g_expr(ctx)?))

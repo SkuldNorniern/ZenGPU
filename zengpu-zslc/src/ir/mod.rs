@@ -191,6 +191,8 @@ pub struct GraphicsEntry {
     pub textures: Option<String>,
     /// The body calls `sample_compare`, so the texture table holds depth images.
     pub compare_textures: bool,
+    /// Name of the bindless texture-array table, sampled as `name[slot].sample(uv, layer)`.
+    pub texture_arrays: Option<String>,
     /// Vertex varying outputs. Empty for fragment shaders and for position-only vertex shaders.
     pub varyings: Vec<TypeId>,
     pub locals: Vec<(String, TypeId)>,

@@ -126,6 +126,7 @@ pub(super) struct GfxCtx {
     /// Each buffer's writability and element type.
     pub(super) buffers: HashMap<String, (bool, TypeId)>,
     pub(super) textures: Option<String>,
+    pub(super) texture_arrays: Option<String>,
     pub(super) locals: HashMap<String, TypeId>,
     pub(super) locals_order: Vec<(String, TypeId)>,
     /// Names a `let` shadowed, to the fresh local each now means; a block puts them back.
