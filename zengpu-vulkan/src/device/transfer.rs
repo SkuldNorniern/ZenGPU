@@ -1,11 +1,14 @@
 //! Moves texels between host, buffers and texture parts without waiting for the GPU.
 //!
-//! Host data goes through one reused staging ring. A span returns once the submission reading it
-//! finishes; the ring grows when a write does not fit. Busy-ring overflow uses a bounded buffer
-//! pool. Each copy ends with a barrier for whatever reads next.
+//! Host data goes through a few reused staging blocks. A span returns once the submission reading
+//! it finishes; a busy block makes the next one, and only writes past the blocks use the bounded
+//! overflow pool. `queue_texture_writes` shares one submit among writes until a flush. Each copy
+//! ends with a barrier for whatever reads next.
 
 use std::collections::{HashSet, VecDeque};
+use std::mem;
 use std::ptr::copy_nonoverlapping;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use ash::{Device, vk};
 use zengpu_hal::{
@@ -18,8 +21,11 @@ use crate::barrier;
 
 /// Ring starts at this size and doubles up to `RING_MAX`.
 const RING_START: u64 = 4 << 20;
-/// Writes bigger than the ring get their own buffer.
+/// Writes bigger than a block get their own buffer.
 const RING_MAX: u64 = 64 << 20;
+/// A busy block makes the next one, up to these. Idle blocks stay until `trim_staging_memory`.
+const BLOCKS_MAX: usize = 8;
+const BLOCKS_MAX_BYTES: u64 = 4 * RING_MAX;
 /// Ring offsets are kept below this, which every copy accepts.
 const RING_ALIGN: u64 = 16;
 /// Bound retained overflow memory even after a burst of asynchronous uploads.
@@ -32,18 +38,31 @@ struct Span {
     serial: u64,
 }
 
-#[derive(Default)]
-pub(crate) struct StagingRing {
-    buffer: Option<(BufferHandle, u64)>,
-    head: u64,
-    in_use: VecDeque<Span>,
-    spares: Vec<Spare>,
-}
-
 struct Spare {
     buffer: BufferHandle,
     size: u64,
     serial: u64,
+}
+
+/// One staging buffer cut into spans, oldest first. Offsets wrap to the start when the tail is full.
+#[derive(Default)]
+struct Cursor {
+    head: u64,
+    in_use: VecDeque<Span>,
+}
+
+struct Block {
+    buffer: BufferHandle,
+    size: u64,
+    cursor: Cursor,
+}
+
+#[derive(Default)]
+pub(crate) struct StagingRing {
+    blocks: Vec<Block>,
+    spares: Vec<Spare>,
+    submits: AtomicU64,
+    created: AtomicU64,
 }
 
 impl StagingRing {
@@ -100,6 +119,34 @@ impl StagingRing {
     }
 
     fn reclaim(&mut self, completed: u64) {
+        for block in &mut self.blocks {
+            block.cursor.reclaim(completed);
+        }
+    }
+
+    /// Room for `len` bytes in the first block that has it.
+    fn place(&mut self, len: u64) -> Option<(BufferHandle, u64)> {
+        self.blocks.iter_mut().find_map(|block| {
+            let at = block.cursor.place(len, block.size)?;
+            block.cursor.take(at, len, PENDING);
+            Some((block.buffer, at))
+        })
+    }
+
+    /// Ties the span at `start` in `buffer` to the submission that reads it.
+    fn settle(&mut self, buffer: BufferHandle, start: u64, serial: u64) {
+        if let Some(block) = self.blocks.iter_mut().find(|b| b.buffer == buffer) {
+            block.cursor.settle(start, serial);
+        }
+    }
+
+    fn block_bytes(&self) -> u64 {
+        self.blocks.iter().map(|b| b.size).sum()
+    }
+}
+
+impl Cursor {
+    fn reclaim(&mut self, completed: u64) {
         while self
             .in_use
             .front()
@@ -144,6 +191,23 @@ impl StagingRing {
     }
 }
 
+/// Texture writes copied into staging and waiting for one shared submission.
+#[derive(Default)]
+pub(crate) struct QueuedWrites {
+    groups: Vec<QueuedGroup>,
+    bytes: u64,
+}
+
+struct QueuedGroup {
+    staging: BufferHandle,
+    base: u64,
+    own_buffer: bool,
+    items: Vec<(TextureHandle, TextureRegion, u64)>,
+}
+
+/// Queued bytes that force a submit, so a long queue cannot pin unbounded staging.
+const QUEUE_FLUSH_BYTES: u64 = 32 << 20;
+
 /// Serial of a span reserved for a submission not yet made: never completes until settled.
 const PENDING: u64 = u64::MAX;
 
@@ -180,11 +244,14 @@ impl VulkanDevice {
         let mut ring = self.staging.lock().unwrap();
         ring.reclaim(completed);
         let mut released = Vec::new();
-        if ring.in_use.is_empty()
-            && let Some(buffer) = ring.buffer.take()
-        {
-            released.push(buffer);
-        }
+        ring.blocks.retain(|block| {
+            if block.cursor.in_use.is_empty() {
+                released.push((block.buffer, block.size));
+                false
+            } else {
+                true
+            }
+        });
         ring.spares.retain(|spare| {
             if spare.serial != PENDING && spare.serial <= completed {
                 released.push((spare.buffer, spare.size));
@@ -201,6 +268,14 @@ impl VulkanDevice {
         bytes
     }
 
+    pub(crate) fn upload_stats_impl(&self) -> zengpu_hal::UploadStats {
+        let ring = self.staging.lock().unwrap();
+        zengpu_hal::UploadStats::new(
+            ring.submits.load(Ordering::Relaxed),
+            ring.created.load(Ordering::Relaxed),
+        )
+    }
+
     pub(crate) fn write_textures_impl(&self, writes: &[TextureWrite<'_>]) -> Result<Submission> {
         if writes.is_empty() {
             return Err(GpuError::InvalidUsage(UsageError::BindingMismatch(
@@ -215,6 +290,7 @@ impl VulkanDevice {
             sizes.push(self.check_write(write)?);
         }
         let total: u64 = sizes.iter().map(|s| s.next_multiple_of(RING_ALIGN)).sum();
+        self.flush_queued_writes()?;
         let (staging, base, own_buffer) = self.stage(total)?;
         let submitted = self.fill_and_submit(writes, &sizes, (staging, base));
         let serial = submitted.as_ref().map_or(0, |(_, serial)| *serial);
@@ -224,13 +300,136 @@ impl VulkanDevice {
                 self.destroy_buffer(staging);
             }
         } else {
-            self.staging.lock().unwrap().settle(base, serial);
+            self.staging.lock().unwrap().settle(staging, base, serial);
         }
         let (submission, _) = submitted?;
         for write in writes {
             self.mark_ready(write.texture, write.region);
         }
         Ok(submission)
+    }
+
+    /// Copies `writes` into staging now and records them at the next flush.
+    pub(crate) fn queue_texture_writes_impl(&self, writes: &[TextureWrite<'_>]) -> Result<()> {
+        if writes.is_empty() {
+            return Err(GpuError::InvalidUsage(UsageError::BindingMismatch(
+                "queue_texture_writes needs at least one write".into(),
+            )));
+        }
+        for write in writes {
+            reject_packed(self.texture_format(write.texture)?)?;
+        }
+        let mut sizes = Vec::with_capacity(writes.len());
+        for write in writes {
+            sizes.push(self.check_write(write)?);
+        }
+        let total: u64 = sizes.iter().map(|s| s.next_multiple_of(RING_ALIGN)).sum();
+        let (staging, base, own_buffer) = self.stage(total)?;
+        let mut items = Vec::with_capacity(writes.len());
+        let mut at = base;
+        let mut filled = Ok(());
+        for (write, size) in writes.iter().zip(&sizes) {
+            filled = self.copy_rows_into(staging, at, write);
+            if filled.is_err() {
+                break;
+            }
+            items.push((write.texture, write.region, at));
+            at += size.next_multiple_of(RING_ALIGN);
+        }
+        if let Err(error) = filled {
+            self.settle_staging(staging, base, own_buffer, 0);
+            return Err(error);
+        }
+        let full = {
+            let mut queued = self.queued.lock().unwrap();
+            queued.groups.push(QueuedGroup {
+                staging,
+                base,
+                own_buffer,
+                items,
+            });
+            queued.bytes += total;
+            queued.bytes >= QUEUE_FLUSH_BYTES
+        };
+        if full {
+            self.flush_queued_writes()?;
+        }
+        Ok(())
+    }
+
+    fn settle_staging(&self, staging: BufferHandle, base: u64, own_buffer: bool, serial: u64) {
+        if own_buffer {
+            let kept = self.staging.lock().unwrap().settle_spare(staging, serial);
+            if !kept {
+                self.destroy_buffer(staging);
+            }
+        } else {
+            self.staging.lock().unwrap().settle(staging, base, serial);
+        }
+    }
+
+    /// Submits every queued write in one command buffer. `None` when nothing waited.
+    pub(crate) fn flush_queued_writes(&self) -> Result<Option<Submission>> {
+        let queued = mem::take(&mut *self.queued.lock().unwrap());
+        if queued.groups.is_empty() {
+            return Ok(None);
+        }
+        let mut initialized = HashSet::new();
+        let mut recorded: Vec<(vk::Buffer, Vec<Placed>)> = Vec::with_capacity(queued.groups.len());
+        let mut uses = Vec::with_capacity(queued.groups.len());
+        let mut done = Vec::new();
+        for group in &queued.groups {
+            let Ok(staging_vk) = self.vk_buffer(group.staging) else {
+                continue;
+            };
+            uses.push(group.staging.index());
+            let mut placed = Vec::with_capacity(group.items.len());
+            for &(texture, region, offset) in &group.items {
+                // A texture destroyed since it was queued has nothing left to write.
+                let (Ok(format), Ok((image, resting))) =
+                    (self.texture_format(texture), self.image_of(texture))
+                else {
+                    continue;
+                };
+                placed.push(Placed {
+                    image,
+                    resting,
+                    region,
+                    format,
+                    was_ready: batch_write_ready(
+                        &mut initialized,
+                        image,
+                        region,
+                        self.is_ready(texture, region),
+                    ),
+                    offset,
+                    row_texels: packed_row_texels(format, region.width),
+                });
+                done.push((texture, region));
+            }
+            recorded.push((staging_vk, placed));
+        }
+        let graphics = self.inner.graphics;
+        self.staging
+            .lock()
+            .unwrap()
+            .submits
+            .fetch_add(1, Ordering::Relaxed);
+        let submitted = self.one_shot_submit_tracked(0, &uses, |dev, cmd| {
+            for (buffer, placed) in &recorded {
+                record_buffer_to_images(dev, cmd, *buffer, placed, graphics);
+            }
+            Ok(())
+        });
+        let serial = submitted.as_ref().map_or(0, |(_, serial)| *serial);
+        for group in &queued.groups {
+            self.settle_staging(group.staging, group.base, group.own_buffer, serial);
+        }
+        let (submission, _) = submitted?;
+        for (texture, region) in done {
+            self.mark_ready(texture, region);
+        }
+        Ok(Some(submission))
     }
 
     fn fill_and_submit(
@@ -264,6 +463,11 @@ impl VulkanDevice {
         }
         let staging_vk = self.vk_buffer(staging)?;
         let graphics = self.inner.graphics;
+        self.staging
+            .lock()
+            .unwrap()
+            .submits
+            .fetch_add(1, Ordering::Relaxed);
         self.one_shot_submit_tracked(0, &[staging.index()], |dev, cmd| {
             record_buffer_to_images(dev, cmd, staging_vk, &placed, graphics);
             Ok(())
@@ -278,6 +482,7 @@ impl VulkanDevice {
         texture: TextureHandle,
         region: TextureRegion,
     ) -> Result<Submission> {
+        self.flush_queued_writes()?;
         let format = self.texture_format(texture)?;
         reject_packed(format)?;
         self.check_region(texture, region, vk::ImageUsageFlags::TRANSFER_DST)?;
@@ -331,6 +536,7 @@ impl VulkanDevice {
         offset: u64,
         bytes_per_row: u32,
     ) -> Result<Submission> {
+        self.flush_queued_writes()?;
         let format = self.texture_format(texture)?;
         reject_packed(format)?;
         self.check_region(texture, region, vk::ImageUsageFlags::TRANSFER_SRC)?;
@@ -568,29 +774,43 @@ impl VulkanDevice {
         let completed = self.inner.serials.completed();
         let mut ring = self.staging.lock().unwrap();
         ring.reclaim(completed);
-        if let Some((buffer, size)) = ring.buffer
-            && let Some(at) = ring.place(len, size)
-        {
-            ring.take(at, len, PENDING);
+        if let Some((buffer, at)) = ring.place(len) {
             return Ok((buffer, at, false));
         }
         let wanted = len.next_power_of_two().max(RING_START);
-        if ring.in_use.is_empty() && wanted <= RING_MAX {
-            let grown = wanted
-                .max(ring.buffer.map_or(0, |(_, size)| size * 2))
-                .min(RING_MAX);
-            let fresh = self.create_staging(grown)?;
-            if let Some((old, _)) = ring.buffer.replace((fresh, grown)) {
-                self.destroy_buffer(old);
+        if wanted <= RING_MAX {
+            // An idle block that did not fit grows; with every block busy, another one joins.
+            let idle = ring.blocks.iter().position(|b| b.cursor.in_use.is_empty());
+            let old_size = idle.map_or(0, |i| ring.blocks[i].size);
+            let grown = match idle {
+                Some(_) => wanted.max(old_size * 2).min(RING_MAX),
+                None => wanted
+                    .max(ring.blocks.iter().map(|b| b.size).max().unwrap_or(0) * 2)
+                    .min(RING_MAX),
+            };
+            let room = idle.is_some() || ring.blocks.len() < BLOCKS_MAX;
+            if room && ring.block_bytes() - old_size + grown <= BLOCKS_MAX_BYTES {
+                let fresh = self.create_staging(grown)?;
+                ring.created.fetch_add(1, Ordering::Relaxed);
+                let block = Block {
+                    buffer: fresh,
+                    size: grown,
+                    cursor: Cursor::default(),
+                };
+                match idle {
+                    Some(i) => self.destroy_buffer(mem::replace(&mut ring.blocks[i], block).buffer),
+                    None => ring.blocks.push(block),
+                }
+                let at = ring.place(len);
+                debug_assert!(at.is_some(), "a fresh block holds the write");
+                return Ok((fresh, at.map_or(0, |(_, at)| at), false));
             }
-            ring.head = 0;
-            ring.take(0, len, PENDING);
-            return Ok((fresh, 0, false));
         }
         if let Some(buffer) = ring.take_spare(len, completed) {
             return Ok((buffer, 0, true));
         }
         let buffer = self.create_staging(len)?;
+        ring.created.fetch_add(1, Ordering::Relaxed);
         let released = ring.make_spare_room(len, completed);
         if ring.can_keep_spare(len) {
             ring.spares.push(Spare {
@@ -980,7 +1200,7 @@ mod tests {
     }
 
     #[test]
-    fn busy_ring_uploads_reuse_one_overflow_buffer_and_keep_their_texels() {
+    fn busy_ring_uploads_reuse_one_extra_block_and_keep_their_texels() {
         use crate::instance::VulkanInstance;
         use std::time::Duration;
         use zengpu_hal::{
@@ -1000,7 +1220,7 @@ mod tests {
             .as_any()
             .downcast_ref::<VulkanDevice>()
             .expect("Vulkan");
-        let (_, base, overflow) = native.stage(RING_START).expect("reserve whole ring");
+        let (staged, base, overflow) = native.stage(RING_START).expect("reserve whole ring");
         assert!(!overflow);
         assert_eq!(device.trim_memory(), 0, "a caller still fills the ring");
         let texture = device
@@ -1049,13 +1269,13 @@ mod tests {
             {
                 let ring = native.staging.lock().unwrap();
                 assert_eq!(
-                    ring.spares.len(),
-                    1,
-                    "one allocation across repeated uploads"
+                    ring.blocks.len(),
+                    2,
+                    "one extra block across repeated uploads"
                 );
                 assert_eq!(
-                    *first.get_or_insert(ring.spares[0].buffer),
-                    ring.spares[0].buffer
+                    *first.get_or_insert(ring.blocks[1].buffer),
+                    ring.blocks[1].buffer
                 );
             }
             device
@@ -1071,11 +1291,12 @@ mod tests {
                 .expect("readback done");
             assert_eq!(device.read_buffer(readback, 0, 16).expect("pixels"), data);
         }
-        native.staging.lock().unwrap().settle(base, 0);
-        assert_eq!(device.trim_memory(), RING_START + 16);
+        native.staging.lock().unwrap().settle(staged, base, 0);
+        let held = native.staging.lock().unwrap().block_bytes();
+        assert_eq!(device.trim_memory(), held);
         {
             let ring = native.staging.lock().unwrap();
-            assert!(ring.buffer.is_none() && ring.spares.is_empty());
+            assert!(ring.blocks.is_empty() && ring.spares.is_empty());
         }
         device
             .write_textures(&[TextureWrite {
@@ -1091,14 +1312,8 @@ mod tests {
         device.destroy_texture(texture);
     }
 
-    fn ring(size: u64) -> (StagingRing, u64) {
-        let ring = StagingRing {
-            buffer: None,
-            head: 0,
-            in_use: VecDeque::new(),
-            spares: Vec::new(),
-        };
-        (ring, size)
+    fn ring(size: u64) -> (Cursor, u64) {
+        (Cursor::default(), size)
     }
 
     #[test]
@@ -1164,5 +1379,97 @@ mod tests {
         assert!(rows_in_texels(bc1, 8, 5).is_err());
         assert!(rows_in_texels(bc1, 12, 4).is_err(), "not whole blocks");
         assert_eq!(span_bytes(bc1, region, 16), 16 + 16);
+    }
+
+    #[test]
+    fn queued_writes_share_one_submit_and_a_steady_pattern_allocates_nothing() {
+        use crate::instance::VulkanInstance;
+        use std::time::Duration;
+        use zengpu_hal::{
+            AdapterRequest, DeviceRequest, Format, GpuInstance, TexDim, TextureDesc, TextureUsage,
+        };
+
+        let _guard = crate::test_gpu_lock();
+        let Ok(instance) = VulkanInstance::new() else {
+            return;
+        };
+        let Some(adapter) = instance.request_adapter(AdapterRequest::default()) else {
+            return;
+        };
+        let device = adapter.open(DeviceRequest::default()).expect("device");
+        let desc = TextureDesc {
+            width: 32,
+            height: 32,
+            depth: 1,
+            format: Format::Rgba8Unorm,
+            usage: TextureUsage::SAMPLED | TextureUsage::TRANSFER_DST | TextureUsage::TRANSFER_SRC,
+            samples: 1,
+            dimension: TexDim::D2,
+            mip_levels: 1,
+            array_layers: 1,
+        };
+        let textures: Vec<_> = (0..20)
+            .map(|_| device.create_texture(desc).expect("texture"))
+            .collect();
+        let region = TextureRegion::rect(0, 0, 32, 32);
+        let readback = device
+            .create_buffer(BufferDesc {
+                size: 32 * 32 * 4,
+                usage: BufferUsage::TRANSFER_DST | BufferUsage::READBACK,
+                memory: MemoryUsage::Readback,
+            })
+            .expect("readback");
+        let mut after_warmup = None;
+        for round in 0..6u8 {
+            let data: Vec<Vec<u8>> = (0..20u8)
+                .map(|i| vec![round.wrapping_mul(31).wrapping_add(i); 32 * 32 * 4])
+                .collect();
+            let before = device.upload_stats();
+            for (texture, bytes) in textures.iter().zip(&data) {
+                device
+                    .queue_texture_writes(&[TextureWrite {
+                        texture: *texture,
+                        region,
+                        data: bytes,
+                        bytes_per_row: 128,
+                    }])
+                    .expect("queue");
+            }
+            assert_eq!(
+                device.upload_stats().submits,
+                before.submits,
+                "nothing sent"
+            );
+            // The readback flushes what it must see.
+            for (texture, bytes) in textures.iter().zip(&data) {
+                device
+                    .copy_texture_region_to_buffer(*texture, region, readback, 0, 128)
+                    .expect("copy")
+                    .wait(Duration::from_secs(5))
+                    .expect("done");
+                assert_eq!(
+                    device.read_buffer(readback, 0, 4096).expect("pixels"),
+                    *bytes
+                );
+            }
+            assert_eq!(
+                device.upload_stats().submits - before.submits,
+                1,
+                "twenty writes, one submit"
+            );
+            if round == 1 {
+                after_warmup = Some(device.upload_stats().staging_buffers);
+            }
+        }
+        assert_eq!(
+            Some(device.upload_stats().staging_buffers),
+            after_warmup,
+            "steady uploads reuse their staging"
+        );
+        assert!(device.flush_texture_writes().expect("flush").is_none());
+        device.destroy_buffer(readback);
+        for texture in textures {
+            device.destroy_texture(texture);
+        }
     }
 }

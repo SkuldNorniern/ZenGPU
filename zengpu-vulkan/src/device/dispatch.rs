@@ -50,6 +50,7 @@ impl VulkanDevice {
     /// error, after what was recorded is submitted. Resources the list recorded against stay
     /// alive until the work is done, even if destroyed before the submit.
     pub fn submit_list(&self, mut list: VulkanCommandList) -> Result<u64> {
+        self.flush_queued_writes()?;
         let recorded = list.take_error();
         let uses = list.used_buffers();
         self.reap_in_flight()?;
@@ -189,6 +190,7 @@ impl VulkanDevice {
 
     /// Blocks until the GPU finishes it. Errors as [`Self::submit_list`].
     pub fn submit_and_wait(&self, mut list: VulkanCommandList) -> Result<()> {
+        self.flush_queued_writes()?;
         let recorded = list.take_error();
         let uses = list.used_buffers();
         let cmd = list.take_cmd();

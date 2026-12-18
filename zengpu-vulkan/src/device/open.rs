@@ -385,7 +385,7 @@ impl VulkanDevice {
         };
 
         let device = unsafe {
-            let _lifecycle = crate::instance::lifecycle();
+            let _lifecycle = lifecycle();
             shared
                 .instance
                 .create_device(physical, &device_create_info, None)
@@ -538,6 +538,7 @@ impl VulkanDevice {
             fence_pool,
             lifetime: Arc::new(Mutex::new(VulkanLifetimeState::default())),
             staging: Mutex::new(transfer::StagingRing::default()),
+            queued: Mutex::new(transfer::QueuedWrites::default()),
             image_memory: Mutex::new(image_memory::ImageMemory::default()),
             transfer_slots: Mutex::new(None),
             failed_raw: Mutex::new(Vec::new()),

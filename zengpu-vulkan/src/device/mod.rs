@@ -51,7 +51,7 @@ use format::*;
 
 use crate::command_list::{COLOR_SUBRESOURCE, CmdListPool, VulkanCommandList};
 use crate::depth_target::{DEPTH_FORMAT, DepthTarget};
-use crate::instance::VulkanShared;
+use crate::instance::{VulkanShared, lifecycle};
 use crate::offscreen::OffscreenTarget;
 use crate::surface::VulkanSurface;
 use crate::swapchain::{DeviceContext, map_vk_err};
@@ -253,7 +253,7 @@ impl Drop for VulkanDeviceInner {
         unsafe {
             let _ = self.device.device_wait_idle();
             self.device.destroy_fence(self.probe, None);
-            let _lifecycle = crate::instance::lifecycle();
+            let _lifecycle = lifecycle();
             self.device.destroy_device(None);
         }
     }
@@ -371,6 +371,8 @@ pub struct VulkanDevice {
     lifetime: Arc<Mutex<VulkanLifetimeState>>,
     /// Reused for host-visible uploads.
     staging: Mutex<transfer::StagingRing>,
+    /// Texture writes waiting for `flush_texture_writes`.
+    queued: Mutex<transfer::QueuedWrites>,
     image_memory: Mutex<image_memory::ImageMemory>,
     transfer_slots: Mutex<Option<dispatch::TransferSlots>>,
     /// Raw synchronous waits can fail without proving the GPU finished. Retain

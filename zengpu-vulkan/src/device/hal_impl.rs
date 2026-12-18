@@ -618,6 +618,18 @@ impl GpuDevice for VulkanDevice {
         self.write_textures_impl(writes)
     }
 
+    fn queue_texture_writes(&self, writes: &[TextureWrite<'_>]) -> Result<()> {
+        self.queue_texture_writes_impl(writes)
+    }
+
+    fn flush_texture_writes(&self) -> Result<Option<Submission>> {
+        self.flush_queued_writes()
+    }
+
+    fn upload_stats(&self) -> zengpu_hal::UploadStats {
+        self.upload_stats_impl()
+    }
+
     fn copy_buffer_to_texture(
         &self,
         buffer: BufferHandle,
