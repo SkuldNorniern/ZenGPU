@@ -212,6 +212,17 @@ impl Device {
             .copy_texture_region_to_buffer(texture, region, buffer, offset, bytes_per_row)
     }
 
+    /// Copies layers `0..layers` of every shared mip from `src` to `dst`; see
+    /// [`GpuDevice::copy_texture_layers`].
+    pub fn copy_texture_layers(
+        &self,
+        src: TextureHandle,
+        dst: TextureHandle,
+        layers: u32,
+    ) -> Result<Submission> {
+        self.inner.copy_texture_layers(src, dst, layers)
+    }
+
     pub fn destroy_texture(&self, texture: TextureHandle) {
         self.inner.destroy_texture(texture)
     }
@@ -589,6 +600,15 @@ impl GpuDevice for Device {
     ) -> Result<Submission> {
         self.inner
             .copy_texture_region_to_buffer(texture, region, buffer, offset, bytes_per_row)
+    }
+
+    fn copy_texture_layers(
+        &self,
+        src: TextureHandle,
+        dst: TextureHandle,
+        layers: u32,
+    ) -> Result<Submission> {
+        self.inner.copy_texture_layers(src, dst, layers)
     }
 
     fn generate_mipmaps(&self, texture: TextureHandle) -> Result<()> {
