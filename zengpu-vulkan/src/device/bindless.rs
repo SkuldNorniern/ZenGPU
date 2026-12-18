@@ -5,6 +5,9 @@ pub(super) const MAX_BINDLESS_BUFFERS: u32 = 4096;
 
 pub(super) const MAX_BINDLESS_TEXTURES: u32 = 1024;
 
+/// Texture-array slots: arrays are few, each holds many layers.
+pub(super) const MAX_BINDLESS_TEXTURE_ARRAYS: u32 = 64;
+
 /// Floor for probe-and-halve: stop shrinking before going below these.
 pub(super) const MIN_BINDLESS_BUFFERS: u32 = 64;
 pub(super) const MIN_BINDLESS_TEXTURES: u32 = 64;
@@ -34,6 +37,10 @@ pub(super) const SSBO_BINDING_U64: u32 = 5;
 /// Level views take slots above the texture-index range.
 pub(super) const STORAGE_IMAGE_BINDING: u32 = 4;
 
+/// Combined-image-sampler table of 2D-array views, sampled by `texture_arrays` in ZSL. Slots come
+/// from `bind_texture_array`, not from texture indices.
+pub(super) const SSBO_BINDING_TEXTURE_ARRAYS: u32 = 6;
+
 /// SSBO tables sharing the storage-buffer budget: `f32`/`u32`/`i32`, plus `u64` when
 /// `ATOMIC_U64` is on. Append-only: new tables take new binding numbers, no renumbering.
 pub(super) fn typed_table_count(atomic_u64: bool) -> u32 {
@@ -46,6 +53,10 @@ pub(super) struct BindlessState {
     pub(super) set: vk::DescriptorSet,
     pub(super) buffer_capacity: u32,
     pub(super) texture_capacity: u32,
+    /// Texture-array table slots; 0 if the budget left none.
+    pub(super) array_capacity: u32,
+    /// Free slots of the texture-array table. Shared so a texture frees its own on destruction.
+    pub(super) array_slots: Arc<Mutex<Vec<u32>>>,
     /// Storage-image table slots; 0 if compute cannot store to images.
     pub(super) storage_capacity: u32,
     /// Slots past `storage_capacity` for level views; 0 if there is no storage table.
@@ -131,13 +142,28 @@ pub(super) fn level_view_capacity(limits: DeviceLimits, used: u32, storage_capac
         .min(limits.max_update_after_bind_descriptors - used - storage_capacity)
 }
 
+/// Texture-array slots left once the other tables have their descriptors.
+pub(super) fn texture_array_capacity(
+    limits: DeviceLimits,
+    used: u32,
+    texture_capacity: u32,
+) -> u32 {
+    MAX_BINDLESS_TEXTURE_ARRAYS
+        .min(limits.max_sampled_textures.saturating_sub(texture_capacity))
+        .min(
+            limits
+                .max_update_after_bind_descriptors
+                .saturating_sub(used),
+        )
+}
+
 pub(super) fn create_bindless_layout(
     dev: &ash::Device,
     buffer_capacity: u32,
     texture_capacity: u32,
     storage_capacity: u32,
     lv_cap: u32,
-    u64_table: bool,
+    (u64_table, array_capacity): (bool, u32),
 ) -> Result<vk::DescriptorSetLayout> {
     let storage_table = storage_capacity + lv_cap;
     let mut bindings = vec![
@@ -175,6 +201,15 @@ pub(super) fn create_bindless_layout(
             binding: SSBO_BINDING_U64,
             descriptor_type: vk::DescriptorType::STORAGE_BUFFER,
             descriptor_count: buffer_capacity,
+            stage_flags: vk::ShaderStageFlags::ALL,
+            ..Default::default()
+        });
+    }
+    if array_capacity != 0 {
+        bindings.push(vk::DescriptorSetLayoutBinding {
+            binding: SSBO_BINDING_TEXTURE_ARRAYS,
+            descriptor_type: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+            descriptor_count: array_capacity,
             stage_flags: vk::ShaderStageFlags::ALL,
             ..Default::default()
         });
@@ -226,7 +261,19 @@ pub(super) fn create_bindless(
     // uses them.  Probe with a throw-away pipeline layout and halve capacities on each failure.
     let layout = loop {
         let lv_cap = level_view_capacity(limits, buf_cap * tables + tex_cap, stor_cap);
-        let layout = create_bindless_layout(dev, buf_cap, tex_cap, stor_cap, lv_cap, atomic_u64)?;
+        let arr_cap = texture_array_capacity(
+            limits,
+            buf_cap * tables + tex_cap + stor_cap + lv_cap,
+            tex_cap,
+        );
+        let layout = create_bindless_layout(
+            dev,
+            buf_cap,
+            tex_cap,
+            stor_cap,
+            lv_cap,
+            (atomic_u64, arr_cap),
+        )?;
 
         let push_range = vk::PushConstantRange {
             stage_flags: vk::ShaderStageFlags::ALL,
@@ -280,6 +327,11 @@ pub(super) fn create_bindless(
 
     let lv_cap = level_view_capacity(limits, buf_cap * tables + tex_cap, stor_cap);
     let storage_table = stor_cap + lv_cap;
+    let arr_cap = texture_array_capacity(
+        limits,
+        buf_cap * tables + tex_cap + stor_cap + lv_cap,
+        tex_cap,
+    );
 
     let mut pool_sizes = vec![
         vk::DescriptorPoolSize {
@@ -288,7 +340,7 @@ pub(super) fn create_bindless(
         },
         vk::DescriptorPoolSize {
             ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-            descriptor_count: tex_cap,
+            descriptor_count: tex_cap + arr_cap,
         },
     ];
     if stor_cap != 0 {
@@ -334,6 +386,8 @@ pub(super) fn create_bindless(
         set,
         buffer_capacity: buf_cap,
         texture_capacity: tex_cap,
+        array_capacity: arr_cap,
+        array_slots: Arc::new(Mutex::new((0..arr_cap).rev().collect())),
         storage_capacity: stor_cap,
         level_view_capacity: lv_cap,
         u64_table: atomic_u64,

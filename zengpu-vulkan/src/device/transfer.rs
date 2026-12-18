@@ -611,6 +611,174 @@ impl VulkanDevice {
         Ok(submission)
     }
 
+    /// Copies layers `0..layers` of every mip the two share, on the device. Growing a layered
+    /// texture is a new, bigger one plus this copy.
+    pub(crate) fn copy_texture_layers_impl(
+        &self,
+        src: TextureHandle,
+        dst: TextureHandle,
+        layers: u32,
+    ) -> Result<Submission> {
+        self.flush_queued_writes()?;
+        let invalid = |msg: String| GpuError::InvalidUsage(UsageError::BindingMismatch(msg));
+        let (src_image, src_resting, dst_image, dst_resting, format, extent, mips) = {
+            let textures = self.textures.lock().unwrap();
+            let s = textures.get(src).ok_or_else(stale_texture)?;
+            let d = textures.get(dst).ok_or_else(stale_texture)?;
+            reject_packed(s.hal_format)?;
+            for (usage, flag, needed) in [
+                (s.usage, vk::ImageUsageFlags::TRANSFER_SRC, "TRANSFER_SRC"),
+                (d.usage, vk::ImageUsageFlags::TRANSFER_DST, "TRANSFER_DST"),
+            ] {
+                if !usage.contains(flag) {
+                    return Err(GpuError::InvalidUsage(UsageError::MissingUsage {
+                        resource: "texture",
+                        needed,
+                    }));
+                }
+            }
+            if src == dst {
+                return Err(invalid("a layer copy needs two different textures".into()));
+            }
+            if s.hal_format != d.hal_format || s.extent != d.extent || s.depth != 1 || d.depth != 1
+            {
+                return Err(invalid(
+                    "layer copies need the same format and size on both sides".into(),
+                ));
+            }
+            if layers == 0 || layers > s.array_layers.min(d.array_layers) {
+                return Err(invalid(format!(
+                    "{layers} layers from textures of {} and {} layers",
+                    s.array_layers, d.array_layers
+                )));
+            }
+            let mips = s.mip_levels.min(d.mip_levels);
+            if !(0..layers).all(|l| (0..mips).all(|m| s.is_ready(m, l))) {
+                return Err(invalid("the source layers hold no texels yet".into()));
+            }
+            (
+                s.image,
+                s.resting,
+                d.image,
+                d.resting,
+                s.hal_format,
+                s.extent,
+                mips,
+            )
+        };
+        let aspect = copy_aspect(format);
+        let range = vk::ImageSubresourceRange {
+            aspect_mask: aspect,
+            base_mip_level: 0,
+            level_count: mips,
+            base_array_layer: 0,
+            layer_count: layers,
+        };
+        let graphics = self.inner.graphics;
+        let (submission, _) = self.one_shot_submit_tracked(0, &[], |dev, cmd| {
+            let wide = vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE;
+            let before = [
+                barrier::image(
+                    src_image,
+                    range,
+                    (src_resting, vk::ImageLayout::TRANSFER_SRC_OPTIMAL),
+                    wide,
+                    vk::AccessFlags::TRANSFER_READ,
+                ),
+                // Every copied subresource is overwritten, so what it held does not matter.
+                barrier::image(
+                    dst_image,
+                    range,
+                    (
+                        vk::ImageLayout::UNDEFINED,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    ),
+                    wide,
+                    vk::AccessFlags::TRANSFER_WRITE,
+                ),
+            ];
+            let copies: Vec<vk::ImageCopy> = (0..mips)
+                .map(|mip| {
+                    let level = vk::ImageSubresourceLayers {
+                        aspect_mask: aspect,
+                        mip_level: mip,
+                        base_array_layer: 0,
+                        layer_count: layers,
+                    };
+                    vk::ImageCopy {
+                        src_subresource: level,
+                        dst_subresource: level,
+                        extent: vk::Extent3D {
+                            width: extent.width.checked_shr(mip).unwrap_or(0).max(1),
+                            height: extent.height.checked_shr(mip).unwrap_or(0).max(1),
+                            depth: 1,
+                        },
+                        ..Default::default()
+                    }
+                })
+                .collect();
+            let (users, access) = barrier::image_users(graphics);
+            let after = [
+                barrier::image(
+                    src_image,
+                    range,
+                    (vk::ImageLayout::TRANSFER_SRC_OPTIMAL, src_resting),
+                    vk::AccessFlags::TRANSFER_READ,
+                    access,
+                ),
+                barrier::image(
+                    dst_image,
+                    range,
+                    (vk::ImageLayout::TRANSFER_DST_OPTIMAL, dst_resting),
+                    vk::AccessFlags::TRANSFER_WRITE,
+                    access,
+                ),
+            ];
+            unsafe {
+                barrier::submit(
+                    dev,
+                    cmd,
+                    vk::PipelineStageFlags::ALL_COMMANDS,
+                    vk::PipelineStageFlags::TRANSFER,
+                    &[],
+                    &[],
+                    &before,
+                );
+                dev.cmd_copy_image(
+                    cmd,
+                    src_image,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    dst_image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &copies,
+                );
+                barrier::submit(
+                    dev,
+                    cmd,
+                    vk::PipelineStageFlags::TRANSFER,
+                    users,
+                    &[],
+                    &[],
+                    &after,
+                );
+            }
+            Ok(())
+        })?;
+        for layer in 0..layers {
+            for mip in 0..mips {
+                self.mark_ready(
+                    dst,
+                    TextureRegion {
+                        mip_level: mip,
+                        layer,
+                        ..TextureRegion::rect(0, 0, 1, 1)
+                    },
+                );
+            }
+        }
+        Ok(submission)
+    }
+
     /// Bytes a write takes in staging, rows packed.
     fn check_write(&self, write: &TextureWrite<'_>) -> Result<u64> {
         let format = self.texture_format(write.texture)?;

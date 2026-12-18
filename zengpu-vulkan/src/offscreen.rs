@@ -157,12 +157,13 @@ mod zsl_parity_tests {
     //! graphics tests.
 
     use crate::{OffscreenTarget, VulkanDevice, VulkanInstance};
+    use std::{ops::Range, time::Duration};
     use zengpu_hal::{
         Bindings, BufferDesc, BufferUsage, ColorAttachment, ColorTargetState, DepthState,
         DeviceRequest, Format, GpuDevice, GraphicsDevice, GraphicsPipelineDesc, LoadOp,
         MemoryUsage, PipelineHandle, PrimitiveTopology, RasterState, RenderCommands,
-        RenderPassDesc, SamplerDesc, Scalar, TexDim, TextureDesc, TextureHandle, TextureUsage,
-        Viewport, ViewportScissor,
+        RenderPassDesc, SamplerDesc, Scalar, TexDim, TextureDesc, TextureHandle, TextureRegion,
+        TextureUsage, TextureWrite, Viewport, ViewportScissor,
     };
     use zengpu_shader::{ZslShader, zsl};
 
@@ -500,5 +501,197 @@ mod zsl_parity_tests {
             },
         );
         assert!(px.iter().all(|p| *p == [255, 0, 255, 255]), "{px:?}");
+    }
+
+    const LAYER_SIZE: u32 = 4;
+
+    fn copyable() -> TextureUsage {
+        TextureUsage::SAMPLED | TextureUsage::TRANSFER_DST | TextureUsage::TRANSFER_SRC
+    }
+
+    fn layer_texture(dev: &VulkanDevice, layers: u32, usage: TextureUsage) -> TextureHandle {
+        dev.create_texture(TextureDesc {
+            width: LAYER_SIZE,
+            height: LAYER_SIZE,
+            depth: 1,
+            format: Format::Rgba8Unorm,
+            usage,
+            samples: 1,
+            dimension: TexDim::D2,
+            mip_levels: 1,
+            array_layers: layers,
+        })
+        .expect("array texture")
+    }
+
+    fn layer_color(layer: u32) -> [u8; 4] {
+        let l = layer as u8;
+        [l * 15 + 10, 250 - l * 10, l * 7, 255]
+    }
+
+    /// Queues one flat-colour write per layer and sends them.
+    fn write_layers(dev: &VulkanDevice, texture: TextureHandle, layers: Range<u32>) {
+        let texels: Vec<Vec<u8>> = layers
+            .clone()
+            .map(|l| layer_color(l).repeat((LAYER_SIZE * LAYER_SIZE) as usize))
+            .collect();
+        for (layer, data) in layers.zip(&texels) {
+            dev.queue_texture_writes(&[TextureWrite {
+                texture,
+                region: TextureRegion {
+                    layer,
+                    ..TextureRegion::rect(0, 0, LAYER_SIZE, LAYER_SIZE)
+                },
+                data,
+                bytes_per_row: LAYER_SIZE * 4,
+            }])
+            .expect("queue");
+        }
+        if let Some(sent) = dev.flush_texture_writes().expect("flush") {
+            sent.wait(Duration::from_secs(5)).expect("sent");
+        }
+    }
+
+    fn read_layer(dev: &VulkanDevice, texture: TextureHandle, layer: u32) -> Vec<u8> {
+        let len = u64::from(LAYER_SIZE * LAYER_SIZE * 4);
+        let buf = dev
+            .create_buffer(BufferDesc {
+                size: len,
+                usage: BufferUsage::READBACK | BufferUsage::TRANSFER_DST,
+                memory: MemoryUsage::Readback,
+            })
+            .expect("readback buffer");
+        dev.copy_texture_region_to_buffer(
+            texture,
+            TextureRegion {
+                layer,
+                ..TextureRegion::rect(0, 0, LAYER_SIZE, LAYER_SIZE)
+            },
+            buf,
+            0,
+            LAYER_SIZE * 4,
+        )
+        .expect("copy")
+        .wait(Duration::from_secs(5))
+        .expect("done");
+        let bytes = dev.read_buffer(buf, 0, len).expect("read");
+        dev.destroy_buffer(buf);
+        bytes
+    }
+
+    #[test]
+    fn every_layer_keeps_its_own_texels_and_a_bigger_array_takes_them_over() {
+        let _guard = crate::test_gpu_lock();
+        let Some(dev) = open() else { return };
+        let max = dev.limits().max_texture_array_layers;
+        // 256 is the Vulkan minimum for maxImageArrayLayers; 0 means no array table.
+        assert!(max == 0 || max >= 256, "{max}");
+        let small = layer_texture(&dev, 8, copyable());
+        write_layers(&dev, small, 0..8);
+        for layer in 0..8 {
+            let want = layer_color(layer).repeat((LAYER_SIZE * LAYER_SIZE) as usize);
+            assert_eq!(read_layer(&dev, small, layer), want, "layer {layer}");
+        }
+        let big = layer_texture(&dev, 16, copyable());
+        dev.copy_texture_layers(small, big, 8)
+            .expect("copy")
+            .wait(Duration::from_secs(5))
+            .expect("copied");
+        write_layers(&dev, big, 8..16);
+        for layer in 0..16 {
+            let want = layer_color(layer).repeat((LAYER_SIZE * LAYER_SIZE) as usize);
+            assert_eq!(read_layer(&dev, big, layer), want, "grown layer {layer}");
+        }
+        for (src, dst, layers) in [(small, small, 1), (small, big, 9), (small, big, 0)] {
+            assert!(dev.copy_texture_layers(src, dst, layers).is_err());
+        }
+        dev.destroy_texture(small);
+        dev.destroy_texture(big);
+    }
+
+    #[test]
+    fn the_array_table_samples_the_layer_the_shader_names() {
+        let _guard = crate::test_gpu_lock();
+        const QUAD_VS: ZslShader = zsl!(
+            vertex vs(vi: vertex_index) -> (f32x4, f32x2) {
+                let corner = f32x2(f32((26 >> vi) & 1), f32((52 >> vi) & 1))
+                (f32x4(corner * 2.0 - 1.0, 0.0, 1.0), corner)
+            }
+        );
+        const LAYER_FS: ZslShader = zsl!(
+            push P { slot: u32, layer: u32 }
+            fragment fs(@location(0) uv: f32x2, arr: texture_arrays, p: P) -> f32x4 {
+                arr[p.slot].sample(uv, p.layer)
+            }
+        );
+        let Some(dev) = open() else { return };
+        if dev.limits().max_texture_array_layers == 0 {
+            return;
+        }
+        let array = layer_texture(&dev, 6, copyable());
+        write_layers(&dev, array, 0..6);
+        let sampler = dev.create_sampler(SamplerDesc::default()).expect("sampler");
+        let slot = dev.bind_texture_array(array, sampler).expect("slot");
+        let target = OffscreenTarget::new(&dev, Format::Rgba8Unorm, 2, 2).expect("target");
+        let p = pipeline(&dev, &QUAD_VS, &LAYER_FS);
+        // out of order, so a layer read from the wrong place shows
+        for layer in [3, 0, 5, 1] {
+            let scalars = [Scalar::U32(slot), Scalar::U32(layer)];
+            let px = draw(
+                &dev,
+                &target,
+                p,
+                Bindings {
+                    scalars: &scalars,
+                    ..Default::default()
+                },
+            );
+            assert!(
+                px.iter().all(|p| *p == layer_color(layer)),
+                "{layer}: {px:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn array_slots_belong_to_arrays_and_free_with_them() {
+        let _guard = crate::test_gpu_lock();
+        let Some(dev) = open() else { return };
+        if dev.limits().max_texture_array_layers == 0 {
+            return;
+        }
+        let sampler = dev.create_sampler(SamplerDesc::default()).expect("sampler");
+        let other = dev.create_sampler(SamplerDesc::default()).expect("sampler");
+        let a = layer_texture(&dev, 4, copyable());
+        let b = layer_texture(&dev, 4, copyable());
+        let flat = layer_texture(&dev, 1, copyable());
+        let unsampled = layer_texture(&dev, 4, TextureUsage::RENDER_TARGET);
+        let slot_a = dev.bind_texture_array(a, sampler).expect("slot a");
+        let slot_b = dev.bind_texture_array(b, sampler).expect("slot b");
+        assert_ne!(slot_a, slot_b);
+        assert_eq!(dev.bind_texture_array(a, sampler), Some(slot_a), "cached");
+        assert_eq!(
+            dev.bind_texture_array(a, other),
+            Some(slot_a),
+            "new sampler"
+        );
+        assert!(dev.bind_texture_array(flat, sampler).is_none(), "one layer");
+        assert!(
+            dev.bind_texture_array(unsampled, sampler).is_none(),
+            "no SAMPLED"
+        );
+        assert!(
+            dev.bind_texture(a, sampler).is_none(),
+            "arrays are not sampler2D"
+        );
+        assert!(dev.bind_texture(flat, sampler).is_some());
+        dev.destroy_texture(a);
+        dev.wait_idle().expect("idle");
+        let c = layer_texture(&dev, 4, copyable());
+        assert_eq!(
+            dev.bind_texture_array(c, sampler),
+            Some(slot_a),
+            "slot reused"
+        );
     }
 }

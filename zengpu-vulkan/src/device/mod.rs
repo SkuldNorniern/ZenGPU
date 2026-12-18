@@ -296,6 +296,18 @@ pub(crate) struct VulkanTexture {
     pub level_views: Vec<LevelView>,
     /// Last sampler written to this texture's sampled descriptor, including its generation.
     pub bound_sampler: Option<SamplerHandle>,
+    /// Slot in the texture-array table, once `bind_texture_array` gave one, and the sampler
+    /// last written there.
+    pub array_binding: Option<ArrayBinding>,
+    /// The view is `TYPE_2D_ARRAY`, so only the array table can sample it.
+    pub array_view: bool,
+}
+
+/// A texture's entry in the texture-array table. `destroy` frees the slot.
+pub(crate) struct ArrayBinding {
+    pub slot: u32,
+    pub sampler: SamplerHandle,
+    pub free: Arc<Mutex<Vec<u32>>>,
 }
 
 /// One mip of a `STORAGE` texture, bound at `slot` in the storage-image table.
@@ -317,6 +329,9 @@ impl VulkanTexture {
     }
 
     pub(crate) unsafe fn destroy(&self, device: &ash::Device) {
+        if let Some(binding) = &self.array_binding {
+            binding.free.lock().unwrap().push(binding.slot);
+        }
         unsafe {
             if self.storage_view != vk::ImageView::null() {
                 device.destroy_image_view(self.storage_view, None);

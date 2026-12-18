@@ -267,7 +267,18 @@ impl VulkanDevice {
             storage_view,
             level_views: Vec::new(),
             bound_sampler: None,
+            array_binding: None,
+            array_view: view_type == vk::ImageViewType::TYPE_2D_ARRAY,
         });
+        if desc.dimension == TexDim::D2
+            && array_layers > 1
+            && !depth_stencil
+            && !storage
+            && let Err(e) = self.init_array_layers(handle)
+        {
+            self.destroy_texture(handle);
+            return Err(e);
+        }
         if storage {
             match pending {
                 Some(pending) => pending.push(handle),
@@ -280,6 +291,123 @@ impl VulkanDevice {
             }
         }
         Ok(handle)
+    }
+
+    /// Moves every layer and mip of a new colour array to its resting layout with one submission,
+    /// so an unwritten layer is a valid sampling target. Contents start undefined.
+    fn init_array_layers(&self, texture: TextureHandle) -> Result<()> {
+        let (image, resting, mips, layers) = {
+            let textures = self.textures.lock().unwrap();
+            let tex = textures.get(texture).ok_or_else(|| {
+                GpuError::Backend("init_array_layers: stale texture handle".to_string())
+            })?;
+            (tex.image, tex.resting, tex.mip_levels, tex.array_layers)
+        };
+        let (initialization, _) = self.one_shot_submit_tracked(0, &[], |dev, cmd| {
+            let to_resting = vk::ImageMemoryBarrier {
+                old_layout: vk::ImageLayout::UNDEFINED,
+                new_layout: resting,
+                src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+                dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+                image,
+                subresource_range: vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: 0,
+                    level_count: mips,
+                    base_array_layer: 0,
+                    layer_count: layers,
+                },
+                src_access_mask: vk::AccessFlags::empty(),
+                dst_access_mask: vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
+                ..Default::default()
+            };
+            unsafe {
+                dev.cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    vk::PipelineStageFlags::ALL_COMMANDS,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &[to_resting],
+                );
+            }
+            Ok(())
+        })?;
+        // Same queue as every later use: no host wait.
+        drop(initialization);
+        if let Some(tex) = self.textures.lock().unwrap().get_mut(texture) {
+            for layer in 0..layers {
+                for mip in 0..mips {
+                    tex.mark_ready(mip, layer);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Registers the 2D-array `texture` in the array table, for `texture_arrays` in ZSL: the shader
+    /// samples `table[slot].sample(uv, layer)`. Returns the slot, the same one on a repeat call
+    /// with the same sampler; a new sampler rewrites it. Layers are kept in layers, so one
+    /// texture holds many tiles.
+    ///
+    /// `None` for a stale handle or sampler, a texture without `SAMPLED`, one that is not a 2D array
+    /// (`array_layers >= 2`), or when the table is full or the device made none; see
+    /// `DeviceLimits::max_texture_array_layers`. Slots are not texture indices: they free when the
+    /// texture is destroyed.
+    ///
+    /// Every layer is in the layout the descriptor declares, written or not, so sampling an
+    /// unwritten layer reads undefined texels rather than breaking the layout rules.
+    pub fn bind_texture_array(
+        &self,
+        texture: TextureHandle,
+        sampler: SamplerHandle,
+    ) -> Option<u32> {
+        if self.bindless.array_capacity == 0 {
+            return None;
+        }
+        let mut textures = self.textures.lock().unwrap();
+        let tex = textures.get_mut(texture)?;
+        let samplers = self.samplers.lock().unwrap();
+        let vk_sampler = *samplers.get(sampler)?;
+        if !tex.array_view
+            || !tex.usage.contains(vk::ImageUsageFlags::SAMPLED)
+            || tex.resting != vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+        {
+            return None;
+        }
+        if let Some(binding) = &tex.array_binding
+            && binding.sampler == sampler
+        {
+            return Some(binding.slot);
+        }
+        let slot = match &tex.array_binding {
+            Some(binding) => binding.slot,
+            None => self.bindless.array_slots.lock().unwrap().pop()?,
+        };
+        let info = vk::DescriptorImageInfo {
+            sampler: vk_sampler,
+            image_view: tex.view,
+            image_layout: tex.resting,
+        };
+        let write = vk::WriteDescriptorSet {
+            dst_set: self.bindless.set,
+            dst_binding: SSBO_BINDING_TEXTURE_ARRAYS,
+            dst_array_element: slot,
+            descriptor_count: 1,
+            descriptor_type: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+            p_image_info: &info,
+            ..Default::default()
+        };
+        unsafe {
+            self.inner.device.update_descriptor_sets(&[write], &[]);
+        }
+        tex.array_binding = Some(ArrayBinding {
+            slot,
+            sampler,
+            free: Arc::clone(&self.bindless.array_slots),
+        });
+        Some(slot)
     }
 
     /// Registers `texture` in the combined-image-sampler table at its own slot,
@@ -297,6 +425,10 @@ impl VulkanDevice {
         }
         let mut textures = self.textures.lock().unwrap();
         let tex = textures.get_mut(texture)?;
+        // A 2D-array view is not a `sampler2D`; arrays go through `bind_texture_array`.
+        if tex.array_view {
+            return None;
+        }
         let samplers = self.samplers.lock().unwrap();
         let vk_sampler = *samplers.get(sampler)?;
         // Validate both handles before using the cache: retired samplers and reused slots

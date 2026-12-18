@@ -690,6 +690,7 @@ pub(crate) fn physical_device_limits(
             .min(descriptor.max_descriptor_set_update_after_bind_storage_images),
         max_update_after_bind_descriptors: descriptor
             .max_update_after_bind_descriptors_in_all_pools,
+        max_texture_array_layers: limits.max_image_array_layers,
         max_memory_allocations: limits.max_memory_allocation_count,
         timestamp_supported,
         timestamp_period_ns: limits.timestamp_period,

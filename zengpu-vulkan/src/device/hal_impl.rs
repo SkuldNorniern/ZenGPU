@@ -116,7 +116,11 @@ impl GpuDevice for VulkanDevice {
     }
 
     fn limits(&self) -> DeviceLimits {
-        self.inner.limits
+        let mut limits = self.inner.limits;
+        if self.bindless.array_capacity == 0 {
+            limits.max_texture_array_layers = 0;
+        }
+        limits
     }
 
     fn format_caps(&self, format: Format) -> FormatCaps {
@@ -650,6 +654,15 @@ impl GpuDevice for VulkanDevice {
         bytes_per_row: u32,
     ) -> Result<Submission> {
         self.copy_texture_region_to_buffer_impl(texture, region, buffer, offset, bytes_per_row)
+    }
+
+    fn copy_texture_layers(
+        &self,
+        src: TextureHandle,
+        dst: TextureHandle,
+        layers: u32,
+    ) -> Result<Submission> {
+        self.copy_texture_layers_impl(src, dst, layers)
     }
 
     fn destroy_texture(&self, texture: TextureHandle) {
