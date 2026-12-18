@@ -7,7 +7,7 @@ use zengpu_hal::{
     GpuDevice, GpuFence, HalCapabilities, ImageCodec, ImageCodecCaps, ImageDecodeRequest,
     ImageEncodeRequest, MemoryBudget, PipelineHandle, PipelineStats, ReadSubmission, Result,
     SamplerDesc, SamplerHandle, ShaderDesc, ShaderHandle, Submission, TextureDesc, TextureHandle,
-    TextureRegion, TextureUsage, TextureWrite,
+    TextureRegion, TextureUsage, TextureWrite, UploadStats,
 };
 
 impl Debug for Device {
@@ -169,6 +169,23 @@ impl Device {
     /// [`TransferCaps::texture_region_write`](crate::hal::TransferCaps) first.
     pub fn write_textures(&self, writes: &[TextureWrite<'_>]) -> Result<Submission> {
         self.inner.write_textures(writes)
+    }
+
+    /// `write_textures` that may share one submission with the writes queued after it. Work
+    /// submitted through the device sees the texels; call [`Self::flush_texture_writes`] before
+    /// presenting a frame that samples them.
+    pub fn queue_texture_writes(&self, writes: &[TextureWrite<'_>]) -> Result<()> {
+        self.inner.queue_texture_writes(writes)
+    }
+
+    /// Submits the queued texture writes. `None` when none were waiting.
+    pub fn flush_texture_writes(&self) -> Result<Option<Submission>> {
+        self.inner.flush_texture_writes()
+    }
+
+    /// Submission and staging counters since the device opened.
+    pub fn upload_stats(&self) -> UploadStats {
+        self.inner.upload_stats()
     }
 
     pub fn copy_buffer_to_texture(
@@ -536,6 +553,18 @@ impl GpuDevice for Device {
 
     fn write_textures(&self, writes: &[TextureWrite<'_>]) -> Result<Submission> {
         self.inner.write_textures(writes)
+    }
+
+    fn queue_texture_writes(&self, writes: &[TextureWrite<'_>]) -> Result<()> {
+        self.inner.queue_texture_writes(writes)
+    }
+
+    fn flush_texture_writes(&self) -> Result<Option<Submission>> {
+        self.inner.flush_texture_writes()
+    }
+
+    fn upload_stats(&self) -> UploadStats {
+        self.inner.upload_stats()
     }
 
     fn copy_buffer_to_texture(
