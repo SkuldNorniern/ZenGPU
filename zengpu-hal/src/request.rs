@@ -32,6 +32,25 @@ pub struct TransferCaps {
     pub async_transfers: bool,
 }
 
+/// Counts since the device opened, for tuning upload patterns. Backends without counters report zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub struct UploadStats {
+    /// Queue submissions made for texture writes.
+    pub submits: u64,
+    /// Staging buffers allocated, ring blocks and overflow buffers alike.
+    pub staging_buffers: u64,
+}
+
+impl UploadStats {
+    pub fn new(submits: u64, staging_buffers: u64) -> Self {
+        Self {
+            submits,
+            staging_buffers,
+        }
+    }
+}
+
 /// `false` means refused or undefined. Check before relying on it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct FormatCaps {

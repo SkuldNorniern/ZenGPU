@@ -287,6 +287,25 @@ pub trait GpuDevice: Send + Sync {
         Err(GpuError::Unsupported("texture region write".into()))
     }
 
+    /// Like `write_textures`, but the copy may wait in a queue and share one submission with the
+    /// writes queued after it. `data` is copied out before returning. Work submitted through the
+    /// device later sees the texels; a swapchain present does not flush, so call
+    /// `flush_texture_writes` before presenting a frame that samples them. The default writes at
+    /// once.
+    fn queue_texture_writes(&self, writes: &[TextureWrite<'_>]) -> Result<()> {
+        self.write_textures(writes).map(drop)
+    }
+
+    /// Submits the writes queued by `queue_texture_writes`. `None` when nothing was waiting.
+    fn flush_texture_writes(&self) -> Result<Option<Submission>> {
+        Ok(None)
+    }
+
+    /// Upload counters, see [`crate::UploadStats`].
+    fn upload_stats(&self) -> crate::UploadStats {
+        crate::UploadStats::default()
+    }
+
     /// Copies rows of `buffer` (from `offset`, `bytes_per_row` apart) into `region`. `buffer` needs
     /// `TRANSFER_SRC`. Later work sees the copy. Check `TransferCaps::buffer_texture_copy`, since
     /// the default refuses.

@@ -32,7 +32,7 @@ pub use graphics::{
 };
 pub use request::{
     AdapterRequest, DeviceLimits, DeviceRequest, FormatCaps, HalCapabilities, MemoryBudget,
-    TransferCaps,
+    TransferCaps, UploadStats,
 };
 pub use submission::{
     CompletedReadback, CompletedSubmission, Fence, GpuFence, GpuReadback, GpuSubmission,
