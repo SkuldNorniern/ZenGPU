@@ -38,12 +38,10 @@ impl Checkout {
             if s & FREED != 0 {
                 return None;
             }
-            match self.state.compare_exchange_weak(
-                s,
-                s + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
+            match self
+                .state
+                .compare_exchange_weak(s, s + 1, Ordering::AcqRel, Ordering::Acquire)
+            {
                 Ok(_) => return Some(Lease(Arc::clone(&self.state))),
                 Err(now) => s = now,
             }
