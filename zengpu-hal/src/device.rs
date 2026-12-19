@@ -583,6 +583,12 @@ pub trait GpuDevice: Send + Sync {
         self.submit_compute_ops(cycle_id, ops)
     }
 
+    /// Ticket for the compute work queued on the main queue so far, for `submit_compute_async` to
+    /// wait on. The default has no async main queue and returns `QueueTicket::COMPLETE`.
+    fn signal_ticket(&self) -> Result<QueueTicket> {
+        Ok(QueueTicket::COMPLETE)
+    }
+
     /// Checks a ticket without blocking. The default reports complete.
     fn poll_ticket(&self, _ticket: QueueTicket) -> Result<SubmissionStatus> {
         Ok(SubmissionStatus::Complete)
