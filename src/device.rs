@@ -1,13 +1,15 @@
 use core::any::Any;
+use core::time::Duration;
 use std::fmt::{Debug, Formatter, Result as FmtResult};
 
 use zengpu_hal::{
     BackendPreference, Bindings, BufferDesc, BufferHandle, BufferUsage, ComputeCaps, ComputeOp,
     ComputePipelineDesc, ComputePipelineHints, DeviceLimits, DispatchOp, Fence, Format, FormatCaps,
-    GpuDevice, GpuFence, HalCapabilities, ImageCodec, ImageCodecCaps, ImageDecodeRequest,
-    ImageEncodeRequest, MemoryBudget, PipelineHandle, PipelineStats, ReadSubmission, Result,
-    SamplerDesc, SamplerHandle, ShaderDesc, ShaderHandle, Submission, TextureDesc, TextureHandle,
-    TextureRegion, TextureUsage, TextureWrite, UploadStats,
+    GpuDevice, GpuFence, HalCapabilities, HostBuffer, HostTransfer, ImageCodec, ImageCodecCaps,
+    ImageDecodeRequest, ImageEncodeRequest, MemoryBudget, PipelineHandle, PipelineStats,
+    QueueTicket, ReadSubmission, Result, SamplerDesc, SamplerHandle, ShaderDesc, ShaderHandle,
+    Submission, SubmissionStatus, TextureDesc, TextureHandle, TextureRegion, TextureUsage,
+    TextureWrite, UploadStats,
 };
 
 impl Debug for Device {
@@ -124,6 +126,30 @@ impl Device {
         len: u64,
     ) -> Result<ReadSubmission> {
         self.inner.submit_read_buffer(cycle_id, buffer, offset, len)
+    }
+
+    pub fn allocate_host_buffer(&self, size: usize) -> Result<HostBuffer> {
+        self.inner.allocate_host_buffer(size)
+    }
+
+    pub fn upload(
+        &self,
+        cycle_id: u64,
+        buffer: BufferHandle,
+        offset: u64,
+        host: HostBuffer,
+    ) -> Result<HostTransfer> {
+        self.inner.upload(cycle_id, buffer, offset, host)
+    }
+
+    pub fn download(
+        &self,
+        cycle_id: u64,
+        buffer: BufferHandle,
+        offset: u64,
+        host: HostBuffer,
+    ) -> Result<HostTransfer> {
+        self.inner.download(cycle_id, buffer, offset, host)
     }
 
     pub fn read_buffer_into(
@@ -278,6 +304,36 @@ impl Device {
         self.inner.submit_compute_ops(cycle_id, ops)
     }
 
+    pub fn submit_compute_async(
+        &self,
+        cycle_id: u64,
+        ops: &[ComputeOp<'_>],
+        waits: &[QueueTicket],
+    ) -> Result<(Submission, QueueTicket)> {
+        self.inner.submit_compute_async(cycle_id, ops, waits)
+    }
+
+    pub fn submit_compute_ops_after(
+        &self,
+        cycle_id: u64,
+        ops: &[ComputeOp<'_>],
+        waits: &[QueueTicket],
+    ) -> Result<Submission> {
+        self.inner.submit_compute_ops_after(cycle_id, ops, waits)
+    }
+
+    pub fn signal_ticket(&self) -> Result<QueueTicket> {
+        self.inner.signal_ticket()
+    }
+
+    pub fn poll_ticket(&self, ticket: QueueTicket) -> Result<SubmissionStatus> {
+        self.inner.poll_ticket(ticket)
+    }
+
+    pub fn wait_ticket(&self, ticket: QueueTicket, timeout: Duration) -> Result<()> {
+        self.inner.wait_ticket(ticket, timeout)
+    }
+
     /// Underlying [`zengpu_hal::GpuDevice`] trait object, for compute/BLAS APIs taking
     /// `&dyn GpuDevice`.
     pub fn as_dyn(&self) -> &dyn GpuDevice {
@@ -410,6 +466,30 @@ impl GpuDevice for Device {
         self.inner.submit_read_buffer(cycle_id, buffer, offset, len)
     }
 
+    fn allocate_host_buffer(&self, size: usize) -> Result<HostBuffer> {
+        self.inner.allocate_host_buffer(size)
+    }
+
+    fn upload(
+        &self,
+        cycle_id: u64,
+        buffer: BufferHandle,
+        offset: u64,
+        host: HostBuffer,
+    ) -> Result<HostTransfer> {
+        self.inner.upload(cycle_id, buffer, offset, host)
+    }
+
+    fn download(
+        &self,
+        cycle_id: u64,
+        buffer: BufferHandle,
+        offset: u64,
+        host: HostBuffer,
+    ) -> Result<HostTransfer> {
+        self.inner.download(cycle_id, buffer, offset, host)
+    }
+
     fn read_buffer_into(&self, buffer: BufferHandle, offset: u64, dst: &mut [u8]) -> Result<()> {
         self.inner.read_buffer_into(buffer, offset, dst)
     }
@@ -499,6 +579,36 @@ impl GpuDevice for Device {
 
     fn submit_batch(&self, cycle_id: u64, ops: &[DispatchOp<'_>]) -> Result<Submission> {
         self.inner.submit_batch(cycle_id, ops)
+    }
+
+    fn submit_compute_async(
+        &self,
+        cycle_id: u64,
+        ops: &[ComputeOp<'_>],
+        waits: &[QueueTicket],
+    ) -> Result<(Submission, QueueTicket)> {
+        self.inner.submit_compute_async(cycle_id, ops, waits)
+    }
+
+    fn submit_compute_ops_after(
+        &self,
+        cycle_id: u64,
+        ops: &[ComputeOp<'_>],
+        waits: &[QueueTicket],
+    ) -> Result<Submission> {
+        self.inner.submit_compute_ops_after(cycle_id, ops, waits)
+    }
+
+    fn signal_ticket(&self) -> Result<QueueTicket> {
+        self.inner.signal_ticket()
+    }
+
+    fn poll_ticket(&self, ticket: QueueTicket) -> Result<SubmissionStatus> {
+        self.inner.poll_ticket(ticket)
+    }
+
+    fn wait_ticket(&self, ticket: QueueTicket, timeout: Duration) -> Result<()> {
+        self.inner.wait_ticket(ticket, timeout)
     }
 
     fn submit_compute_ops(&self, cycle_id: u64, ops: &[ComputeOp<'_>]) -> Result<Submission> {
@@ -709,6 +819,69 @@ mod tests {
             unsupported()
         }
         fn destroy_sampler(&self, _: SamplerHandle) {}
+        fn allocate_host_buffer(&self, size: usize) -> Result<HostBuffer> {
+            Ok(Box::new(vec![9; size]))
+        }
+        fn upload(
+            &self,
+            cycle: u64,
+            _: BufferHandle,
+            offset: u64,
+            host: HostBuffer,
+        ) -> Result<HostTransfer> {
+            assert_eq!(offset, 3);
+            assert_eq!(host.as_bytes(), [1, 2]);
+            Ok(HostTransfer::new(
+                Box::new(CompletedSubmission::new(cycle)),
+                host,
+            ))
+        }
+        fn download(
+            &self,
+            cycle: u64,
+            _: BufferHandle,
+            offset: u64,
+            mut host: HostBuffer,
+        ) -> Result<HostTransfer> {
+            assert_eq!(offset, 5);
+            host.as_bytes_mut().copy_from_slice(&[4, 5]);
+            Ok(HostTransfer::new(
+                Box::new(CompletedSubmission::new(cycle)),
+                host,
+            ))
+        }
+        fn submit_compute_async(
+            &self,
+            cycle: u64,
+            _: &[ComputeOp<'_>],
+            waits: &[QueueTicket],
+        ) -> Result<(Submission, QueueTicket)> {
+            assert_eq!(waits, [QueueTicket::new(19)]);
+            Ok((
+                Box::new(CompletedSubmission::new(cycle)),
+                QueueTicket::new(19),
+            ))
+        }
+        fn submit_compute_ops_after(
+            &self,
+            cycle: u64,
+            _: &[ComputeOp<'_>],
+            waits: &[QueueTicket],
+        ) -> Result<Submission> {
+            assert_eq!(waits, [QueueTicket::new(19)]);
+            Ok(Box::new(CompletedSubmission::new(cycle)))
+        }
+        fn signal_ticket(&self) -> Result<QueueTicket> {
+            Ok(QueueTicket::new(19))
+        }
+        fn poll_ticket(&self, ticket: QueueTicket) -> Result<SubmissionStatus> {
+            assert_eq!(ticket, QueueTicket::new(19));
+            Ok(SubmissionStatus::Pending)
+        }
+        fn wait_ticket(&self, ticket: QueueTicket, _: Duration) -> Result<()> {
+            assert_eq!(ticket, QueueTicket::new(19));
+            Err(GpuError::Timeout)
+        }
         fn submit_write_buffer(
             &self,
             cycle: u64,
@@ -730,6 +903,111 @@ mod tests {
             assert_eq!((offset, len), (5, 2));
             Ok(Box::new(CompletedReadback::new(cycle, vec![4, 5])))
         }
+    }
+
+    #[test]
+    fn public_and_hal_devices_preserve_host_transfers_and_queue_tickets() {
+        let device = Device {
+            inner: Box::new(AsyncOnly),
+        };
+        let buffer = BufferHandle::from_parts(0, 0);
+        let mut host = device.allocate_host_buffer(2).unwrap();
+        assert_eq!(host.as_bytes(), [9, 9]);
+        host.as_bytes_mut().copy_from_slice(&[1, 2]);
+        let host = device
+            .upload(11, buffer, 3, host)
+            .unwrap()
+            .into_host()
+            .unwrap();
+        let host = device
+            .download(12, buffer, 5, host)
+            .unwrap()
+            .into_host()
+            .unwrap();
+        assert_eq!(host.as_bytes(), [4, 5]);
+        let ticket = device.signal_ticket().unwrap();
+        assert_eq!(
+            device.poll_ticket(ticket).unwrap(),
+            SubmissionStatus::Pending
+        );
+        assert!(matches!(
+            device.wait_ticket(ticket, Duration::ZERO),
+            Err(GpuError::Timeout)
+        ));
+        assert_eq!(
+            device.submit_compute_async(13, &[], &[ticket]).unwrap().1,
+            ticket
+        );
+        assert_eq!(
+            device
+                .submit_compute_ops_after(14, &[], &[ticket])
+                .unwrap()
+                .cycle_id(),
+            14
+        );
+        let hal: &dyn GpuDevice = &device;
+        let mut host = hal.allocate_host_buffer(2).unwrap();
+        host.as_bytes_mut().copy_from_slice(&[1, 2]);
+        let host = hal
+            .upload(15, buffer, 3, host)
+            .unwrap()
+            .into_host()
+            .unwrap();
+        let host = hal
+            .download(16, buffer, 5, host)
+            .unwrap()
+            .into_host()
+            .unwrap();
+        assert_eq!(host.as_bytes(), [4, 5]);
+        assert_eq!(hal.signal_ticket().unwrap(), ticket);
+        assert_eq!(hal.poll_ticket(ticket).unwrap(), SubmissionStatus::Pending);
+        assert!(matches!(
+            hal.wait_ticket(ticket, Duration::ZERO),
+            Err(GpuError::Timeout)
+        ));
+        assert_eq!(
+            hal.submit_compute_async(17, &[], &[ticket]).unwrap().1,
+            ticket
+        );
+        assert_eq!(
+            hal.submit_compute_ops_after(18, &[], &[ticket])
+                .unwrap()
+                .cycle_id(),
+            18
+        );
+    }
+
+    #[cfg(feature = "cpu")]
+    #[test]
+    fn host_transfers_fall_back_to_synchronous_copies() {
+        use crate::Instance;
+        use zengpu_hal::{AdapterRequest, MemoryUsage};
+        let device = Instance::builder()
+            .cpu()
+            .build()
+            .request_adapter(AdapterRequest::default())
+            .unwrap()
+            .open_default()
+            .unwrap();
+        let buf = device
+            .create_buffer(BufferDesc {
+                size: 16,
+                usage: BufferUsage::STORAGE | BufferUsage::READBACK,
+                memory: MemoryUsage::GpuOnly,
+            })
+            .unwrap();
+        let mut host = device.allocate_host_buffer(4).unwrap();
+        assert!(!host.is_pinned());
+        host.as_bytes_mut().copy_from_slice(&[1, 2, 3, 4]);
+        let upload = device.upload(0, buf, 8, host).unwrap();
+        assert_eq!(upload.poll().unwrap(), SubmissionStatus::Complete);
+        let mut host = upload.into_host().unwrap();
+        host.as_bytes_mut().fill(0);
+        let download = device.download(0, buf, 8, host).unwrap();
+        assert_eq!(download.poll().unwrap(), SubmissionStatus::Complete);
+        assert_eq!(download.into_host().unwrap().as_bytes(), [1, 2, 3, 4]);
+        assert!(device.upload(0, buf, 13, Box::new(vec![0; 4])).is_err());
+        device.destroy_buffer(buf);
     }
 
     #[test]

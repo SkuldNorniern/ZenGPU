@@ -17,6 +17,7 @@ mod handle;
 mod request;
 mod submission;
 mod surface;
+mod transfer;
 mod types;
 
 pub use adapter::{AdapterInfo, DeviceType, GpuAdapter, GpuInstance};
@@ -39,6 +40,7 @@ pub use submission::{
     QueueTicket, ReadSubmission, Submission, SubmissionStatus,
 };
 pub use surface::WindowHandles;
+pub use transfer::{GpuHostBuffer, HostBuffer, HostTransfer};
 pub use zen_window_handle as window_handle;
 
 pub use desc::{

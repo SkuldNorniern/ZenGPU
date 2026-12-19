@@ -42,8 +42,8 @@ pub trait GpuFence: Send + Sync {
 
 pub type Fence = Arc<dyn GpuFence>;
 
-/// Point on an async queue's timeline, from `GpuDevice::submit_compute_async`. Copy. Only valid on
-/// the device that issued it. `COMPLETE` is reached from the start.
+/// Completion point from `GpuDevice::signal_ticket` or `GpuDevice::submit_compute_async`.
+/// Only valid on the device that issued it. `COMPLETE` is reached from the start.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
 pub struct QueueTicket(u64);
 

@@ -20,6 +20,7 @@ use crate::submission::{
     Submission, SubmissionStatus,
 };
 use crate::types::{BackendPreference, BufferUsage, Features, Format, TextureUsage};
+use crate::{HostBuffer, HostTransfer, MemoryUsage};
 
 /// `Send + Sync`, so worker threads can allocate and upload concurrently.
 pub trait GpuDevice: Send + Sync {
@@ -141,6 +142,51 @@ pub trait GpuDevice: Send + Sync {
     /// Requires `BufferUsage::READBACK`. Waits only for pending writes to `buffer`, never for
     /// unrelated work.
     fn read_buffer(&self, buffer: BufferHandle, offset: u64, len: u64) -> Result<Vec<u8>>;
+
+    /// Allocates zeroed caller-owned host storage, pinned when supported (`is_pinned`).
+    /// The default allocates ordinary host memory; uploads/downloads then run synchronously.
+    fn allocate_host_buffer(&self, size: usize) -> Result<HostBuffer> {
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(size)
+            .map_err(|_| GpuError::OutOfMemory(MemoryUsage::Readback))?;
+        bytes.resize(size, 0);
+        Ok(Box::new(bytes))
+    }
+
+    /// Uploads the whole host allocation at `offset`. HIP queues on a nonblocking copy lane
+    /// after a main-compute event and earlier accesses to `buffer`, without a host wait.
+    /// Subsequent compute using `buffer` waits for this upload. Other backends may block.
+    /// Take the original allocation back through `HostTransfer::into_host` before reusing it.
+    fn upload(
+        &self,
+        cycle_id: u64,
+        buffer: BufferHandle,
+        offset: u64,
+        host: HostBuffer,
+    ) -> Result<HostTransfer> {
+        self.write_buffer(buffer, offset, host.as_bytes())?;
+        Ok(HostTransfer::new(
+            Box::new(CompletedSubmission::new(cycle_id)),
+            host,
+        ))
+    }
+
+    /// Downloads into the whole caller-provided host allocation. Requires `READBACK`.
+    /// Ordering and ownership follow `upload`; read the bytes after `into_host` returns.
+    fn download(
+        &self,
+        cycle_id: u64,
+        buffer: BufferHandle,
+        offset: u64,
+        mut host: HostBuffer,
+    ) -> Result<HostTransfer> {
+        self.read_buffer_into(buffer, offset, host.as_bytes_mut())?;
+        Ok(HostTransfer::new(
+            Box::new(CompletedSubmission::new(cycle_id)),
+            host,
+        ))
+    }
 
     /// Starts an async write of `data` into `buffer`. Returns before the copy finishes. `data` is
     /// copied on return, so the caller can reuse it. Earlier submissions using `buffer` finish
@@ -583,8 +629,10 @@ pub trait GpuDevice: Send + Sync {
         self.submit_compute_ops(cycle_id, ops)
     }
 
-    /// Ticket for the compute work queued on the main queue so far, for `submit_compute_async` to
-    /// wait on. The default has no async main queue and returns `QueueTicket::COMPLETE`.
+    /// Records completion of compute work queued on the main queue so far. Use `poll_ticket`
+    /// for a nonblocking check, `wait_ticket` for a host wait, or pass to `submit_compute_async`
+    /// for a GPU wait. Independent async compute and copy lanes are not covered.
+    /// The default has no async main queue and returns `QueueTicket::COMPLETE`.
     fn signal_ticket(&self) -> Result<QueueTicket> {
         Ok(QueueTicket::COMPLETE)
     }

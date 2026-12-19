@@ -78,6 +78,48 @@ the default). Freed buffers are cached per device for reuse, and the
 rest are released on a background thread, so destroying a buffer never
 waits for running kernels.
 
+For transfers into caller-owned host memory, use `allocate_host_buffer(size)`, then
+`upload(cycle_id, buffer, offset, host)` or `download(cycle_id, buffer, offset, host)`.
+HIP allocates zeroed pinned memory with `hipHostMalloc`; check `host.is_pinned()`.
+Each call transfers the whole host allocation. The returned `HostTransfer` supports
+nonblocking `poll()` and timed `wait()`. `into_host()` waits if needed and returns
+the same allocation, ready for all-reduce or another transfer. Dropping a pending
+transfer waits; forgetting it retains its storage, so DMA cannot outlive the memory.
+An ordinary `Box<Vec<u8>>` is also accepted through `HostBuffer`.
+
+HIP transfers use the existing nonblocking upload/download streams. They wait on
+an event recorded on main compute at the call, plus buffer hazards from either
+compute queue. Later compute touching the buffer waits for the copy. Queue a
+gradient download as soon as its producing work is submitted, then submit the
+remaining independent backward kernels to overlap them. Compute submitted before
+the download is part of its dependency and finishes first. The older
+`submit_read_buffer` also uses the download stream, ordered by buffer hazards.
+Vulkan and CUDA currently use synchronous copies and ordinary host allocations
+through the same new API; CUDA's Driver API context/submission implementation is
+separate from HIP's runtime implementation.
+
+`signal_ticket()` records main-compute completion without synchronizing the device.
+Save the `QueueTicket`, call `poll_ticket(ticket)` for a nonblocking status or
+`wait_ticket(ticket, timeout)` for a host wait. Later work does not delay the ticket.
+Independent async compute uses the ticket returned by `submit_compute_async`;
+transfers use their own `HostTransfer`. Keep the submission handles alive until
+they finish: dropping a pending HIP submission waits. These methods are available
+on both `Device` and `GpuDevice`; tickets belong to their issuing device.
+
+HIP's free reaper is owned by each device and its staging pools. The last owner
+closes the queue, drains every deferred free, and joins the worker before returning.
+Peer staging is released before device teardown finishes, including when a
+readback lease outlives the device handle.
+
+Run the 64 MiB copy/compute overlap measurement alone on an idle HIP GPU:
+
+```sh
+timeout 120s cargo test -j4 -p zengpu-hip transfer_lane_overlap_64mib -- --ignored --nocapture --test-threads=1
+```
+
+It prints median copy-only, compute-only, combined, maximum and sum timings, and
+checks that the combined time is below the serial sum. The test skips without HIP.
+
 ZSL covers compute, vertex and fragment shaders: bindless buffers
 (`u32`/`i32`/`f32`/`bf16`/`f16`), push constants, vectors and matrices,
 `if`/`for`, shared memory, atomics, subgroup and workgroup reductions.
