@@ -1799,15 +1799,18 @@ impl HipDevice {
             None,
             &[(buf.ptr as usize, upload)],
             |core| {
-                let ready = core.events.take(core)?;
-                // SAFETY: streams and event belong to the active device. The wait captures all
-                // main compute queued before this transfer; hazards also cover async compute.
+                // SAFETY: streams and event belong to the active device. A download waits for
+                // all main compute queued before it; an upload is ordered by buffer hazards only,
+                // so it does not stall behind unrelated compute.
                 unsafe {
-                    core.check(hipEventRecord(ready.raw, core.stream), "hipEventRecord")?;
-                    core.check(
-                        hipStreamWaitEvent(core.lane_stream(lane), ready.raw, 0),
-                        "hipStreamWaitEvent",
-                    )?;
+                    if !upload {
+                        let ready = core.events.take(core)?;
+                        core.check(hipEventRecord(ready.raw, core.stream), "hipEventRecord")?;
+                        core.check(
+                            hipStreamWaitEvent(core.lane_stream(lane), ready.raw, 0),
+                            "hipStreamWaitEvent",
+                        )?;
+                    }
                     if len != 0 {
                         let device_ptr = buf.ptr.cast::<u8>().add(offset);
                         let (dst, src, kind) = if upload {
