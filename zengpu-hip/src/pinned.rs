@@ -5,15 +5,80 @@
 //! so blocks are reused.
 
 use std::ffi::c_void;
-use std::ptr::null_mut;
+use std::ptr::{null_mut, write_bytes};
 use std::slice;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use zengpu_hal::{GpuError, Result};
+use zengpu_hal::{GpuError, GpuHostBuffer, MemoryUsage, Result};
 
 use crate::ffi::hipHostMalloc;
-use crate::{HIP_ERROR_OUT_OF_MEMORY, alloc, check};
+use crate::{HIP_ERROR_OUT_OF_MEMORY, HIP_HOST_MALLOC_PORTABLE, HipCore, alloc::FreeReaper, check};
+
+pub(crate) struct HipHostBuffer {
+    ptr: *mut u8,
+    len: usize,
+    core: Arc<HipCore>,
+}
+
+// SAFETY: uniquely owned pinned storage; safe access is through slices, and transfers consume it.
+unsafe impl Send for HipHostBuffer {}
+unsafe impl Sync for HipHostBuffer {}
+
+impl HipHostBuffer {
+    pub(crate) fn new(core: Arc<HipCore>, len: usize) -> Result<Self> {
+        if len > isize::MAX as usize {
+            return Err(GpuError::OutOfMemory(MemoryUsage::Readback));
+        }
+        core.activate()?;
+        let mut ptr = null_mut();
+        // SAFETY: HIP initializes the output pointer to an allocation usable by every device.
+        let rc = unsafe { hipHostMalloc(&mut ptr, len.max(1), HIP_HOST_MALLOC_PORTABLE) };
+        if rc == HIP_ERROR_OUT_OF_MEMORY {
+            return Err(GpuError::OutOfMemory(MemoryUsage::Readback));
+        }
+        core.check(rc, "hipHostMalloc")?;
+        if ptr.is_null() {
+            return Err(GpuError::OutOfMemory(MemoryUsage::Readback));
+        }
+        // SAFETY: newly allocated storage is exclusively owned and holds at least len bytes.
+        unsafe { write_bytes(ptr.cast::<u8>(), 0, len) };
+        Ok(Self {
+            ptr: ptr.cast(),
+            len,
+            core,
+        })
+    }
+
+    pub(crate) fn ptr(&self) -> *mut u8 {
+        self.ptr
+    }
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+}
+
+impl GpuHostBuffer for HipHostBuffer {
+    fn as_bytes(&self) -> &[u8] {
+        // SAFETY: storage is initialized and cannot be accessed by DMA while caller owns it.
+        unsafe { slice::from_raw_parts(self.ptr, self.len) }
+    }
+
+    fn as_bytes_mut(&mut self) -> &mut [u8] {
+        // SAFETY: mutable ownership excludes other CPU access and transfers consume the buffer.
+        unsafe { slice::from_raw_parts_mut(self.ptr, self.len) }
+    }
+
+    fn is_pinned(&self) -> bool {
+        true
+    }
+}
+
+impl Drop for HipHostBuffer {
+    fn drop(&mut self) {
+        self.core.reaper.free_host_later(self.ptr.cast());
+    }
+}
 
 /// Smallest block size. Smaller transfers share this size class.
 const MIN_BLOCK: usize = 64 << 10;
@@ -25,8 +90,10 @@ struct Block {
     cap: usize,
 }
 
-#[derive(Default)]
-pub(crate) struct PinnedPool(Mutex<Vec<Block>>);
+pub(crate) struct PinnedPool {
+    free: Mutex<Vec<Block>>,
+    reaper: Arc<FreeReaper>,
+}
 
 // SAFETY: blocks are plain pinned host allocations, owned here or by one lease.
 unsafe impl Send for PinnedPool {}
@@ -37,11 +104,18 @@ fn block_size(len: usize) -> usize {
 }
 
 impl PinnedPool {
+    pub(crate) fn new(reaper: Arc<FreeReaper>) -> Self {
+        Self {
+            free: Mutex::new(Vec::new()),
+            reaper,
+        }
+    }
+
     /// Leases a block of at least `len` bytes. The device must be current.
     pub(crate) fn lease(self: &Arc<Self>, len: usize) -> Result<PinnedLease> {
         let cap = block_size(len);
         let reused = {
-            let mut free = self.0.lock().map_err(|_| GpuError::DeviceLost)?;
+            let mut free = self.free.lock().map_err(|_| GpuError::DeviceLost)?;
             free.iter()
                 .position(|b| b.cap == cap)
                 .map(|i| free.swap_remove(i))
@@ -53,7 +127,7 @@ impl PinnedPool {
                 let mut rc = unsafe { hipHostMalloc(&mut ptr, cap, 0) };
                 if rc == HIP_ERROR_OUT_OF_MEMORY {
                     self.trim(0);
-                    alloc::wait_for_frees(Duration::from_secs(5));
+                    self.reaper.wait_for_frees(Duration::from_secs(5));
                     rc = unsafe { hipHostMalloc(&mut ptr, cap, 0) };
                 }
                 check(rc, "hipHostMalloc (transfer staging)")?;
@@ -71,12 +145,14 @@ impl PinnedPool {
 
     /// Frees cached blocks until at most `keep` bytes remain.
     pub(crate) fn trim(&self, keep: usize) {
-        let Ok(mut free) = self.0.lock() else { return };
+        let Ok(mut free) = self.free.lock() else {
+            return;
+        };
         let mut total: usize = free.iter().map(|b| b.cap).sum();
         while total > keep {
             let Some(block) = free.pop() else { break };
             total -= block.cap;
-            alloc::free_host_later(block.ptr.cast());
+            self.reaper.free_host_later(block.ptr.cast());
         }
     }
 }
@@ -116,8 +192,8 @@ impl Drop for PinnedLease {
         let Some(block) = self.block.take() else {
             return;
         };
-        let Ok(mut free) = self.pool.0.lock() else {
-            alloc::free_host_later(block.ptr.cast());
+        let Ok(mut free) = self.pool.free.lock() else {
+            self.pool.reaper.free_host_later(block.ptr.cast());
             return;
         };
         let total: usize = free.iter().map(|b| b.cap).sum();
@@ -125,7 +201,7 @@ impl Drop for PinnedLease {
             free.push(block);
         } else {
             drop(free);
-            alloc::free_host_later(block.ptr.cast());
+            self.pool.reaper.free_host_later(block.ptr.cast());
         }
     }
 }

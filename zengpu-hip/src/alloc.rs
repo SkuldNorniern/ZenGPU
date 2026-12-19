@@ -12,11 +12,12 @@
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::mem::take;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::sync::mpsc::{Sender, channel};
-use std::sync::{Mutex, OnceLock};
-use std::thread::{Builder, sleep};
-use std::time::{Duration, Instant};
+use std::thread::{Builder, JoinHandle};
+use std::time::Duration;
+
+use zengpu_hal::{GpuError, Result};
 
 use crate::ffi::{hipFree, hipHostFree, hipSetDevice};
 
@@ -74,85 +75,131 @@ impl BlockCache {
     }
 }
 
-static PENDING: AtomicUsize = AtomicUsize::new(0);
+enum Free {
+    Device(usize),
+    Host(usize),
+    Drain(Sender<()>),
+}
 
-/// Identifies a block by the device ordinal and pointer. Pinned host memory has no ordinal.
-type FreeQueue = Mutex<Sender<(Option<i32>, usize)>>;
+/// Owned by the device and every pool that can enqueue a free during destruction.
+pub(crate) struct FreeReaper {
+    ordinal: i32,
+    sender: Option<Sender<Free>>,
+    worker: Option<JoinHandle<()>>,
+}
 
-fn reaper() -> Option<&'static FreeQueue> {
-    static REAPER: OnceLock<Option<FreeQueue>> = OnceLock::new();
-    REAPER
-        .get_or_init(|| {
-            let (tx, rx) = channel::<(Option<i32>, usize)>();
-            Builder::new()
-                .name("zengpu-hip-free".into())
-                .spawn(move || {
-                    for (ordinal, ptr) in rx {
-                        unsafe {
-                            if let Some(ordinal) = ordinal {
-                                hipSetDevice(ordinal);
+impl FreeReaper {
+    pub(crate) fn new(ordinal: i32) -> Result<Arc<Self>> {
+        let (sender, receiver) = channel();
+        let worker = Builder::new()
+            .name("zengpu-hip-free".into())
+            .spawn(move || {
+                for free in receiver {
+                    // SAFETY: pointers are uniquely owned by this queue; their device is current.
+                    unsafe {
+                        hipSetDevice(ordinal);
+                        match free {
+                            Free::Device(ptr) => {
                                 hipFree(ptr as *mut c_void);
-                            } else {
+                            }
+                            Free::Host(ptr) => {
                                 hipHostFree(ptr as *mut c_void);
                             }
+                            Free::Drain(done) => {
+                                let _ = done.send(());
+                            }
                         }
-                        PENDING.fetch_sub(1, Ordering::AcqRel);
                     }
-                })
-                .ok()
-                .map(|_| Mutex::new(tx))
-        })
-        .as_ref()
-}
+                }
+            })
+            .map_err(|e| GpuError::Backend(format!("hip: cannot start free reaper: {e}")))?;
+        Ok(Arc::new(Self {
+            ordinal,
+            sender: Some(sender),
+            worker: Some(worker),
+        }))
+    }
 
-/// Frees `ptr` without waiting for the GPU. Falls back to an inline `hipFree` if the background
-/// thread is unavailable.
-pub(crate) fn free_later(ordinal: i32, ptr: *mut c_void) {
-    if !send(Some(ordinal), ptr) {
-        unsafe {
-            hipSetDevice(ordinal);
-            hipFree(ptr);
+    pub(crate) fn free_later(&self, ptr: *mut c_void) {
+        self.send(Free::Device(ptr as usize));
+    }
+
+    pub(crate) fn free_host_later(&self, ptr: *mut c_void) {
+        self.send(Free::Host(ptr as usize));
+    }
+
+    fn send(&self, free: Free) {
+        let Some(sender) = &self.sender else { return };
+        if let Err(error) = sender.send(free) {
+            // SAFETY: failed sends return ownership of the allocation to this thread.
+            unsafe {
+                hipSetDevice(self.ordinal);
+                match error.0 {
+                    Free::Device(ptr) => {
+                        hipFree(ptr as *mut c_void);
+                    }
+                    Free::Host(ptr) => {
+                        hipHostFree(ptr as *mut c_void);
+                    }
+                    Free::Drain(_) => {}
+                }
+            }
         }
     }
-}
 
-/// Frees pinned host memory off-thread, since `hipHostFree` waits for every kernel on every device.
-pub(crate) fn free_host_later(ptr: *mut c_void) {
-    if !send(None, ptr) {
-        unsafe { hipHostFree(ptr) };
+    pub(crate) fn wait_for_frees(&self, timeout: Duration) -> bool {
+        let (done, receiver) = channel();
+        self.send(Free::Drain(done));
+        receiver.recv_timeout(timeout).is_ok()
     }
 }
 
-/// `false` when the background thread is unavailable.
-fn send(ordinal: Option<i32>, ptr: *mut c_void) -> bool {
-    if ptr.is_null() {
-        return true;
-    }
-    PENDING.fetch_add(1, Ordering::AcqRel);
-    let sent = reaper()
-        .and_then(|tx| tx.lock().ok())
-        .is_some_and(|tx| tx.send((ordinal, ptr as usize)).is_ok());
-    if !sent {
-        PENDING.fetch_sub(1, Ordering::AcqRel);
-    }
-    sent
-}
-
-/// Waits up to `timeout` for queued frees. Returns `true` when none are left.
-pub(crate) fn wait_for_frees(timeout: Duration) -> bool {
-    let deadline = Instant::now() + timeout;
-    while PENDING.load(Ordering::Acquire) != 0 {
-        if Instant::now() >= deadline {
-            return false;
+impl Drop for FreeReaper {
+    fn drop(&mut self) {
+        // Closing the last producer drains the queue before the worker exits.
+        self.sender.take();
+        if let Some(worker) = self.worker.take()
+            && worker.join().is_err()
+        {
+            log::error!("hip: free reaper panicked");
         }
-        sleep(Duration::from_micros(200));
     }
-    true
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn last_producer_joins_worker_after_draining_every_free() {
+        use std::sync::Mutex;
+        use std::thread::spawn;
+        let (sender, receiver) = channel();
+        let freed = Arc::new(Mutex::new(Vec::new()));
+        let worker_freed = Arc::clone(&freed);
+        let worker = spawn(move || {
+            for free in receiver {
+                match free {
+                    Free::Device(ptr) | Free::Host(ptr) => worker_freed.lock().unwrap().push(ptr),
+                    Free::Drain(done) => {
+                        let _ = done.send(());
+                    }
+                }
+            }
+        });
+        let reaper = Arc::new(FreeReaper {
+            ordinal: 0,
+            sender: Some(sender),
+            worker: Some(worker),
+        });
+        let pool_owner = Arc::clone(&reaper);
+        reaper.free_later(p(1));
+        drop(reaper);
+        // A pool destroyed after its device can still enqueue a host free.
+        pool_owner.free_host_later(p(2));
+        drop(pool_owner);
+        assert_eq!(*freed.lock().unwrap(), [1, 2]);
+    }
 
     fn p(n: usize) -> *mut c_void {
         n as *mut c_void

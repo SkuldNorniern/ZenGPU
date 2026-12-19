@@ -4,9 +4,9 @@
 //! compiled by hipRTC for the exact gfx target, so parts outside AMD's support list run
 //! without `HSA_OVERRIDE_GFX_VERSION`.
 //!
-//! Each [`HipDevice`] has three non-blocking streams: kernels and device copies, async uploads,
-//! async downloads. Work is ordered as on one stream. Streams wait on each other's events only for
-//! buffers both touch, so transfers overlap kernels.
+//! Each [`HipDevice`] has four non-blocking streams: main compute and device copies, uploads,
+//! downloads, and async compute. Buffer hazards order work across lanes; caller-owned transfers
+//! also wait for earlier main compute, allowing overlap with later independent kernels.
 //!
 //! Batches are plain stream launches rather than hipGraph: on ROCm 7.2, graphs of 1-1000 small
 //! kernels ran at 0.80-1.00x stream speed. Open one `HipDevice` per adapter for multi-GPU. They are
@@ -21,7 +21,7 @@ use std::env;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::hash::{Hash, Hasher};
 use std::hint::spin_loop;
-use std::mem::take;
+use std::mem::{forget, take};
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::ptr::NonNull;
@@ -35,10 +35,10 @@ use zengpu_hal::{
     BufferHandle, BufferUsage, CompletedReadback, CompletedSubmission, ComputeCaps, ComputeOp,
     ComputePipelineDesc, DType, DeviceLimits, DeviceRequest, DeviceType, DispatchOp, Fence,
     GpuAdapter, GpuDevice, GpuError, GpuFence, GpuInstance, GpuReadback, GpuSubmission,
-    HalCapabilities, MemoryBudget, MemoryUsage, MmaShape, PipelineHandle, PipelineStats,
-    PowerPreference, QueueTicket, ReadSubmission, Result, SamplerDesc, SamplerHandle, Scalar,
-    ShaderDesc, ShaderHandle, ShaderSource, SlotMap, Submission, SubmissionStatus, TextureDesc,
-    TextureHandle, UsageError, WaitPolicy, marker,
+    HalCapabilities, HostBuffer, HostTransfer, MemoryBudget, MemoryUsage, MmaShape, PipelineHandle,
+    PipelineStats, PowerPreference, QueueTicket, ReadSubmission, Result, SamplerDesc,
+    SamplerHandle, Scalar, ShaderDesc, ShaderHandle, ShaderSource, SlotMap, Submission,
+    SubmissionStatus, TextureDesc, TextureHandle, UsageError, WaitPolicy, marker,
 };
 
 mod hip_layout {
@@ -56,7 +56,7 @@ mod ffi;
 use ffi::*;
 
 mod alloc;
-use alloc::BlockCache;
+use alloc::{BlockCache, FreeReaper};
 
 mod cache;
 
@@ -88,6 +88,8 @@ const HIP_MEMCPY_D2D: i32 = 3;
 /// kinds would mislead.
 const HIP_MEMCPY_DEFAULT: i32 = 4;
 
+/// Pinned host memory usable from every device (`hipHostMallocPortable`).
+const HIP_HOST_MALLOC_PORTABLE: u32 = 1;
 const HIP_HOST_MALLOC_MAPPED: u32 = 2;
 /// First `hipFunction_attribute` member, the same in every ROCm release.
 const HIP_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK: i32 = 0;
@@ -739,6 +741,8 @@ type PipelineTable = SlotMap<marker::Pipeline, HipPipeline>;
 
 struct HipCore {
     info: HipDeviceInfo,
+    reaper: Arc<FreeReaper>,
+    queue: Mutex<()>,
     stream: HipStream,
     /// Host-to-device writes, overlapping kernels.
     upload: HipStream,
@@ -746,6 +750,7 @@ struct HipCore {
     /// Async compute queue, running beside `stream`.
     async_stream: HipStream,
     tickets: Mutex<TicketTable>,
+    ticket_issue: Mutex<()>,
     buffers: Mutex<SlotMap<marker::Buffer, HipBuffer>>,
     shaders: Mutex<SlotMap<marker::Shader, Arc<HipModule>>>,
     pipelines: Mutex<SlotMap<marker::Pipeline, HipPipeline>>,
@@ -868,7 +873,7 @@ impl HipCore {
             return;
         }
         if !buffer.host.is_null() {
-            alloc::free_host_later(buffer.host);
+            self.reaper.free_host_later(buffer.host);
             return;
         }
         self.allocated
@@ -881,7 +886,7 @@ impl HipCore {
             .lock()
             .is_ok_and(|mut cache| cache.put(buffer.ptr, buffer.block));
         if !cached {
-            alloc::free_later(self.info.ordinal, buffer.ptr);
+            self.reaper.free_later(buffer.ptr);
         }
     }
 
@@ -898,7 +903,7 @@ impl HipCore {
                 hipFree(ptr);
             }
         }
-        alloc::wait_for_frees(Duration::from_secs(5));
+        self.reaper.wait_for_frees(Duration::from_secs(5));
     }
 
     fn launch(
@@ -1108,14 +1113,22 @@ impl HipCore {
     }
 
     fn issue_ticket(&self, event: Arc<OwnedEvent>) -> Result<QueueTicket> {
-        let evicted = lock(&self.tickets)?.issue(event);
-        Ok(match evicted {
-            (ticket, Some(old)) => {
-                unsafe { self.check(hipEventSynchronize(old.raw), "hipEventSynchronize")? };
-                ticket
+        let _issue = lock(&self.ticket_issue)?;
+        let oldest = {
+            let tickets = lock(&self.tickets)?;
+            if tickets.live.len() >= TICKET_CAP {
+                tickets.live.front().map(|(_, e)| Arc::clone(e))
+            } else {
+                None
             }
-            (ticket, None) => ticket,
-        })
+        };
+        if let Some(old) = oldest {
+            // SAFETY: the event is live. Pollers can still query it during this wait; eviction
+            // becomes visible only after completion, without holding the ticket table locked.
+            unsafe { self.check(hipEventSynchronize(old.raw), "hipEventSynchronize")? };
+        }
+        let (ticket, _) = lock(&self.tickets)?.issue(event);
+        Ok(ticket)
     }
 
     fn lane_stream(&self, lane: Lane) -> HipStream {
@@ -1138,6 +1151,18 @@ impl HipCore {
 
     /// Runs `enqueue` after other lanes' queued work on `touched`. Keeps `lease` alive until done.
     fn record(
+        self: &Arc<Self>,
+        cycle_id: u64,
+        lane: Lane,
+        lease: Option<PinnedLease>,
+        touched: &[(usize, bool)],
+        enqueue: impl FnOnce(&Self) -> Result<()>,
+    ) -> Result<HipSubmission> {
+        let _queue = lock(&self.queue)?;
+        self.record_locked(cycle_id, lane, lease, touched, enqueue)
+    }
+
+    fn record_locked(
         self: &Arc<Self>,
         cycle_id: u64,
         lane: Lane,
@@ -1280,8 +1305,10 @@ impl Drop for HipCore {
             hipStreamDestroy(self.download);
             hipStreamDestroy(self.async_stream);
         }
+        if let Ok(staging) = self.peer_staging.get_mut() {
+            staging.take();
+        }
         self.pinned.trim(0);
-        alloc::wait_for_frees(Duration::from_secs(5));
     }
 }
 
@@ -1338,6 +1365,7 @@ struct HipSubmission {
 
 impl HipSubmission {
     fn query(&self) -> Result<SubmissionStatus> {
+        self.core.activate()?;
         let mut event = lock(&self.event)?;
         let Some(raw) = event.as_ref().map(|e| e.raw) else {
             return Ok(SubmissionStatus::Complete);
@@ -1416,7 +1444,11 @@ impl Drop for HipSubmission {
         let Some(event) = event.take() else {
             return;
         };
-        unsafe { hipEventSynchronize(event.raw) };
+        // SAFETY: the core keeps the device and event alive until this submission is released.
+        unsafe {
+            hipSetDevice(self.core.info.ordinal);
+            hipEventSynchronize(event.raw);
+        }
         self.core.release_in_flight();
     }
 }
@@ -1622,6 +1654,7 @@ impl GpuAdapter for HipAdapter {
     fn open(&self, req: DeviceRequest) -> Result<Box<dyn GpuDevice>> {
         let ordinal = self.dev_info.ordinal;
         check(unsafe { hipSetDevice(ordinal) }, "hipSetDevice")?;
+        let reaper = FreeReaper::new(ordinal)?;
         let (mut least, mut greatest) = (0, 0);
         if unsafe { hipDeviceGetStreamPriorityRange(&mut least, &mut greatest) } != HIP_SUCCESS {
             greatest = 0;
@@ -1653,11 +1686,14 @@ impl GpuAdapter for HipAdapter {
         Ok(Box::new(HipDevice {
             core: Arc::new(HipCore {
                 info: self.dev_info.clone(),
+                reaper: Arc::clone(&reaper),
+                queue: Mutex::new(()),
                 stream,
                 upload,
                 download,
                 async_stream,
                 tickets: Mutex::new(TicketTable::default()),
+                ticket_issue: Mutex::new(()),
                 buffers: Mutex::new(SlotMap::new()),
                 shaders: Mutex::new(SlotMap::new()),
                 pipelines: Mutex::new(SlotMap::new()),
@@ -1669,7 +1705,7 @@ impl GpuAdapter for HipAdapter {
                     (self.dev_info.total_mem / 8).min(512 << 20),
                 )),
                 events: Arc::default(),
-                pinned: Arc::default(),
+                pinned: Arc::new(PinnedPool::new(reaper)),
                 allocated: AtomicU64::new(0),
                 lost: AtomicBool::new(false),
             }),
@@ -1720,6 +1756,94 @@ impl HipDevice {
 }
 
 impl HipDevice {
+    fn transfer(
+        &self,
+        cycle_id: u64,
+        buffer: BufferHandle,
+        offset: u64,
+        host: HostBuffer,
+        upload: bool,
+    ) -> Result<HostTransfer> {
+        let any: &dyn Any = host.as_ref();
+        let Some(pinned) = any.downcast_ref::<pinned::HipHostBuffer>() else {
+            self.core.synchronize()?;
+            if upload {
+                self.write_buffer(buffer, offset, host.as_bytes())?;
+                return Ok(HostTransfer::new(
+                    Box::new(CompletedSubmission::new(cycle_id)),
+                    host,
+                ));
+            }
+            let mut host = host;
+            self.read_buffer_into(buffer, offset, host.as_bytes_mut())?;
+            return Ok(HostTransfer::new(
+                Box::new(CompletedSubmission::new(cycle_id)),
+                host,
+            ));
+        };
+        let host_ptr = pinned.ptr();
+        let len = pinned.len();
+        let _queue = lock(&self.core.queue)?;
+        let buf = self.core.buffer(buffer)?;
+        if !upload && !buf.usage.contains(BufferUsage::READBACK) {
+            return Err(GpuError::InvalidUsage(UsageError::MissingUsage {
+                resource: "buffer",
+                needed: "READBACK",
+            }));
+        }
+        let offset = checked_range(offset, len as u64, buf.size, "host transfer")?;
+        let lane = if upload { Lane::Upload } else { Lane::Download };
+        let recorded = self.core.record_locked(
+            cycle_id,
+            lane,
+            None,
+            &[(buf.ptr as usize, upload)],
+            |core| {
+                let ready = core.events.take(core)?;
+                // SAFETY: streams and event belong to the active device. The wait captures all
+                // main compute queued before this transfer; hazards also cover async compute.
+                unsafe {
+                    core.check(hipEventRecord(ready.raw, core.stream), "hipEventRecord")?;
+                    core.check(
+                        hipStreamWaitEvent(core.lane_stream(lane), ready.raw, 0),
+                        "hipStreamWaitEvent",
+                    )?;
+                    if len != 0 {
+                        let device_ptr = buf.ptr.cast::<u8>().add(offset);
+                        let (dst, src, kind) = if upload {
+                            (device_ptr, host_ptr.cast_const(), HIP_MEMCPY_H2D)
+                        } else {
+                            (host_ptr, device_ptr.cast_const(), HIP_MEMCPY_D2H)
+                        };
+                        // SAFETY: ranges were checked and HostTransfer owns the pinned allocation
+                        // until its completion event; in_flight retains the device buffer.
+                        core.check(
+                            hipMemcpyAsync(
+                                dst.cast(),
+                                src.cast(),
+                                len,
+                                buf.copy_kind(kind),
+                                core.lane_stream(lane),
+                            ),
+                            "hipMemcpyAsync host transfer",
+                        )?;
+                    }
+                }
+                Ok(())
+            },
+        );
+        match recorded {
+            Ok(sub) => Ok(HostTransfer::new(Box::new(sub), host)),
+            Err(error) => {
+                // SAFETY: the stream belongs to this core and may contain a partial transfer.
+                if unsafe { hipStreamSynchronize(self.core.lane_stream(lane)) } != HIP_SUCCESS {
+                    forget(host);
+                }
+                Err(error)
+            }
+        }
+    }
+
     fn submit_compute_on(
         &self,
         lane: Lane,
@@ -2063,7 +2187,7 @@ impl GpuDevice for HipDevice {
                 )?;
             }
         } else if let Some(staging) = lock(&self.core.peer_staging)?
-            .get_or_insert_with(PeerStaging::new)
+            .get_or_insert_with(|| PeerStaging::new(Arc::clone(&self.core.reaper)))
             .as_ref()
         {
             staging.copy(&self.core, dst_buf, &src_device.core, src_buf, bytes)?;
@@ -2102,6 +2226,7 @@ impl GpuDevice for HipDevice {
     }
 
     fn signal_fence(&self) -> Result<Fence> {
+        let _queue = lock(&self.core.queue)?;
         self.core.activate()?;
         let event = self.core.events.take(&self.core)?;
         unsafe {
@@ -2114,6 +2239,7 @@ impl GpuDevice for HipDevice {
     }
 
     fn wait_fence(&self, fence: &dyn GpuFence) -> Result<()> {
+        let _queue = lock(&self.core.queue)?;
         let fence = fence
             .as_any()
             .downcast_ref::<HipFence>()
@@ -2128,6 +2254,9 @@ impl GpuDevice for HipDevice {
     }
 
     fn destroy_buffer(&self, buffer: BufferHandle) {
+        let Ok(_queue) = self.core.queue.lock() else {
+            return;
+        };
         let removed = {
             let (Ok(mut buffers), Ok(mut lifetime)) =
                 (self.core.buffers.lock(), self.core.lifetime.lock())
@@ -2370,6 +2499,7 @@ impl GpuDevice for HipDevice {
     }
 
     fn signal_ticket(&self) -> Result<QueueTicket> {
+        let _queue = lock(&self.core.queue)?;
         self.core.activate()?;
         let event = self.core.events.take(&self.core)?;
         unsafe {
@@ -2382,6 +2512,7 @@ impl GpuDevice for HipDevice {
     }
 
     fn poll_ticket(&self, ticket: QueueTicket) -> Result<SubmissionStatus> {
+        self.core.activate()?;
         let Some(event) = lock(&self.core.tickets)?.get(ticket) else {
             return Ok(SubmissionStatus::Complete);
         };
@@ -2424,6 +2555,33 @@ impl GpuDevice for HipDevice {
                 sleep(POLL_SLEEP.min(left));
             }
         }
+    }
+
+    fn allocate_host_buffer(&self, size: usize) -> Result<HostBuffer> {
+        Ok(Box::new(pinned::HipHostBuffer::new(
+            Arc::clone(&self.core),
+            size,
+        )?))
+    }
+
+    fn upload(
+        &self,
+        cycle_id: u64,
+        buffer: BufferHandle,
+        offset: u64,
+        host: HostBuffer,
+    ) -> Result<HostTransfer> {
+        self.transfer(cycle_id, buffer, offset, host, true)
+    }
+
+    fn download(
+        &self,
+        cycle_id: u64,
+        buffer: BufferHandle,
+        offset: u64,
+        host: HostBuffer,
+    ) -> Result<HostTransfer> {
+        self.transfer(cycle_id, buffer, offset, host, false)
     }
 
     fn submit_write_buffer(
@@ -2495,7 +2653,7 @@ impl GpuDevice for HipDevice {
         let touched = [(buf.ptr as usize, false)];
         let sub = self.core.record(
             cycle_id,
-            Lane::Compute,
+            Lane::Download,
             Some(lease),
             &touched,
             |core| unsafe {
@@ -2505,7 +2663,7 @@ impl GpuDevice for HipDevice {
                         (buf.ptr as *const u8).add(offset) as *const c_void,
                         len,
                         buf.copy_kind(HIP_MEMCPY_D2H),
-                        core.stream,
+                        core.download,
                     ),
                     "hipMemcpyAsync D→H",
                 )
@@ -3700,8 +3858,343 @@ extern "C" __global__ __launch_bounds__(64) void small(unsigned int* out) {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// Host-staged copies use 4 MiB chunks. A size that is not a whole multiple leaves a
-    /// short tail chunk.
+    /// Run alone with --ignored --nocapture to avoid interference from other GPU tests.
+    #[test]
+    #[ignore = "64 MiB overlap measurement; requires an idle HIP GPU"]
+    fn transfer_lane_overlap_64mib() {
+        const SPIN: &str = r#"
+extern "C" __global__ void spin(unsigned int ticks) {
+    unsigned long long start = wall_clock64();
+    while (wall_clock64() - start < ticks) {}
+}
+"#;
+        let Some(device) = first_device() else { return };
+        let bytes = 64 << 20;
+        let buf = buffer(
+            device.as_ref(),
+            bytes as u64,
+            BufferUsage::STORAGE | BufferUsage::READBACK,
+        );
+        let mut host = device.allocate_host_buffer(bytes).unwrap();
+        host.as_bytes_mut().fill(0x5a);
+        host = device.upload(0, buf, 0, host).unwrap().into_host().unwrap();
+        let shader = device.create_shader(ShaderDesc::hip(SPIN)).unwrap();
+        let pipeline = device
+            .create_compute_pipeline(ComputePipelineDesc {
+                shader,
+                entry: "spin",
+                block: [1, 1, 1],
+            })
+            .unwrap();
+        let ticks = [Scalar::U32(4_000_000)];
+        let bindings = Bindings {
+            scalars: &ticks,
+            ..Default::default()
+        };
+        device.dispatch(pipeline, bindings, [1, 1, 1]).unwrap();
+        host = device
+            .download(0, buf, 0, host)
+            .unwrap()
+            .into_host()
+            .unwrap();
+        let mut copies = Vec::new();
+        let mut kernels = Vec::new();
+        let mut totals = Vec::new();
+        for _ in 0..7 {
+            let start = Instant::now();
+            host = device
+                .download(0, buf, 0, host)
+                .unwrap()
+                .into_host()
+                .unwrap();
+            copies.push(start.elapsed().as_secs_f64());
+            let start = Instant::now();
+            device.dispatch(pipeline, bindings, [1, 1, 1]).unwrap();
+            kernels.push(start.elapsed().as_secs_f64());
+            let start = Instant::now();
+            // Capture earlier compute first, then run later independent compute beside the copy.
+            let copy = device.download(0, buf, 0, host).unwrap();
+            let compute = device.submit(0, pipeline, bindings, [1, 1, 1]).unwrap();
+            let first_ticket = device.signal_ticket().unwrap();
+            compute.wait(Duration::from_secs(10)).unwrap();
+            host = copy.into_host().unwrap();
+            totals.push(start.elapsed().as_secs_f64());
+            device
+                .wait_ticket(first_ticket, Duration::from_secs(10))
+                .unwrap();
+            assert_eq!(
+                device.poll_ticket(first_ticket).unwrap(),
+                SubmissionStatus::Complete
+            );
+        }
+        let median = |mut values: Vec<f64>| {
+            values.sort_by(f64::total_cmp);
+            values[values.len() / 2]
+        };
+        let (copy, compute, total) = (median(copies), median(kernels), median(totals));
+        println!(
+            "hip: 64 MiB D2H {:.3} ms, compute {:.3} ms, overlapped {:.3} ms; max {:.3} ms, sum {:.3} ms",
+            copy * 1e3,
+            compute * 1e3,
+            total * 1e3,
+            copy.max(compute) * 1e3,
+            (copy + compute) * 1e3
+        );
+        assert!(
+            total < compute + copy * 0.8,
+            "copy/compute did not overlap; run on an idle GPU"
+        );
+        assert!(host.as_bytes().iter().all(|&b| b == 0x5a));
+        device.destroy_buffer(buf);
+        device.destroy_pipeline(pipeline);
+        device.destroy_shader(shader);
+    }
+
+    #[test]
+    fn main_ticket_completes_before_later_compute() {
+        const SPIN: &str = r#"
+extern "C" __global__ void spin(unsigned int ticks) {
+    unsigned long long start = wall_clock64();
+    while (wall_clock64() - start < ticks) {}
+}
+"#;
+        let Some(device) = first_device() else { return };
+        let shader = device.create_shader(ShaderDesc::hip(SPIN)).unwrap();
+        let pipeline = device
+            .create_compute_pipeline(ComputePipelineDesc {
+                shader,
+                entry: "spin",
+                block: [1, 1, 1],
+            })
+            .unwrap();
+        let ticks = [Scalar::U32(20_000_000)];
+        let work = || {
+            device
+                .submit(
+                    0,
+                    pipeline,
+                    Bindings {
+                        scalars: &ticks,
+                        ..Default::default()
+                    },
+                    [1, 1, 1],
+                )
+                .unwrap()
+        };
+        let first = work();
+        let ticket = device.signal_ticket().unwrap();
+        assert_eq!(
+            device.poll_ticket(ticket).unwrap(),
+            SubmissionStatus::Pending
+        );
+        assert!(matches!(
+            device.wait_ticket(ticket, Duration::ZERO),
+            Err(GpuError::Timeout)
+        ));
+        let later = work();
+        device.wait_ticket(ticket, Duration::from_secs(10)).unwrap();
+        assert_eq!(
+            device.poll_ticket(ticket).unwrap(),
+            SubmissionStatus::Complete
+        );
+        assert_eq!(
+            later.poll().unwrap(),
+            SubmissionStatus::Pending,
+            "ticket waited for later work"
+        );
+        first.wait(Duration::from_secs(10)).unwrap();
+        later.wait(Duration::from_secs(10)).unwrap();
+        device.destroy_pipeline(pipeline);
+        device.destroy_shader(shader);
+    }
+
+    #[test]
+    fn host_transfers_order_compute_and_retain_storage() {
+        const INCREMENT: &str = r#"
+extern "C" __global__ void increment(unsigned int* out) {
+    out[threadIdx.x] += 1;
+}
+"#;
+        let Some(device) = first_device() else { return };
+        let buf = buffer(
+            device.as_ref(),
+            256,
+            BufferUsage::STORAGE | BufferUsage::READBACK,
+        );
+        let mut host = device.allocate_host_buffer(256).unwrap();
+        assert!(host.is_pinned());
+        assert!(host.as_bytes().iter().all(|&b| b == 0));
+        host.as_bytes_mut()
+            .copy_from_slice(&41u32.to_ne_bytes().repeat(64));
+        let original = host.as_bytes().as_ptr() as usize;
+        let upload = device.upload(71, buf, 0, host).unwrap();
+        let shader = device.create_shader(ShaderDesc::hip(INCREMENT)).unwrap();
+        let pipeline = device
+            .create_compute_pipeline(ComputePipelineDesc {
+                shader,
+                entry: "increment",
+                block: [64, 1, 1],
+            })
+            .unwrap();
+        let slots = [buf.index()];
+        let bindings = Bindings {
+            buffers: &slots,
+            ..Default::default()
+        };
+        let first = device.submit(72, pipeline, bindings, [1, 1, 1]).unwrap();
+        let ticket = device.signal_ticket().unwrap();
+        let host = upload.into_host().unwrap();
+        assert_eq!(host.as_bytes().as_ptr() as usize, original);
+        let download = device.download(73, buf, 0, host).unwrap();
+        // The later write must wait for the download to finish reading the buffer.
+        let (later, _) = device
+            .submit_compute_async(
+                74,
+                &[ComputeOp::Dispatch(DispatchOp {
+                    pipeline,
+                    bindings,
+                    grid: [1, 1, 1],
+                })],
+                &[],
+            )
+            .unwrap();
+        device.destroy_buffer(buf);
+        device.destroy_pipeline(pipeline);
+        device.destroy_shader(shader);
+        assert_eq!(download.cycle_id(), 73);
+        download.wait(Duration::from_secs(10)).unwrap();
+        assert_eq!(download.poll().unwrap(), SubmissionStatus::Complete);
+        let host = download.into_host().unwrap();
+        assert_eq!(host.as_bytes().as_ptr() as usize, original);
+        assert_eq!(host.as_bytes(), 42u32.to_ne_bytes().repeat(64));
+        first.wait(Duration::from_secs(10)).unwrap();
+        later.wait(Duration::from_secs(10)).unwrap();
+        device.wait_ticket(ticket, Duration::from_secs(10)).unwrap();
+        assert_eq!(
+            device.poll_ticket(ticket).unwrap(),
+            SubmissionStatus::Complete
+        );
+    }
+
+    #[test]
+    fn host_transfers_validate_ranges_usage_and_empty_storage() {
+        let Some(device) = first_device() else { return };
+        let buf = buffer(
+            device.as_ref(),
+            16,
+            BufferUsage::STORAGE | BufferUsage::READBACK,
+        );
+        let storage = buffer(device.as_ref(), 16, BufferUsage::STORAGE);
+        let host = || device.allocate_host_buffer(4).unwrap();
+        assert!(device.upload(0, buf, 13, host()).is_err());
+        assert!(device.download(0, buf, u64::MAX, host()).is_err());
+        assert!(device.download(0, storage, 0, host()).is_err());
+        assert!(device.allocate_host_buffer(usize::MAX).is_err());
+        let empty = device.allocate_host_buffer(0).unwrap();
+        let empty = device
+            .upload(0, buf, 16, empty)
+            .unwrap()
+            .into_host()
+            .unwrap();
+        let empty = device
+            .download(0, buf, 16, empty)
+            .unwrap()
+            .into_host()
+            .unwrap();
+        assert!(empty.as_bytes().is_empty());
+        let ordinary: HostBuffer = Box::new(vec![7u8; 4]);
+        let ordinary = device
+            .upload(0, buf, 4, ordinary)
+            .unwrap()
+            .into_host()
+            .unwrap();
+        let ordinary = device
+            .download(0, buf, 4, ordinary)
+            .unwrap()
+            .into_host()
+            .unwrap();
+        assert_eq!(ordinary.as_bytes(), [7; 4]);
+        device.destroy_buffer(buf);
+        assert!(device.download(0, buf, 0, host()).is_err());
+        device.destroy_buffer(storage);
+    }
+
+    #[test]
+    fn peer_staging_reaper_survives_process_exit() {
+        const CHILD: &str = "ZENGPU_HIP_REAPER_STRESS_CHILD";
+        let Some(inst) = try_instance() else { return };
+        let adapters = inst.enumerate_adapters();
+        if adapters.len() < 2 {
+            println!("hip: peer reaper stress skipped: needs two devices");
+            return;
+        }
+        if env::var_os(CHILD).is_none() {
+            for _ in 0..8 {
+                let status = process::Command::new(env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "tests::peer_staging_reaper_survives_process_exit",
+                        "--nocapture",
+                    ])
+                    .env(CHILD, "1")
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "peer staging child failed: {status}");
+            }
+            return;
+        }
+        let bytes = 2 * peer::CHUNK + 137;
+        let data: Vec<u8> = (0..bytes).map(|i| (i % 251) as u8).collect();
+        for iteration in 0..8 {
+            let src_dev = adapters[0].open(DeviceRequest::default()).unwrap();
+            let dst_dev = adapters[1].open(DeviceRequest::default()).unwrap();
+            let src_core = &src_dev.as_any().downcast_ref::<HipDevice>().unwrap().core;
+            let dst_core = &dst_dev.as_any().downcast_ref::<HipDevice>().unwrap().core;
+            // Exercise host staging even on hardware that supports direct peer access.
+            dst_core
+                .peer_access
+                .lock()
+                .unwrap()
+                .insert(src_core.info.ordinal, false);
+            let src_reaper = Arc::downgrade(&src_core.reaper);
+            let dst_reaper = Arc::downgrade(&dst_core.reaper);
+            let src = buffer(src_dev.as_ref(), bytes as u64, BufferUsage::STORAGE);
+            let dst = buffer(
+                dst_dev.as_ref(),
+                bytes as u64,
+                BufferUsage::STORAGE | BufferUsage::READBACK,
+            );
+            src_dev.write_buffer(src, 0, &data).unwrap();
+            dst_dev
+                .copy_from_peer(dst, src_dev.as_ref(), src, bytes as u64)
+                .unwrap();
+            assert!(
+                dst_core
+                    .peer_staging
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .is_some()
+            );
+            let read = dst_dev.submit_read_buffer(0, dst, 0, bytes as u64).unwrap();
+            if iteration % 2 == 0 {
+                src_dev.destroy_buffer(src);
+                dst_dev.destroy_buffer(dst);
+            }
+            drop(src_dev);
+            assert!(src_reaper.upgrade().is_none());
+            drop(dst_dev);
+            // Readback retains the core; its lease may be the last pool owner to enqueue frees.
+            assert!(dst_reaper.upgrade().is_some());
+            assert_eq!(read.into_bytes().unwrap(), data);
+            assert!(
+                dst_reaper.upgrade().is_none(),
+                "reaper outlived its last producer"
+            );
+        }
+    }
+
     #[test]
     fn large_peer_copy_round_trips() {
         let Some(inst) = try_instance() else { return };

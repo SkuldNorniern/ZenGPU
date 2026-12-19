@@ -5,28 +5,27 @@
 //! independent, so chunks pipeline through two pinned slots: ~5.9 GB/s.
 
 use std::ptr::null_mut;
+use std::sync::Arc;
 
 use zengpu_hal::Result;
 
 use crate::ffi::*;
-use crate::{HIP_EVENT_DISABLE_TIMING, HIP_SUCCESS, HipBuffer, HipCore, alloc};
-use crate::{HIP_MEMCPY_D2H, HIP_MEMCPY_H2D};
+use crate::{HIP_EVENT_DISABLE_TIMING, HIP_SUCCESS, HipBuffer, HipCore, alloc::FreeReaper};
+use crate::{HIP_HOST_MALLOC_PORTABLE, HIP_MEMCPY_D2H, HIP_MEMCPY_H2D};
 
 pub(crate) const CHUNK: usize = 4 << 20;
-
-/// Pinned host memory usable from every device (`hipHostMallocPortable`).
-const HIP_HOST_MALLOC_PORTABLE: u32 = 1;
 
 /// Two pinned slots, owned by the destination device.
 pub(crate) struct PeerStaging {
     slots: [*mut u8; 2],
+    reaper: Arc<FreeReaper>,
 }
 
 // SAFETY: the slots are owned here and used only under the owning device's
 unsafe impl Send for PeerStaging {}
 
 impl PeerStaging {
-    pub(crate) fn new() -> Option<Self> {
+    pub(crate) fn new(reaper: Arc<FreeReaper>) -> Option<Self> {
         let mut slots = [null_mut::<u8>(); 2];
         for i in 0..2 {
             let mut ptr = null_mut();
@@ -38,7 +37,7 @@ impl PeerStaging {
             }
             slots[i] = ptr.cast();
         }
-        Some(Self { slots })
+        Some(Self { slots, reaper })
     }
 
     /// Copies through the staging slots. Both streams must be idle on entry and are idle again on
@@ -135,7 +134,7 @@ impl PeerStaging {
 impl Drop for PeerStaging {
     fn drop(&mut self) {
         for slot in self.slots {
-            alloc::free_host_later(slot.cast());
+            self.reaper.free_host_later(slot.cast());
         }
     }
 }
