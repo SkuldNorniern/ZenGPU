@@ -289,7 +289,7 @@ pub struct HipDeviceInfo {
     pub capabilities: HipCapabilities,
 }
 
-/// WMMA shapes emitted: 16x16x16 f16 and i8, gfx12 wave32. gfx11 is gated on `__GFX12__` and is not
+/// WMMA shapes emitted: 16x16x16 f16, bf16 and i8, gfx12 wave32. gfx11 is gated on `__GFX12__` and is not
 /// yet lowered or run.
 fn hip_mma_shapes(family: GfxFamily, wave_size: u32) -> Vec<MmaShape> {
     if family != GfxFamily::Rdna4 || wave_size != 32 {
@@ -302,6 +302,15 @@ fn hip_mma_shapes(family: GfxFamily, wave_size: u32) -> Vec<MmaShape> {
             k: 16,
             a: DType::F16,
             b: DType::F16,
+            acc: DType::F32,
+            subgroup: 32,
+        },
+        MmaShape {
+            m: 16,
+            n: 16,
+            k: 16,
+            a: DType::Bf16,
+            b: DType::Bf16,
             acc: DType::F32,
             subgroup: 32,
         },
