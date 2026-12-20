@@ -122,6 +122,7 @@ pub(crate) mod op {
     pub const INOT_EQUAL: u32 = 171;
     pub const FORD_EQUAL: u32 = 180;
     pub const FORD_NOT_EQUAL: u32 = 182;
+    pub const FUNORD_NOT_EQUAL: u32 = 183;
     pub const SHIFT_RIGHT_LOGICAL: u32 = 194;
     pub const SHIFT_RIGHT_ARITHMETIC: u32 = 195;
     pub const SHIFT_LEFT_LOGICAL: u32 = 196;
@@ -1415,6 +1416,16 @@ impl SpvBuilder {
         emit(
             &mut self.functions,
             op::FORD_NOT_EQUAL,
+            &[bool_ty.0, id.0, a.0, b.0],
+        );
+        id
+    }
+
+    pub fn op_funord_ne(&mut self, bool_ty: Id, a: Id, b: Id) -> Id {
+        let id = self.fresh_id();
+        emit(
+            &mut self.functions,
+            op::FUNORD_NOT_EQUAL,
             &[bool_ty.0, id.0, a.0, b.0],
         );
         id

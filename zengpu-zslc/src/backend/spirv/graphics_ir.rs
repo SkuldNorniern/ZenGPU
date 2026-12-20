@@ -914,7 +914,7 @@ fn lower_condition(ctx: &mut Ctx<'_>, expr: &IrExpr) -> R<Id> {
                     IrBinOp::Gt => ctx.spv.op_ford_gt(b, lhs.id, rhs.id),
                     IrBinOp::Ge => ctx.spv.op_ford_ge(b, lhs.id, rhs.id),
                     IrBinOp::Eq => ctx.spv.op_ford_eq(b, lhs.id, rhs.id),
-                    IrBinOp::Ne => ctx.spv.op_ford_ne(b, lhs.id, rhs.id),
+                    IrBinOp::Ne => ctx.spv.op_funord_ne(b, lhs.id, rhs.id),
                     _ => unreachable!(),
                 }
             } else if lhs.ty == ctx.u32_id || lhs.ty == ctx.u64_id {

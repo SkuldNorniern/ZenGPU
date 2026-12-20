@@ -1601,7 +1601,7 @@ fn lower_binary(ctx: &mut LowerCtx<'_>, op: IrBinOp, lhs: Val, rhs: Val) -> Resu
                     IrBinOp::Gt => ctx.spv.op_ford_gt(bool_ty, lhs.id, rhs.id),
                     IrBinOp::Ge => ctx.spv.op_ford_ge(bool_ty, lhs.id, rhs.id),
                     IrBinOp::Eq => ctx.spv.op_ford_eq(bool_ty, lhs.id, rhs.id),
-                    IrBinOp::Ne => ctx.spv.op_ford_ne(bool_ty, lhs.id, rhs.id),
+                    IrBinOp::Ne => ctx.spv.op_funord_ne(bool_ty, lhs.id, rhs.id),
                     _ => unreachable!(),
                 }
             } else if lhs.ty == ctx.u32_id || lhs.ty == ctx.u64_id {
