@@ -2472,6 +2472,17 @@ impl GpuDevice for CudaDevice {
                 subgroup: 32,
             });
         }
+        if warp == 32 && sm >= 80 {
+            caps.mma.push(MmaShape {
+                m: 16,
+                n: 16,
+                k: 16,
+                a: DType::Bf16,
+                b: DType::Bf16,
+                acc: DType::F32,
+                subgroup: 32,
+            });
+        }
         if warp == 32 && sm >= 72 {
             caps.mma.push(MmaShape {
                 m: 16,
