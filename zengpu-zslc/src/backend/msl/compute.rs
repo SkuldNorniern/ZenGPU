@@ -6,8 +6,8 @@ use crate::backend::msl::{ENTRY, MslShader};
 use crate::frontend::diagnostic::{Diagnostic, DiagnosticCode};
 use crate::ir::arena::TypeArena;
 use crate::ir::node::{
-    AtomicOp, BuiltinFn, FragSrc, IrBinOp, IrExpr, IrStmt, TexelOp, stmts_load_image,
-    stmts_store_image, stmts_use_subgroup_query, stmts_use_workgroup_reduce,
+    AtomicOp, BuiltinFn, FragSrc, IrBinOp, IrExpr, IrStmt, TexelOp, stmts_any_expr,
+    stmts_load_image, stmts_store_image, stmts_use_subgroup_query, stmts_use_workgroup_reduce,
 };
 use crate::ir::typeck::{
     ComputeTypeCtx, frag_parts, private_array, type_of_compute_expr, u32_vec_lanes,
@@ -21,6 +21,16 @@ pub fn lower_compute(module: &Module) -> Result<MslShader, Diagnostic> {
     let module = &*escape::compute(module);
     check_uniformity(module)?;
     let e = &module.entry;
+    if stmts_any_expr(&e.body, &|expr| {
+        matches!(expr, IrExpr::FragLoad { ty, .. } if
+            frag_parts(&module.types, *ty).is_some_and(|(elem, _)|
+                matches!(module.types.get(elem), Type::Float { format: FloatFormat::Bf16 })))
+    }) {
+        return Err(frag_rejected(
+            "bf16 fragment",
+            "bfloat simdgroup_matrix support is not enabled",
+        ));
+    }
     let EntryKind::Compute {
         local_size,
         occupancy,
@@ -1132,6 +1142,17 @@ fn frag_tiles(types: &TypeArena, ty: TypeId) -> Result<FragTiles, Diagnostic> {
     let (elem, usage) =
         frag_parts(types, ty).ok_or_else(|| frag_rejected("fragment", "not a fragment type"))?;
     let elem = match (types.get(elem), usage) {
+        (
+            Type::Float {
+                format: FloatFormat::Bf16,
+            },
+            _,
+        ) => {
+            return Err(frag_rejected(
+                "bf16 fragment",
+                "bfloat simdgroup_matrix support is not enabled",
+            ));
+        }
         (
             Type::Float {
                 format: FloatFormat::F16,

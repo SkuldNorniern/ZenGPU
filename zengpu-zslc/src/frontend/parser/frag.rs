@@ -19,18 +19,12 @@ impl<'a> Parser<'a> {
         self.types.intern(i8_type())
     }
 
-    /// Lane value type. Storage-only f16 widens to f32, and i8 lanes read as i32.
+    /// Lane value type. f16/bf16 widen to f32, and i8 lanes read as i32.
     pub(super) fn frag_value_type(&mut self, elem: TypeId) -> TypeId {
-        if elem == self.types.f16_id() {
-            self.types.f32_id()
-        } else if elem == self.i8_id() {
-            self.types.i32_id()
-        } else {
-            elem
-        }
+        storage_value_type(&mut self.types, elem)
     }
 
-    /// `frag<T, R, C, use>`: a 16x16 tile. `a`/`b` take `f16`, `f32` or `i8`, `acc` takes `f32` or
+    /// `frag<T, R, C, use>`: a 16x16 tile. `a`/`b` take `f16`, `bf16`, `f32` or `i8`, `acc` takes `f32` or
     /// `i32`.
     pub(super) fn parse_frag_type(&mut self) -> Result<TypeId, ParseError> {
         if !self.eat_kw("frag") {
@@ -55,13 +49,17 @@ impl<'a> Parser<'a> {
         }
         let element = match (usage, elem.as_str()) {
             (FragUse::A | FragUse::B, "f16") => self.types.f16_id(),
+            (FragUse::A | FragUse::B, "bf16") => self.types.bf16_id(),
             (FragUse::A | FragUse::B, "f32") => self.types.f32_id(),
             (FragUse::A | FragUse::B, "i8") => self.i8_id(),
             (FragUse::Acc, "f32") => self.types.f32_id(),
             (FragUse::Acc, "i32") => self.types.i32_id(),
+            (FragUse::Acc, "bf16") => {
+                return self.err("bf16 fragment accumulators are unsupported; use frag<f32, 16, 16, acc> for bf16 mma");
+            }
             _ => {
                 return self.err(format!(
-                    "frag element `{elem}` does not fit its use: a and b take f16, f32 or i8, acc takes f32 or i32"
+                    "frag element `{elem}` does not fit its use: a and b take f16, bf16, f32 or i8, acc takes f32 or i32"
                 ));
             }
         };
@@ -106,7 +104,7 @@ impl<'a> Parser<'a> {
         Ok((offset, ld))
     }
 
-    /// Element types. For `a` and `b`: `f16` (rounded from shared `f32`), `f32` from an f32
+    /// Element types. For `a` and `b`: `f16` (rounded from shared `f32`), `bf16`, `f32` from an f32
     /// buffer, or packed `u32`/`i32` i8. A shared f32 load is `f16` unless its `let` asks for
     /// [`Self::frag_load_for`]. For `acc`: `f32` or `i32`.
     pub(super) fn parse_frag_load(
@@ -122,6 +120,7 @@ impl<'a> Parser<'a> {
         let (offset, ld) = self.frag_offset_ld(ctx)?;
         self.expect(&Tok::RParen, "`)` after frag_load arguments")?;
         let f16 = self.types.f16_id();
+        let bf16 = self.types.bf16_id();
         let f32 = self.types.f32_id();
         let i32 = self.types.i32_id();
         let u32 = self.types.u32_id();
@@ -129,6 +128,7 @@ impl<'a> Parser<'a> {
         let i8 = self.i8_id();
         let element = match (usage, buf_elem) {
             (FragUse::A | FragUse::B, e) if e == f16 => f16,
+            (FragUse::A | FragUse::B, e) if e == bf16 => bf16,
             (FragUse::A | FragUse::B, e) if e == f32 && shared => f16,
             (FragUse::A | FragUse::B, e) if e == f32 => f32,
             (FragUse::A | FragUse::B, e) if e == i8 && shared => i8,
@@ -137,7 +137,7 @@ impl<'a> Parser<'a> {
             (FragUse::Acc, e) if e == i32 => i32,
             _ => {
                 return self.err(format!(
-                    "{name}: source element does not fit this use (a/b: f16 buffer or shared array, f32 buffer or shared array, i8 shared array, u32/i32 buffer for packed i8, or shared f32; acc: f32 or i32)"
+                    "{name}: source element does not fit this use (a/b: f16/bf16 buffer or shared array, f32 buffer or shared array, i8 shared array, u32/i32 buffer for packed i8, or shared f32; acc: f32 or i32)"
                 ));
             }
         };
@@ -244,13 +244,16 @@ impl<'a> Parser<'a> {
                         .err("mma(a, b, acc) takes an a fragment, a b fragment, then an acc");
                 }
                 let f16 = self.types.f16_id();
+                let bf16 = self.types.bf16_id();
                 let f32 = self.types.f32_id();
-                let want_acc = if (ea == f16 || ea == f32) && ea == eb {
+                let want_acc = if (ea == f16 || ea == bf16 || ea == f32) && ea == eb {
                     f32
                 } else if ea == self.i8_id() && ea == eb {
                     self.types.i32_id()
                 } else {
-                    return self.err("mma operands must both be f16, both be f32, or both be i8");
+                    return self.err(
+                        "mma operands must both be f16, both be bf16, both be f32, or both be i8",
+                    );
                 };
                 if matches!(
                     args[2],
@@ -264,7 +267,7 @@ impl<'a> Parser<'a> {
                 let (ec, uc) = frag_arg(self, &args[2])?;
                 if uc != FragUse::Acc || ec != want_acc {
                     return self.err(
-                        "mma accumulator must be acc with f32 (f16 or f32 operands) or i32 (i8 operands)",
+                        "mma accumulator must be acc with f32 (f16, bf16 or f32 operands) or i32 (i8 operands)",
                     );
                 }
                 Ok(())

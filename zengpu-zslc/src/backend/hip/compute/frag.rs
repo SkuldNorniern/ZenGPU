@@ -137,6 +137,24 @@ __device__ __forceinline__ zsl_i2 zsl_frag_set(zsl_i2 v, unsigned int i, int x) 
 __device__ __forceinline__ zsl_i8v zsl_frag_set(zsl_i8v v, unsigned int i, int x) { v[i] = x; return v; }
 "#;
 
+pub(super) const BF16_PRELUDE: &str = r#"typedef short zsl_b8 __attribute__((ext_vector_type(8)));
+template <bool kA, bool T = false>
+__device__ __forceinline__ zsl_b8 zsl_load_b8(const unsigned short* b, unsigned int off, unsigned int ld, unsigned int lane) {
+    zsl_b8 v;
+    for (unsigned int i = 0; i < 8; ++i) v[i] = __builtin_bit_cast(short, b[zsl_frag_at<kA, T>(lane, i, off, ld)]);
+    return v;
+}
+__device__ __forceinline__ zsl_f8 zsl_mma_bf16(zsl_b8 a, zsl_b8 b, zsl_f8 c) {
+#if defined(__GFX12__)
+    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b, c);
+#else
+#error "ZSL bf16 mma: only gfx12 wave32 WMMA is lowered for HIP"
+#endif
+}
+__device__ __forceinline__ float zsl_frag_get(zsl_b8 v, unsigned int i) { return bf16_to_f32(__builtin_bit_cast(unsigned short, v[i])); }
+__device__ __forceinline__ zsl_b8 zsl_frag_set(zsl_b8 v, unsigned int i, float x) { v[i] = __builtin_bit_cast(short, f32_to_bf16(x)); return v; }
+"#;
+
 pub(super) fn hip_frag_type(types: &TypeArena, ty: TypeId) -> Option<&'static str> {
     let (elem, usage) = frag_parts(types, ty)?;
     Some(match (types.get(elem), usage) {
@@ -146,6 +164,12 @@ pub(super) fn hip_frag_type(types: &TypeArena, ty: TypeId) -> Option<&'static st
             },
             FragUse::A | FragUse::B,
         ) => "zsl_h8",
+        (
+            Type::Float {
+                format: FloatFormat::Bf16,
+            },
+            FragUse::A | FragUse::B,
+        ) => "zsl_b8",
         (
             Type::Float {
                 format: FloatFormat::F32,
@@ -287,6 +311,17 @@ pub(super) fn load_expr(
             };
             format!("zsl_load_h8<{k_a}, {t}>({p}{name}, {args}")
         }
+        FragUse::A | FragUse::B
+            if kind_is(
+                ctx,
+                elem,
+                &Type::Float {
+                    format: FloatFormat::Bf16,
+                },
+            ) =>
+        {
+            format!("zsl_load_b8<{k_a}, {t}>({name}, {args}")
+        }
         FragUse::A | FragUse::B if shared && kind_is(ctx, elem, &i8) => {
             format!("zsl_load_i2s<{k_a}, {t}>((const signed char*){name}, {args}")
         }
@@ -374,13 +409,21 @@ pub(super) fn builtin_expr(
                     ..
                 }
             );
-            if kind_is(ctx, a_elem, &f16_type()) {
+            let bf16 = kind_is(
+                ctx,
+                a_elem,
+                &Type::Float {
+                    format: FloatFormat::Bf16,
+                },
+            );
+            if kind_is(ctx, a_elem, &f16_type()) || bf16 {
                 let acc = if zero_acc {
                     "zsl_f8{}".to_string()
                 } else {
                     args_s[2].clone()
                 };
-                format!("zsl_mma_f16({}, {}, {acc})", args_s[0], args_s[1])
+                let suffix = if bf16 { "bf16" } else { "f16" };
+                format!("zsl_mma_{suffix}({}, {}, {acc})", args_s[0], args_s[1])
             } else if kind_is(ctx, a_elem, &f32_type()) {
                 ctx.f32_mma.set(true);
                 let acc = if zero_acc {
@@ -407,7 +450,7 @@ pub(super) fn builtin_expr(
                 };
                 format!("zsl_mma_i8({}, {}, {acc})", args_s[0], args_s[1])
             } else {
-                return Err(unsupported("mma operands must be f16 or i8"));
+                return Err(unsupported("mma operands must be f16, bf16, f32 or i8"));
             }
         }
         BuiltinFn::FragLen => "8u".to_string(),

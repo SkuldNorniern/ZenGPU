@@ -7,9 +7,12 @@ use crate::backend::hip::HipShader;
 use crate::backend::{ENTRY_SLOT, name_kernel};
 use crate::frontend::diagnostic::{Diagnostic, DiagnosticCode};
 use crate::ir::arena::TypeArena;
-use crate::ir::node::{AtomicOp, BuiltinFn, IrBinOp, IrExpr, IrStmt, stmts_use_workgroup_reduce};
+use crate::ir::node::{
+    AtomicOp, BuiltinFn, IrBinOp, IrExpr, IrStmt, stmts_any_expr, stmts_use_workgroup_reduce,
+};
 use crate::ir::typeck::{
-    ComputeTypeCtx, StorageElem, private_array, storage_elem, type_of_compute_expr, u32_vec_lanes,
+    ComputeTypeCtx, StorageElem, frag_parts, private_array, storage_elem, type_of_compute_expr,
+    u32_vec_lanes,
 };
 use crate::ir::types::{FloatFormat, IntWidth, Signedness, Type, TypeId};
 use crate::ir::validate::check_uniformity;
@@ -107,6 +110,11 @@ pub fn lower_compute(module: &Module) -> Result<HipShader, Diagnostic> {
     }
 
     let mut s = String::new();
+    let bf16_frags = locals.values().any(|ty| *ty == "zsl_b8")
+        || stmts_any_expr(&e.body, &|expr| {
+            matches!(expr, IrExpr::FragLoad { ty, .. } if
+                frag_parts(&module.types, *ty).is_some_and(|(elem, _)| elem == bf16_id))
+        });
 
     let shared_has = |kind: StorageElem| {
         e.shared
@@ -123,7 +131,7 @@ pub fn lower_compute(module: &Module) -> Result<HipShader, Diagnostic> {
              }\n",
         );
     }
-    if !bf16_buffers.is_empty() || shared_has(StorageElem::Bf16) {
+    if !bf16_buffers.is_empty() || shared_has(StorageElem::Bf16) || bf16_frags {
         s.push_str(
             "__device__ __forceinline__ unsigned short f32_to_bf16(float x) {\n\
              \x20   unsigned int bits = __float_as_uint(x);\n\
@@ -361,6 +369,9 @@ __device__ __forceinline__ unsigned int zsl_byte_perm(unsigned int a, unsigned i
         s.insert_str(body_start, &frag::mma_prologue(local_size, block_size));
     }
     if ctx.frag_used.get() {
+        if bf16_frags {
+            s.insert_str(kernel_start, frag::BF16_PRELUDE);
+        }
         s.insert_str(kernel_start, frag::FRAG_PRELUDE);
     }
 

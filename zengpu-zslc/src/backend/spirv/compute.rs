@@ -42,12 +42,13 @@ mod glsl_op {
 use std::collections::HashMap;
 
 use crate::backend::spirv::builder::{Id, SpvBuilder, builtin, cap, deco, op, sc};
-use crate::frontend::diagnostic::Diagnostic;
+use crate::frontend::diagnostic::{Diagnostic, DiagnosticCode};
 use crate::ir::arena::TypeArena;
 use crate::ir::binding::{IMAGE_BINDING, TEXTURE_BINDING, ssbo_binding_for};
 use crate::ir::node::{
-    AtomicOp, BuiltinFn, IrBinOp, IrExpr, IrStmt, TexelOp, stmts_use_subgroup_collectives,
-    stmts_use_subgroup_query, stmts_use_u64, stmts_use_workgroup_reduce,
+    AtomicOp, BuiltinFn, IrBinOp, IrExpr, IrStmt, TexelOp, stmts_any_expr,
+    stmts_use_subgroup_collectives, stmts_use_subgroup_query, stmts_use_u64,
+    stmts_use_workgroup_reduce,
 };
 use crate::ir::typeck::frag_parts;
 use crate::ir::typeck::{
@@ -64,6 +65,21 @@ use coop::Coop;
 
 pub fn lower_compute(module: &Module) -> Result<Vec<u32>, Diagnostic> {
     check_uniformity(module)?;
+    let bf16_frag = |ty| {
+        frag_parts(&module.types, ty)
+            .is_some_and(|(elem, _)| storage_elem(&module.types, elem) == Some(StorageElem::Bf16))
+    };
+    if module.entry.locals.iter().any(|(_, ty)| bf16_frag(*ty))
+        || stmts_any_expr(
+            &module.entry.body,
+            &|e| matches!(e, IrExpr::FragLoad { ty, .. } if bf16_frag(*ty)),
+        )
+    {
+        return Err(Diagnostic::new(
+            DiagnosticCode::Unsupported,
+            "SPIR-V backend: bf16 fragments require SPV_KHR_bfloat16 / VK_KHR_shader_bfloat16 and a supported bf16 cooperative-matrix property; support is not enabled",
+        ));
+    }
     lower_compute_inner(module).map_err(Diagnostic::from)
 }
 

@@ -107,6 +107,14 @@ pub fn lower_compute(module: &Module) -> Result<CudaShader, Diagnostic> {
     }
 
     let mut s = String::new();
+    if locals.values().any(|ty| ty.contains("__nv_bfloat16")) {
+        s.push_str(
+            "#include <cuda_bf16.h>\n\
+             #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800\n\
+             #error \"ZSL bf16 fragments require sm_80 or newer\"\n\
+             #endif\n",
+        );
+    }
 
     let shared_has = |kind: StorageElem| {
         e.shared

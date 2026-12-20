@@ -6,6 +6,212 @@ pub mod backend;
 pub mod frontend;
 pub mod ir;
 
+#[cfg(test)]
+mod bf16_frag_tests {
+    #![allow(clippy::expect_used)]
+
+    use crate::frontend::parser::parse_compute;
+    use crate::ir::typeck::{StorageElem, frag_parts, storage_elem};
+    use crate::ir::types::FragUse;
+
+    pub(super) const BF16_MMA: &str = r#"
+        @workgroup_size(32)
+        kernel bf16_mma(a: device buffer<bf16>, b: device buffer<bf16>, c: device buffer<f32>, out: device mut buffer<f32>) {
+            let fa: frag<bf16, 16, 16, a> = frag_load_a(a, 0, 16)
+            let fb: frag<bf16, 16, 16, b> = frag_load_b(b, 0, 16)
+            let acc: frag<f32, 16, 16, acc> = frag_load_acc(c, 0, 16)
+            let d = mma(fa, fb, acc)
+            frag_store(out, 0, 16, d)
+        }
+    "#;
+
+    pub(super) const BF16_ELEMENTS: &str = r#"
+        @workgroup_size(32)
+        kernel bf16_elements(a: device buffer<bf16>, out: device mut buffer<f32>) {
+            shared tile: array<bf16, 256>
+            tile[local_id().x] = a[local_id().x]
+            barrier()
+            let fa = frag_load_a(tile, 0, 16)
+            let fb = frag_load_b_t(a, 0, 16)
+            let x: f32 = frag_get(fa, 0)
+            fa = frag_set(fa, 0, x + 1.0)
+            let r = frag_row(fb, 0)
+            let n = frag_col(fb, 0) + frag_len(fa)
+            let d: frag<f32, 16, 16, acc> = mma(fa, fb, frag_zero_acc())
+            frag_store(out, 0, 16, d)
+            out[r + n] = frag_get(fb, 0)
+        }
+    "#;
+
+    const BF16_NESTED: &str = r#"
+        @workgroup_size(32)
+        kernel bf16_nested(a: device buffer<bf16>, out: device mut buffer<f32>) {
+            out[0] = frag_get(frag_load_a(a, 0, 16), 0)
+        }
+    "#;
+
+    #[test]
+    fn bf16_frag_types_and_lane_values() {
+        let module = parse_compute(BF16_MMA).expect("parse bf16 mma");
+        for (name, elem, usage) in [
+            ("fa", StorageElem::Bf16, FragUse::A),
+            ("fb", StorageElem::Bf16, FragUse::B),
+            ("d", StorageElem::F32, FragUse::Acc),
+        ] {
+            let ty = module
+                .entry
+                .locals
+                .iter()
+                .find(|(n, _)| n == name)
+                .expect("fragment local")
+                .1;
+            let (element, actual_usage) = frag_parts(&module.types, ty).expect("frag type");
+            assert_eq!(storage_elem(&module.types, element), Some(elem));
+            assert_eq!(actual_usage, usage);
+        }
+        parse_compute(BF16_ELEMENTS).expect("bf16 frag_get returns f32 and frag_set accepts f32");
+        let source = BF16_ELEMENTS.replace("x + 1.0", "1u");
+        let error = parse_compute(&source).expect_err("reject integer bf16 frag_set");
+        assert!(error.msg.contains("frag_set value type"), "{error:?}");
+    }
+
+    #[test]
+    fn bf16_frag_rejects_accumulators_and_mixed_operands() {
+        for source in [
+            BF16_MMA.replace("frag<f32, 16, 16, acc>", "frag<bf16, 16, 16, acc>"),
+            BF16_MMA.replace("frag_load_acc(c,", "frag_load_acc(a,"),
+        ] {
+            let error = parse_compute(&source).expect_err("reject bf16 accumulator");
+            assert!(error.msg.contains("acc"), "{error:?}");
+            assert!(error.msg.contains("f32"), "{error:?}");
+        }
+        for elem in ["f16", "f32"] {
+            let source = BF16_MMA
+                .replace(
+                    "b: device buffer<bf16>",
+                    &format!("b: device buffer<{elem}>"),
+                )
+                .replace("frag<bf16, 16, 16, b>", &format!("frag<{elem}, 16, 16, b>"));
+            let error = parse_compute(&source).expect_err("reject mixed mma operands");
+            assert!(error.msg.contains("mma operands must both"), "{error:?}");
+        }
+        let source = BF16_MMA
+            .replace("c: device buffer<f32>", "c: device buffer<i32>")
+            .replace("frag<f32, 16, 16, acc>", "frag<i32, 16, 16, acc>");
+        let error = parse_compute(&source).expect_err("reject i32 accumulator for bf16 mma");
+        assert!(error.msg.contains("mma accumulator"), "{error:?}");
+    }
+
+    #[cfg(feature = "hip")]
+    #[test]
+    fn bf16_frag_hip_codegen() {
+        use crate::backend::hip;
+
+        let module = parse_compute(BF16_MMA).expect("parse");
+        let source = hip::lower_compute(&module).expect("HIP bf16 mma").source;
+        assert!(source.contains("typedef short zsl_b8 __attribute__((ext_vector_type(8)))"));
+        assert!(source.contains("__builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b, c)"));
+        assert!(
+            source.contains("zsl_b8 fa = zsl_load_b8<true, false>(a, 0u, 16u, __lane_id())"),
+            "{source}"
+        );
+        assert!(source.contains("zsl_load_b8<false, false>(b, 0u, 16u, __lane_id())"));
+        assert!(source.contains("zsl_mma_bf16(fa, fb, acc)"));
+        assert!(source.contains("zsl_store_f8(out_, 0u, 16u, __lane_id(), d)"));
+        assert!(
+            source.contains("__builtin_bit_cast(short, b[zsl_frag_at<kA, T>(lane, i, off, ld)])")
+        );
+        assert!(!source.contains("bf16_to_f32(a["));
+
+        let module = parse_compute(BF16_ELEMENTS).expect("parse elements");
+        let source = hip::lower_compute(&module)
+            .expect("HIP bf16 elements")
+            .source;
+        assert!(source.contains("zsl_load_b8<true, false>(tile,"));
+        assert!(source.contains("zsl_load_b8<false, true>(a,"));
+        assert!(source.contains("zsl_mma_bf16(fa, fb, zsl_f8{})"));
+        assert!(source.contains("__builtin_bit_cast(short, f32_to_bf16(x))"));
+        assert!(source.contains("bf16_to_f32(__builtin_bit_cast(unsigned short, v[i]))"));
+
+        let module = parse_compute(BF16_NESTED).expect("parse nested load");
+        let source = hip::lower_compute(&module)
+            .expect("HIP nested bf16 load")
+            .source;
+        assert!(source.contains("typedef short zsl_b8"));
+        assert!(
+            source.contains("zsl_frag_get(zsl_load_b8<true, false>(a, 0u, 16u, __lane_id()), 0u)")
+        );
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn bf16_frag_cuda_codegen() {
+        use crate::backend::cuda;
+
+        let module = parse_compute(BF16_MMA).expect("parse");
+        let source = cuda::lower_compute(&module).expect("CUDA bf16 mma").source;
+        assert!(source.contains("#include <cuda_bf16.h>"));
+        assert!(source.contains("__CUDA_ARCH__ < 800"));
+        assert!(
+            source.contains("matrix_a, 16, 16, 16, __nv_bfloat16, nvcuda::wmma::row_major> fa")
+        );
+        assert!(
+            source.contains("matrix_b, 16, 16, 16, __nv_bfloat16, nvcuda::wmma::row_major> fb")
+        );
+        assert!(
+            source.contains(
+                "nvcuda::wmma::load_matrix_sync(fa, ((const __nv_bfloat16*)a + (0u)), 16u)"
+            ),
+            "{source}"
+        );
+        assert!(source.contains("nvcuda::wmma::mma_sync(d, fa, fb, acc)"));
+        assert!(source.contains("nvcuda::wmma::store_matrix_sync("));
+        assert!(!source.contains("bf16_to_f32(a["));
+
+        let module = parse_compute(BF16_ELEMENTS).expect("parse elements");
+        let source = cuda::lower_compute(&module)
+            .expect("CUDA bf16 elements")
+            .source;
+        assert!(
+            source.contains("matrix_b, 16, 16, 16, __nv_bfloat16, nvcuda::wmma::col_major> fb")
+        );
+        assert!(source.contains("(const __nv_bfloat16*)tile"));
+        assert!(source.contains("zsl_frag_set(fa,"));
+        assert!(source.contains("zsl_frag_pos(fb,"));
+    }
+
+    #[cfg(feature = "spirv")]
+    #[test]
+    fn bf16_frag_spirv_is_typed_unsupported() {
+        use crate::backend::spirv;
+        use crate::frontend::diagnostic::DiagnosticCode;
+
+        for source in [BF16_MMA, BF16_ELEMENTS, BF16_NESTED] {
+            let module = parse_compute(source).expect("parse");
+            let error = spirv::lower_compute(&module).expect_err("unsupported bf16 coop");
+            assert_eq!(error.code, DiagnosticCode::Unsupported);
+            assert!(error.message.contains("bf16"));
+            assert!(error.message.contains("SPV_KHR_bfloat16"));
+        }
+    }
+
+    #[cfg(feature = "metal")]
+    #[test]
+    fn bf16_frag_msl_is_typed_unsupported() {
+        use crate::backend::msl;
+        use crate::frontend::diagnostic::DiagnosticCode;
+
+        for source in [BF16_MMA, BF16_ELEMENTS, BF16_NESTED] {
+            let module = parse_compute(source).expect("parse");
+            let error = msl::lower_compute(&module)
+                .err()
+                .expect("unsupported bf16 simdgroup");
+            assert_eq!(error.code, DiagnosticCode::Unsupported);
+            assert!(error.message.contains("bf16 fragment"));
+        }
+    }
+}
+
 #[cfg(all(test, feature = "test-all-backends"))]
 mod phase_z_tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -3081,7 +3287,7 @@ int main() {{
             return;
         };
         let nvrtc = nvrtc::Nvrtc::open(&lib).expect("load ZENGPU_NVRTC");
-        let kernels: [(&str, &str); 34] = [
+        let kernels: [(&str, &str); 36] = [
             ("tiled_gemm", TILED_GEMM),
             ("vec_copy", VEC_COPY),
             ("typed_shared", TYPED_SHARED),
@@ -3106,6 +3312,8 @@ int main() {{
             ("bitcast_pack", BITCAST_PACK),
             ("view_mma", VIEW_MMA),
             ("frag_mma", FRAG_MMA),
+            ("bf16_mma", super::bf16_frag_tests::BF16_MMA),
+            ("bf16_elements", super::bf16_frag_tests::BF16_ELEMENTS),
             ("frag_i8", FRAG_I8),
             ("frag_fn", FRAG_FN),
             ("frag_shared_ab", FRAG_SHARED_AB),
@@ -3129,7 +3337,8 @@ int main() {{
                 }
             };
             for arch in ["compute_70", "compute_80"] {
-                if name == "frag_i8" && arch == "compute_70" {
+                if matches!(name, "frag_i8" | "bf16_mma" | "bf16_elements") && arch == "compute_70"
+                {
                     continue;
                 }
                 checked += 1;

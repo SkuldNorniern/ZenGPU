@@ -211,16 +211,7 @@ pub fn type_of_compute_expr(expr: &IrExpr, ctx: &ComputeTypeCtx, arena: &mut Typ
                     .and_then(|t| frag_parts(arena, t))
                     .map(|(e, _)| e);
                 match element {
-                    Some(e) if arena.get(e) == &i8_type() => i32_id,
-                    Some(e)
-                        if arena.get(e)
-                            == &Type::Float {
-                                format: FloatFormat::F16,
-                            } =>
-                    {
-                        f32_id
-                    }
-                    Some(e) => e,
+                    Some(e) => storage_value_type(arena, e),
                     None => f32_id,
                 }
             }

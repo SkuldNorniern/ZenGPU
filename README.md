@@ -126,6 +126,23 @@ ZSL covers compute, vertex and fragment shaders: bindless buffers
 Graphics adds swizzles, constant arrays, `vertex_index`/`frag_coord`, bindless
 texture sampling, `discard` and dual-source output. Clip space is Vulkan's (+y down) on every backend; MSL output flips y to match.
 
+Cooperative matrix tiles use `frag<T, 16, 16, a>` / `frag<T, 16, 16, b>` with
+`T` = `f16`, `bf16`, `f32` or `i8`. Matching floating operands accumulate into
+`frag<f32, 16, 16, acc>`; `i8` operands accumulate into `frag<i32, 16, 16, acc>`.
+For buffers `a`, `b` of type `buffer<bf16>` and `out` of type `mut buffer<f32>`:
+
+```text
+let fa: frag<bf16, 16, 16, a> = frag_load_a(a, 0, 16)
+let fb: frag<bf16, 16, 16, b> = frag_load_b(b, 0, 16)
+let acc: frag<f32, 16, 16, acc> = mma(fa, fb, frag_zero_acc())
+frag_store(out, 0, 16, acc)
+```
+
+`bf16` fragments load bits directly from bf16 buffers or shared arrays. Element
+access uses f32; `frag_set` rounds to bf16 using round-to-nearest-even.
+They support HIP gfx12 wave32 (RDNA4) and CUDA sm_80+ WMMA. SPIR-V and MSL
+currently report unsupported bf16 fragments. bf16 accumulators are unsupported.
+
 A kernel may bind one host buffer to two params of different element types
 (for example `buffer<f16>` and `buffer<u32x4>`). The backends do not track that
 aliasing, so put a `barrier()` between a write through one param and a read

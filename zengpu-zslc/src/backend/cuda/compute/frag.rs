@@ -149,6 +149,22 @@ pub(super) fn cuda_frag_type(types: &TypeArena, ty: TypeId) -> Option<&'static s
         }
         (
             Type::Float {
+                format: FloatFormat::Bf16,
+            },
+            FragUse::A,
+        ) => {
+            "nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, __nv_bfloat16, nvcuda::wmma::row_major>"
+        }
+        (
+            Type::Float {
+                format: FloatFormat::Bf16,
+            },
+            FragUse::B,
+        ) => {
+            "nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, __nv_bfloat16, nvcuda::wmma::row_major>"
+        }
+        (
+            Type::Float {
                 format: FloatFormat::F32,
             },
             FragUse::A,
@@ -318,6 +334,15 @@ fn load_args(
         }
         (
             FragUse::A | FragUse::B,
+            _,
+            Some(Type::Float {
+                format: FloatFormat::Bf16,
+            }),
+        ) => {
+            format!("(const __nv_bfloat16*){name}")
+        }
+        (
+            FragUse::A | FragUse::B,
             FragSrc::Shared(_),
             Some(Type::Int {
                 width: IntWidth::W8,
@@ -358,7 +383,7 @@ fn load_args(
         (FragUse::Acc, FragSrc::Shared(_), _) => name.to_string(),
         _ => {
             return Err(unsupported(format!(
-                "frag load from `{name}`: CUDA loads f16 shared or buffers and packed-i8 buffers into a/b, i8 shared into a/b, and f32 or i32 buffers or shared arrays into acc"
+                "frag load from `{name}`: CUDA loads f16/bf16 shared or buffers and packed-i8 buffers into a/b, i8 shared into a/b, and f32 or i32 buffers or shared arrays into acc"
             )));
         }
     };

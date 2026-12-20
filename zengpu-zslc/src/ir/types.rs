@@ -158,7 +158,7 @@ pub enum Type {
     },
     Sampler(SamplerKind),
     /// A matrix tile owned by one subgroup, held in registers. Only locals and `let` bindings hold
-    /// it; never a buffer element or parameter.
+    /// it; never a buffer element or parameter. f16/bf16 operands accumulate into f32.
     Frag {
         element: TypeId,
         rows: u8,
