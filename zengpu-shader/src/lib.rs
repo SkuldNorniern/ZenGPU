@@ -52,6 +52,8 @@ pub enum ScalarKind {
     I32,
     /// A `buffer<u64>` element, 8 bytes; needs `Features::ATOMIC_U64`.
     U64,
+    /// A `buffer<f64>` element, 8 bytes; needs `Features::FLOAT64` on Vulkan.
+    F64,
     /// A `buffer<f16>` element (buffers only; packed two per word on Vulkan).
     F16,
     /// A `buffer<bf16>` element (buffers only; packed two per word on Vulkan).
