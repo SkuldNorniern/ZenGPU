@@ -124,11 +124,11 @@ impl PinnedPool {
             Some(block) => block,
             None => {
                 let mut ptr: *mut c_void = null_mut();
-                let mut rc = unsafe { hipHostMalloc(&mut ptr, cap, 0) };
+                let mut rc = unsafe { hipHostMalloc(&mut ptr, cap, HIP_HOST_MALLOC_PORTABLE) };
                 if rc == HIP_ERROR_OUT_OF_MEMORY {
                     self.trim(0);
                     self.reaper.wait_for_frees(Duration::from_secs(5));
-                    rc = unsafe { hipHostMalloc(&mut ptr, cap, 0) };
+                    rc = unsafe { hipHostMalloc(&mut ptr, cap, HIP_HOST_MALLOC_PORTABLE) };
                 }
                 check(rc, "hipHostMalloc (transfer staging)")?;
                 Block {

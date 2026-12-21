@@ -205,6 +205,7 @@ entry_points! {
     fn hipEventQuery(event: HipEvent) -> HipError = HIP_ERROR_NOT_SUPPORTED;
     fn hipEventSynchronize(event: HipEvent) -> HipError = HIP_ERROR_NOT_SUPPORTED;
     fn hipEventDestroy(event: HipEvent) -> HipError = HIP_ERROR_NOT_SUPPORTED;
+    fn hipMemcpyPeerAsync(dst: *mut c_void, dst_device: i32, src: *const c_void, src_device: i32, bytes: usize, stream: HipStream) -> HipError = HIP_ERROR_NOT_SUPPORTED;
     fn hipEventElapsedTime(ms: *mut f32, start: HipEvent, stop: HipEvent) -> HipError = HIP_ERROR_NOT_SUPPORTED;
     fn hipStreamWaitEvent(stream: HipStream, event: HipEvent, flags: u32) -> HipError = HIP_ERROR_NOT_SUPPORTED;
     fn hipModuleLoadData(module: *mut HipModuleRaw, image: *const c_void) -> HipError = HIP_ERROR_NOT_SUPPORTED;
