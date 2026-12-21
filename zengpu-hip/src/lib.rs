@@ -33,8 +33,8 @@ use std::time::{Duration, Instant};
 use zengpu_hal::{
     AdapterInfo, AdapterRequest, BackendPreference, Bindings, BufferCopyOp, BufferDesc,
     BufferHandle, BufferUsage, CompletedReadback, CompletedSubmission, ComputeCaps, ComputeOp,
-    ComputePipelineDesc, DType, DeviceLimits, DeviceRequest, DeviceType, DispatchOp, Fence,
-    GpuAdapter, GpuDevice, GpuError, GpuFence, GpuInstance, GpuReadback, GpuSubmission,
+    ComputePipelineDesc, DType, DeviceLimits, DeviceRequest, DeviceType, DispatchOp, Features,
+    Fence, GpuAdapter, GpuDevice, GpuError, GpuFence, GpuInstance, GpuReadback, GpuSubmission,
     HalCapabilities, HostBuffer, HostTransfer, MemoryBudget, MemoryUsage, MmaShape, PipelineHandle,
     PipelineStats, PowerPreference, QueueTicket, ReadSubmission, Result, SamplerDesc,
     SamplerHandle, Scalar, ShaderDesc, ShaderHandle, ShaderSource, SlotMap, Submission,
@@ -1657,7 +1657,7 @@ impl GpuAdapter for HipAdapter {
     }
 
     fn capabilities(&self) -> HalCapabilities {
-        HalCapabilities::compute_only()
+        HalCapabilities::compute_only().with_features(Features::FLOAT64)
     }
 
     fn open(&self, req: DeviceRequest) -> Result<Box<dyn GpuDevice>> {
@@ -1903,7 +1903,7 @@ impl GpuDevice for HipDevice {
     }
 
     fn capabilities(&self) -> HalCapabilities {
-        HalCapabilities::compute_only()
+        HalCapabilities::compute_only().with_features(Features::FLOAT64)
     }
 
     fn compute_caps(&self) -> ComputeCaps {
@@ -4874,7 +4874,10 @@ extern "C" __global__ void inc(unsigned int* data, unsigned int n) {
             .downcast_ref::<HipDevice>()
             .unwrap()
             .device_info();
-        assert_eq!(device.capabilities(), HalCapabilities::compute_only());
+        assert_eq!(
+            device.capabilities(),
+            HalCapabilities::compute_only().with_features(Features::FLOAT64)
+        );
         let caps = device.compute_caps();
         assert_eq!(caps.default_subgroup, info.wave_size);
         assert_eq!(caps.subgroup_sizes, (info.wave_size, info.wave_size));
