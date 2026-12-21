@@ -310,9 +310,10 @@ pub(crate) struct ArrayBinding {
     pub free: Arc<Mutex<Vec<u32>>>,
 }
 
-/// One mip of a `STORAGE` texture, bound at `slot` in the storage-image table.
+/// One mip of one array layer of a `STORAGE` texture, bound at `slot` in the storage-image table.
 pub(crate) struct LevelView {
     pub level: u32,
+    pub layer: u32,
     pub view: vk::ImageView,
     pub slot: u32,
 }
@@ -4839,6 +4840,197 @@ mod tests {
         dev.destroy_texture(tex);
         assert!(dev.release_storage_levels(tex).is_ok());
         dev.destroy_pipeline(fill);
+        dev.destroy_shader(shader);
+    }
+
+    #[test]
+    fn storage_layer_level_builds_mips_inside_an_array() {
+        use zengpu_shader::{ZslShader, zsl};
+
+        const DOWN: ZslShader = zsl!(
+            push P { w: u32, h: u32 }
+            @workgroup_size(8, 8)
+            kernel down(src: image, dst: image, p: P, id: global_id) {
+                let x = id.x
+                let y = id.y
+                if x < p.w && y < p.h {
+                    let x0 = 2 * x
+                    let y0 = 2 * y
+                    let r = src.load(x0, y0).r + src.load(x0 + 1, y0).r + src.load(x0, y0 + 1).r + src.load(x0 + 1, y0 + 1).r
+                    let g = src.load(x0, y0).g + src.load(x0 + 1, y0).g + src.load(x0, y0 + 1).g + src.load(x0 + 1, y0 + 1).g
+                    let b = src.load(x0, y0).b + src.load(x0 + 1, y0).b + src.load(x0, y0 + 1).b + src.load(x0 + 1, y0 + 1).b
+                    let a = src.load(x0, y0).a + src.load(x0 + 1, y0).a + src.load(x0, y0 + 1).a + src.load(x0 + 1, y0 + 1).a
+                    dst.store(x, y, r * 0.25, g * 0.25, b * 0.25, a * 0.25)
+                }
+            }
+        );
+
+        let Some(dev) = try_device() else { return };
+        let vk_dev = dev.as_any().downcast_ref::<VulkanDevice>().unwrap();
+        if vk_dev.limits().max_storage_textures == 0
+            || vk_dev.bindless.level_view_capacity == 0
+            || !dev.capabilities().transfers.texture_region_write
+        {
+            return;
+        }
+        const SIDE: u32 = 8;
+        const LAYERS: u32 = 4;
+        const LEVELS: u32 = 4;
+        let shader = dev.create_shader(DOWN.spirv_desc().unwrap()).unwrap();
+        let down = dev
+            .create_compute_pipeline(ComputePipelineDesc {
+                shader,
+                entry: "main",
+                block: [8, 8, 1],
+            })
+            .unwrap();
+        let tex = dev
+            .create_texture(TextureDesc {
+                width: SIDE,
+                height: SIDE,
+                depth: 1,
+                format: Format::Rgba8Unorm,
+                usage: TextureUsage::SAMPLED
+                    | TextureUsage::STORAGE
+                    | TextureUsage::TRANSFER_SRC
+                    | TextureUsage::TRANSFER_DST,
+                samples: 1,
+                dimension: TexDim::D2,
+                mip_levels: LEVELS,
+                array_layers: LAYERS,
+            })
+            .unwrap();
+        assert_eq!(dev.storage_layer_level(tex, 0, 0).unwrap(), tex.index());
+        assert!(matches!(
+            dev.storage_layer_level(tex, LAYERS, 0),
+            Err(GpuError::InvalidUsage(UsageError::BindingMismatch(_)))
+        ));
+
+        let base = |layer: u32| -> Vec<u8> {
+            (0..SIDE * SIDE * 4)
+                .map(|i| ((i * 37 + (i / 4) * 91 + layer * 29) % 256) as u8)
+                .collect()
+        };
+        let layers = [1, 3];
+        for layer in layers {
+            let data = base(layer);
+            dev.write_textures(&[zengpu_hal::TextureWrite {
+                texture: tex,
+                region: TextureRegion {
+                    layer,
+                    ..TextureRegion::rect(0, 0, SIDE, SIDE)
+                },
+                data: &data,
+                bytes_per_row: SIDE * 4,
+            }])
+            .unwrap()
+            .wait(Duration::from_secs(5))
+            .unwrap();
+            for level in 1..LEVELS {
+                let (src, dst) = (
+                    dev.storage_layer_level(tex, layer, level - 1).unwrap(),
+                    dev.storage_layer_level(tex, layer, level).unwrap(),
+                );
+                assert_eq!(dev.storage_layer_level(tex, layer, level).unwrap(), dst);
+                let side = SIDE >> level;
+                dev.dispatch(
+                    down,
+                    Bindings {
+                        buffers: &[],
+                        textures: &[],
+                        images: &[src, dst],
+                        scalars: &[Scalar::U32(side), Scalar::U32(side)],
+                    },
+                    [1, 1, 1],
+                )
+                .unwrap();
+            }
+        }
+
+        let check = |texture: TextureHandle| {
+            for layer in layers {
+                let mut want = base(layer);
+                for level in 1..LEVELS {
+                    let side = (SIDE >> level) as usize;
+                    let from = side * 2;
+                    want = (0..side * side * 4)
+                        .map(|i| {
+                            let (texel, channel) = (i / 4, i % 4);
+                            let (x, y) = (texel % side, texel / side);
+                            let sum: u32 = [(0, 0), (1, 0), (0, 1), (1, 1)]
+                                .iter()
+                                .map(|&(dx, dy)| {
+                                    u32::from(
+                                        want[((2 * y + dy) * from + 2 * x + dx) * 4 + channel],
+                                    )
+                                })
+                                .sum();
+                            ((sum + 2) / 4) as u8
+                        })
+                        .collect();
+                    let (w, row) = (side as u32, side as u32 * 4);
+                    let len = u64::from(row * w);
+                    let buf = dev.create_buffer(rw_desc(len)).unwrap();
+                    dev.copy_texture_region_to_buffer(
+                        texture,
+                        TextureRegion {
+                            layer,
+                            mip_level: level,
+                            ..TextureRegion::rect(0, 0, w, w)
+                        },
+                        buf,
+                        0,
+                        row,
+                    )
+                    .unwrap()
+                    .wait(Duration::from_secs(5))
+                    .unwrap();
+                    let got = dev.read_buffer(buf, 0, len).unwrap();
+                    dev.destroy_buffer(buf);
+                    for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+                        // the kernel's float average rounds to a texel; a tie may go either way
+                        assert!(g.abs_diff(*w) <= 1, "layer {layer} mip {level} byte {i}");
+                    }
+                }
+            }
+        };
+        check(tex);
+
+        // a grown array keeps every level of the layers it had
+        let big = dev
+            .create_texture(TextureDesc {
+                width: SIDE,
+                height: SIDE,
+                depth: 1,
+                format: Format::Rgba8Unorm,
+                usage: TextureUsage::SAMPLED
+                    | TextureUsage::STORAGE
+                    | TextureUsage::TRANSFER_SRC
+                    | TextureUsage::TRANSFER_DST,
+                samples: 1,
+                dimension: TexDim::D2,
+                mip_levels: LEVELS,
+                array_layers: 2 * LAYERS,
+            })
+            .unwrap();
+        dev.copy_texture_layers(tex, big, LAYERS)
+            .unwrap()
+            .wait(Duration::from_secs(5))
+            .unwrap();
+        check(big);
+        dev.destroy_texture(big);
+
+        // freeing one layer's views leaves the others' slots alone
+        let kept = dev.storage_layer_level(tex, 3, 1).unwrap();
+        dev.release_storage_layer(tex, 1).unwrap();
+        assert_eq!(dev.storage_layer_level(tex, 3, 1).unwrap(), kept);
+        assert_eq!(
+            vk_dev.bindless.level_slots.lock().unwrap().free.len(),
+            vk_dev.bindless.level_view_capacity as usize - (LEVELS as usize - 1) - 1
+        );
+
+        dev.destroy_texture(tex);
+        dev.destroy_pipeline(down);
         dev.destroy_shader(shader);
     }
 

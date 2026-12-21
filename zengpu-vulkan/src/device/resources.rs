@@ -54,9 +54,9 @@ impl VulkanDevice {
         }
         let storage = desc.usage.contains(TextureUsage::STORAGE);
         if storage {
-            if desc.dimension != TexDim::D2 || array_layers != 1 {
+            if desc.dimension != TexDim::D2 {
                 return Err(GpuError::InvalidUsage(UsageError::BindingMismatch(
-                    "a STORAGE texture must be 2D with one layer".into(),
+                    "a STORAGE texture must be 2D".into(),
                 )));
             }
             if desc.usage.contains(TextureUsage::RENDER_TARGET)
@@ -219,7 +219,7 @@ impl VulkanDevice {
                 }
             }
         };
-        let storage_view = if storage && mip_levels > 1 {
+        let storage_view = if storage && (mip_levels > 1 || array_layers > 1) {
             unsafe {
                 match self.inner.device.create_image_view(
                     &vk::ImageViewCreateInfo {
@@ -370,9 +370,11 @@ impl VulkanDevice {
         let tex = textures.get_mut(texture)?;
         let samplers = self.samplers.lock().unwrap();
         let vk_sampler = *samplers.get(sampler)?;
+        // a `STORAGE` array rests in `GENERAL`, which the descriptor then declares
         if !tex.array_view
             || !tex.usage.contains(vk::ImageUsageFlags::SAMPLED)
-            || tex.resting != vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+            || (tex.resting != vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                && !tex.usage.contains(vk::ImageUsageFlags::STORAGE))
         {
             return None;
         }
@@ -491,13 +493,13 @@ impl VulkanDevice {
                 } else {
                     tex.storage_view
                 };
-                targets.push((texture, tex.image, view, tex.mip_levels));
+                targets.push((texture, tex.image, view, tex.mip_levels, tex.array_layers));
             }
         }
         let (initialization, _) = self.one_shot_submit_tracked(0, &[], |dev, cmd| {
             let to_general: Vec<_> = targets
                 .iter()
-                .map(|&(_, image, _, levels)| vk::ImageMemoryBarrier {
+                .map(|&(_, image, _, levels, layers)| vk::ImageMemoryBarrier {
                     old_layout: vk::ImageLayout::UNDEFINED,
                     new_layout: vk::ImageLayout::GENERAL,
                     src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
@@ -508,7 +510,7 @@ impl VulkanDevice {
                         base_mip_level: 0,
                         level_count: levels,
                         base_array_layer: 0,
-                        layer_count: 1,
+                        layer_count: layers,
                     },
                     src_access_mask: vk::AccessFlags::empty(),
                     dst_access_mask: vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
@@ -533,7 +535,7 @@ impl VulkanDevice {
         drop(initialization);
         let infos: Vec<_> = targets
             .iter()
-            .map(|&(_, _, view, _)| vk::DescriptorImageInfo {
+            .map(|&(_, _, view, ..)| vk::DescriptorImageInfo {
                 sampler: vk::Sampler::null(),
                 image_view: view,
                 image_layout: vk::ImageLayout::GENERAL,
@@ -556,10 +558,12 @@ impl VulkanDevice {
             self.inner.device.update_descriptor_sets(&writes, &[]);
         }
         let mut textures = self.textures.lock().unwrap();
-        for &(texture, _, _, levels) in &targets {
+        for &(texture, _, _, levels, layers) in &targets {
             if let Some(tex) = textures.get_mut(texture) {
-                for mip in 0..levels {
-                    tex.mark_ready(mip, 0);
+                for layer in 0..layers {
+                    for mip in 0..levels {
+                        tex.mark_ready(mip, layer);
+                    }
                 }
             }
         }
@@ -585,9 +589,43 @@ impl VulkanDevice {
         Ok(())
     }
 
+    /// Destroys the level views of one array `layer` of `texture` and frees their slots. Caller
+    /// guarantees no in-flight work uses them. A stale handle is a no-op.
+    pub(crate) fn release_storage_layer_impl(
+        &self,
+        texture: TextureHandle,
+        layer: u32,
+    ) -> Result<()> {
+        let mut textures = self.textures.lock().unwrap();
+        let Some(tex) = textures.get_mut(texture) else {
+            return Ok(());
+        };
+        let mut level_slots = self.bindless.level_slots.lock().unwrap();
+        tex.level_views.retain(|level| {
+            if level.layer != layer {
+                return true;
+            }
+            level_slots.release(level.slot);
+            unsafe { self.inner.device.destroy_image_view(level.view, None) };
+            false
+        });
+        Ok(())
+    }
+
     /// Storage-table slot for mip `level` of `texture`. Level 0 is the texture's own slot. Higher
     /// levels get a single-level view on first use, bound in a slot past the texture-index range.
     pub(crate) fn storage_level_impl(&self, texture: TextureHandle, level: u32) -> Result<u32> {
+        self.storage_layer_level_impl(texture, 0, level)
+    }
+
+    /// As `storage_level_impl`, for one `layer` of an array: layer 0 of level 0 is the texture's
+    /// own slot, every other pair a single-layer, single-level view.
+    pub(crate) fn storage_layer_level_impl(
+        &self,
+        texture: TextureHandle,
+        layer: u32,
+        level: u32,
+    ) -> Result<u32> {
         let mut textures = self.textures.lock().unwrap();
         let tex = textures
             .get_mut(texture)
@@ -606,10 +644,22 @@ impl VulkanDevice {
                 ),
             )));
         }
-        if level == 0 {
+        if layer >= tex.array_layers {
+            return Err(GpuError::InvalidUsage(UsageError::BindingMismatch(
+                format!(
+                    "layer {layer} out of range; the texture has {} layers",
+                    tex.array_layers
+                ),
+            )));
+        }
+        if level == 0 && layer == 0 {
             return Ok(texture.index());
         }
-        if let Some(existing) = tex.level_views.iter().find(|v| v.level == level) {
+        if let Some(existing) = tex
+            .level_views
+            .iter()
+            .find(|v| v.level == level && v.layer == layer)
+        {
             return Ok(existing.slot);
         }
         let slot = self
@@ -634,7 +684,7 @@ impl VulkanDevice {
                         aspect_mask: vk::ImageAspectFlags::COLOR,
                         base_mip_level: level,
                         level_count: 1,
-                        base_array_layer: 0,
+                        base_array_layer: layer,
                         layer_count: 1,
                     },
                     ..Default::default()
@@ -666,7 +716,12 @@ impl VulkanDevice {
         unsafe {
             self.inner.device.update_descriptor_sets(&[write], &[]);
         }
-        tex.level_views.push(LevelView { level, view, slot });
+        tex.level_views.push(LevelView {
+            level,
+            layer,
+            view,
+            slot,
+        });
         Ok(slot)
     }
 

@@ -618,6 +618,14 @@ impl GpuDevice for VulkanDevice {
         self.release_storage_levels_impl(texture)
     }
 
+    fn storage_layer_level(&self, texture: TextureHandle, layer: u32, level: u32) -> Result<u32> {
+        self.storage_layer_level_impl(texture, layer, level)
+    }
+
+    fn release_storage_layer(&self, texture: TextureHandle, layer: u32) -> Result<()> {
+        self.release_storage_layer_impl(texture, layer)
+    }
+
     fn write_textures(&self, writes: &[TextureWrite<'_>]) -> Result<Submission> {
         self.write_textures_impl(writes)
     }
