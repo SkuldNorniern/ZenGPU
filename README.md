@@ -150,6 +150,17 @@ through the other. A `view` declared in a kernel body (`view v: array<u32x4> = s
 reinterprets shared array `s` as `u32`, `u32x2` or `u32x4` elements over the same
 bytes. On Vulkan that needs `VK_KHR_workgroup_memory_explicit_layout`.
 
+`f64` is a compute scalar, local, shared and `buffer<f64>` element type on HIP, CUDA
+and Vulkan. Write literals as `1.5f64` and convert with `f64(x)`, `f32(x)`, `i32(x)`,
+`u32(x)` or `u64(x)`; `f64` never mixes with another type implicitly. Arithmetic,
+comparisons, `fma`, `abs`, `sign`, `min`, `max`, `clamp`, `mix`, `floor`, `ceil`,
+`fract`, `round_even`, `sqrt`, `rsqrt`, `exp`, `log`, `pow` and `tanh` take `f64`;
+HIP and CUDA also take the trigonometric builtins, which Vulkan refuses. Push
+constants, atomics, subgroup and workgroup reductions have no `f64` form, and Metal
+refuses `f64`. Vulkan needs `shaderFloat64` (`Features::FLOAT64`) and returns
+`GpuError::UnsupportedFeatures` without it. Vulkan reads `f64` buffers as two words of
+the `u32` table and computes `exp`, `log`, `pow` and `tanh` in software, within a few ulp.
+
 Limits: no structs, modules or recursion in ZSL yet. Asynchronous transfer
 support and built-in kernel dtypes vary by backend; CUDA supports
 submission-based uploads and readbacks. Vulkan stores `bf16`/`f16` buffers
