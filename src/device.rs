@@ -765,6 +765,14 @@ impl GpuDevice for Device {
         self.inner.release_storage_levels(texture)
     }
 
+    fn storage_layer_level(&self, texture: TextureHandle, layer: u32, level: u32) -> Result<u32> {
+        self.inner.storage_layer_level(texture, layer, level)
+    }
+
+    fn release_storage_layer(&self, texture: TextureHandle, layer: u32) -> Result<()> {
+        self.inner.release_storage_layer(texture, layer)
+    }
+
     fn supports_anisotropic_filtering(&self) -> bool {
         self.inner.supports_anisotropic_filtering()
     }
