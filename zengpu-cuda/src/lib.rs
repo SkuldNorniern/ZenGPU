@@ -24,11 +24,11 @@ use std::{env, fs, io, process, ptr, slice};
 use zengpu_hal::{
     AdapterInfo, AdapterRequest, BackendPreference, Bindings, BufferDesc, BufferHandle,
     BufferUsage, CompletedReadback, CompletedSubmission, ComputeCaps, ComputeOp,
-    ComputePipelineDesc, DType, DeviceLimits, DeviceRequest, DeviceType, GpuAdapter, GpuDevice,
-    GpuError, GpuInstance, GpuReadback, GpuSubmission, HalCapabilities, MemoryBudget, MmaShape,
-    PipelineHandle, ReadSubmission, Result, SamplerDesc, SamplerHandle, Scalar, ShaderDesc,
-    ShaderHandle, ShaderSource, SlotMap, Submission, SubmissionStatus, TextureDesc, TextureHandle,
-    UsageError, WaitPolicy, marker,
+    ComputePipelineDesc, DType, DeviceLimits, DeviceRequest, DeviceType, Features, GpuAdapter,
+    GpuDevice, GpuError, GpuInstance, GpuReadback, GpuSubmission, HalCapabilities, MemoryBudget,
+    MmaShape, PipelineHandle, ReadSubmission, Result, SamplerDesc, SamplerHandle, Scalar,
+    ShaderDesc, ShaderHandle, ShaderSource, SlotMap, Submission, SubmissionStatus, TextureDesc,
+    TextureHandle, UsageError, WaitPolicy, marker,
 };
 
 use error::cu;
@@ -529,7 +529,7 @@ impl GpuAdapter for CudaAdapter {
     }
 
     fn capabilities(&self) -> HalCapabilities {
-        HalCapabilities::compute_only()
+        HalCapabilities::compute_only().with_features(Features::FLOAT64)
     }
 
     fn open(&self, _req: DeviceRequest) -> Result<Box<dyn GpuDevice>> {
@@ -2530,7 +2530,7 @@ impl GpuDevice for CudaDevice {
     }
 
     fn capabilities(&self) -> HalCapabilities {
-        HalCapabilities::compute_only()
+        HalCapabilities::compute_only().with_features(Features::FLOAT64)
     }
 
     fn create_buffer(&self, desc: BufferDesc) -> Result<BufferHandle> {
