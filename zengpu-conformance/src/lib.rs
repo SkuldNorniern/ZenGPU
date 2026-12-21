@@ -1587,3 +1587,299 @@ mod elementwise_backend_tests {
         kernels.destroy(&*device);
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod f64_tests {
+    //! ZSL `f64` on HIP and Vulkan against Rust `f64` references. A backend or device without
+    //! `Features::FLOAT64` is skipped.
+
+    use std::sync::Arc;
+
+    use zengpu_hal::{
+        AdapterRequest, Bindings, BufferDesc, BufferUsage, ComputePipelineDesc, DeviceRequest,
+        Features, GpuDevice, GpuError, GpuInstance, MemoryUsage, Scalar,
+    };
+    use zengpu_hip::HipInstance;
+    use zengpu_shader::{ZslShader, zsl};
+    use zengpu_vulkan::VulkanInstance;
+
+    const OPS: usize = 18;
+
+    const F64_OPS_ZSL: ZslShader = zsl!(
+        push P { n: u32 }
+        @workgroup_size(64)
+        kernel f64_ops(a: device buffer<f64>, b: device buffer<f64>, xf: device buffer<f32>, out: device mut buffer<f64>, oi: device mut buffer<i32>, ou: device mut buffer<u32>, of: device mut buffer<f32>, p: P, id: global_id) {
+            let i = id.x
+            if i < p.n {
+                let x = a[i]
+                let y = b[i]
+                let base = i * 18u
+                out[base] = x + y
+                out[base + 1u] = x - y
+                out[base + 2u] = x * y
+                out[base + 3u] = x / y
+                out[base + 4u] = fma(x, y, x)
+                out[base + 5u] = sqrt(abs(x))
+                out[base + 6u] = exp(clamp(x, -50.0f64, 50.0f64))
+                out[base + 7u] = log(abs(x) + 1.0f64)
+                out[base + 8u] = min(x, y)
+                out[base + 9u] = max(x, y)
+                out[base + 10u] = floor(x)
+                out[base + 11u] = f64(f32(x))
+                out[base + 12u] = f64(i) + f64(i32(i) - 100) + f64(xf[i])
+                out[base + 13u] = tanh(x)
+                out[base + 14u] = pow(abs(x) + 0.5f64, y * 0.1f64)
+                out[base + 15u] = select(x < y, x, y) + (0.1f64 + 0.2f64)
+                out[base + 16u] = -x + f64(u64(i) + 4294967296u64)
+                out[base + 17u] = x % 3.0f64
+                oi[i] = i32(x * 1000.0f64)
+                ou[i] = u32(abs(x))
+                of[i] = f32(x) + xf[i]
+            }
+        }
+    );
+
+    const F64_SHARED_ZSL: ZslShader = zsl!(
+        @workgroup_size(64)
+        kernel f64_shared(a: device buffer<f64>, out: device mut buffer<f64>, id: global_id) {
+            shared tile: array<f64, 64>
+            let t = local_id().x
+            tile[t] = a[id.x]
+            shared_barrier()
+            if t == 0u {
+                let acc = 0.0f64
+                for k in 0u..64u {
+                    acc = acc + tile[k]
+                }
+                out[group_id().x] = acc
+            }
+        }
+    );
+
+    fn vulkan_device() -> Option<Arc<dyn GpuDevice>> {
+        let inst = VulkanInstance::new().ok()?;
+        let adapter = inst.request_adapter(AdapterRequest::default())?;
+        Some(Arc::from(adapter.open(DeviceRequest::default()).ok()?))
+    }
+
+    fn hip_device() -> Option<Arc<dyn GpuDevice>> {
+        let inst = HipInstance::new().ok()?;
+        let adapter = inst.request_adapter(AdapterRequest::default())?;
+        Some(Arc::from(adapter.open(DeviceRequest::default()).ok()?))
+    }
+
+    fn buffer(dev: &dyn GpuDevice, bytes: u64) -> zengpu_hal::BufferHandle {
+        dev.create_buffer(BufferDesc {
+            size: bytes,
+            usage: BufferUsage::STORAGE | BufferUsage::READBACK,
+            memory: MemoryUsage::GpuOnly,
+        })
+        .unwrap()
+    }
+
+    fn f64_bytes(v: &[f64]) -> Vec<u8> {
+        v.iter().flat_map(|x| x.to_le_bytes()).collect()
+    }
+
+    fn read_f64(dev: &dyn GpuDevice, b: zengpu_hal::BufferHandle, n: usize) -> Vec<f64> {
+        dev.read_buffer(b, 0, n as u64 * 8)
+            .unwrap()
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| f64::from_le_bytes(*c))
+            .collect()
+    }
+
+    fn close(got: f64, want: f64, rel: f64, what: &str, i: usize) {
+        if want.is_nan() {
+            assert!(got.is_nan(), "{what} at {i}: got {got}, want NaN");
+            return;
+        }
+        let tol = rel * want.abs().max(1e-300) + 1e-300;
+        assert!(
+            (got - want).abs() <= tol,
+            "{what} at {i}: got {got:e}, want {want:e}"
+        );
+    }
+
+    fn check_ops(label: &str, dev: &dyn GpuDevice) {
+        if !dev.capabilities().features.contains(Features::FLOAT64) {
+            return;
+        }
+        let (shader, entry) = F64_OPS_ZSL
+            .create(dev)
+            .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+        let pipeline = dev
+            .create_compute_pipeline(ComputePipelineDesc {
+                shader,
+                entry,
+                block: [64, 1, 1],
+            })
+            .unwrap();
+        let n = 257usize;
+        let a: Vec<f64> = (0..n)
+            .map(|i| (i as f64 - 128.0) * 0.173_205_080_756_887_73 + 1e-9)
+            .collect();
+        let b: Vec<f64> = (0..n)
+            .map(|i| ((i * 7 % 41) as f64 - 20.0) * 0.31 + 0.007)
+            .collect();
+        let xf: Vec<f32> = (0..n).map(|i| i as f32 * 0.25 - 3.0).collect();
+        let bufs = [
+            buffer(dev, n as u64 * 8),
+            buffer(dev, n as u64 * 8),
+            buffer(dev, n as u64 * 4),
+            buffer(dev, (n * OPS) as u64 * 8),
+            buffer(dev, n as u64 * 4),
+            buffer(dev, n as u64 * 4),
+            buffer(dev, n as u64 * 4),
+        ];
+        dev.write_buffer(bufs[0], 0, &f64_bytes(&a)).unwrap();
+        dev.write_buffer(bufs[1], 0, &f64_bytes(&b)).unwrap();
+        let xf_bytes: Vec<u8> = xf.iter().flat_map(|v| v.to_le_bytes()).collect();
+        dev.write_buffer(bufs[2], 0, &xf_bytes).unwrap();
+        let slots: Vec<u32> = bufs.iter().map(|b| b.index()).collect();
+        dev.dispatch(
+            pipeline,
+            Bindings {
+                buffers: &slots,
+                scalars: &[Scalar::U32(n as u32)],
+                textures: &[],
+                images: &[],
+            },
+            [(n as u32).div_ceil(64), 1, 1],
+        )
+        .unwrap();
+        let out = read_f64(dev, bufs[3], n * OPS);
+        let oi: Vec<i32> = dev
+            .read_buffer(bufs[4], 0, n as u64 * 4)
+            .unwrap()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| i32::from_le_bytes(*c))
+            .collect();
+        let ou: Vec<u32> = dev
+            .read_buffer(bufs[5], 0, n as u64 * 4)
+            .unwrap()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        let of = crate::from_bytes_f32(&dev.read_buffer(bufs[6], 0, n as u64 * 4).unwrap());
+        for i in 0..n {
+            let (x, y) = (a[i], b[i]);
+            let row = &out[i * OPS..(i + 1) * OPS];
+            assert_eq!(row[0], x + y, "{label} add at {i}");
+            assert_eq!(row[1], x - y, "{label} sub at {i}");
+            assert_eq!(row[2], x * y, "{label} mul at {i}");
+            close(row[3], x / y, 3e-16, "div", i);
+            assert_eq!(row[4], x.mul_add(y, x), "{label} fma at {i}");
+            close(row[5], x.abs().sqrt(), 3e-16, "sqrt", i);
+            close(row[6], x.clamp(-50.0, 50.0).exp(), 4e-15, "exp", i);
+            close(row[7], (x.abs() + 1.0).ln(), 4e-15, "log", i);
+            assert_eq!(row[8], x.min(y), "{label} min at {i}");
+            assert_eq!(row[9], x.max(y), "{label} max at {i}");
+            assert_eq!(row[10], x.floor(), "{label} floor at {i}");
+            if label == "hip" {
+                assert_eq!(row[11], f64::from(x as f32), "{label} narrowing at {i}");
+            }
+            let want12 = i as f64 + (i as i32 - 100) as f64 + f64::from(xf[i]);
+            assert_eq!(row[12], want12, "{label} widening at {i}");
+            close(row[13], x.tanh(), 1e-14, "tanh", i);
+            close(row[14], (x.abs() + 0.5).powf(y * 0.1), 4e-15, "pow", i);
+            let want15 = (if x < y { x } else { y }) + (0.1 + 0.2);
+            assert_eq!(row[15], want15, "{label} select and literal at {i}");
+            assert_eq!(
+                row[16],
+                -x + (i as f64 + 4294967296.0),
+                "{label} u64 at {i}"
+            );
+            assert_eq!(row[17], x % 3.0, "{label} rem at {i}");
+            assert_eq!(oi[i], (x * 1000.0) as i32, "{label} i32 cast at {i}");
+            assert_eq!(ou[i], x.abs() as u32, "{label} u32 cast at {i}");
+            assert_eq!(of[i], x as f32 + xf[i], "{label} f32 at {i}");
+        }
+        for b in bufs {
+            dev.destroy_buffer(b);
+        }
+        dev.destroy_pipeline(pipeline);
+        dev.destroy_shader(shader);
+    }
+
+    fn check_shared(label: &str, dev: &dyn GpuDevice) {
+        if !dev.capabilities().features.contains(Features::FLOAT64) {
+            return;
+        }
+        let (shader, entry) = F64_SHARED_ZSL
+            .create(dev)
+            .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+        let pipeline = dev
+            .create_compute_pipeline(ComputePipelineDesc {
+                shader,
+                entry,
+                block: [64, 1, 1],
+            })
+            .unwrap();
+        let groups = 5usize;
+        let a: Vec<f64> = (0..groups * 64).map(|i| 1.0 / (i as f64 + 1.0)).collect();
+        let bufs = [
+            buffer(dev, (groups * 64) as u64 * 8),
+            buffer(dev, groups as u64 * 8),
+        ];
+        dev.write_buffer(bufs[0], 0, &f64_bytes(&a)).unwrap();
+        let slots: Vec<u32> = bufs.iter().map(|b| b.index()).collect();
+        dev.dispatch(
+            pipeline,
+            Bindings {
+                buffers: &slots,
+                scalars: &[],
+                textures: &[],
+                images: &[],
+            },
+            [groups as u32, 1, 1],
+        )
+        .unwrap();
+        let out = read_f64(dev, bufs[1], groups);
+        for g in 0..groups {
+            let want: f64 = a[g * 64..(g + 1) * 64].iter().sum();
+            assert_eq!(out[g], want, "{label} shared sum {g}");
+        }
+        for b in bufs {
+            dev.destroy_buffer(b);
+        }
+        dev.destroy_pipeline(pipeline);
+        dev.destroy_shader(shader);
+    }
+
+    #[test]
+    fn hip_f64_ops_match_rust() {
+        let Some(dev) = hip_device() else { return };
+        check_ops("hip", &*dev);
+        check_shared("hip", &*dev);
+    }
+
+    #[test]
+    fn vulkan_f64_ops_match_rust() {
+        let Some(dev) = vulkan_device() else { return };
+        check_ops("vulkan", &*dev);
+        check_shared("vulkan", &*dev);
+    }
+
+    #[test]
+    fn missing_float64_feature_is_a_typed_error() {
+        let Some(dev) = vulkan_device() else { return };
+        if dev.capabilities().features.contains(Features::FLOAT64) {
+            return;
+        }
+        let err = F64_OPS_ZSL
+            .create(&*dev)
+            .expect_err("shader must be refused");
+        assert!(
+            matches!(err, GpuError::UnsupportedFeatures(f) if f == Features::FLOAT64),
+            "{err:?}"
+        );
+    }
+}
