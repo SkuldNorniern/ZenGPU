@@ -466,6 +466,28 @@ pub trait GpuDevice: Send + Sync {
         Ok(())
     }
 
+    /// As `storage_level`, for one `layer` of a `STORAGE` 2D array: a slot that writes mip `level`
+    /// of that layer. Layer 0 of level 0 is the texture's own slot. The others live until
+    /// `release_storage_layer` or the texture is destroyed.
+    ///
+    /// Errors as `storage_level` does, and for `layer >= array_layers`. The default returns
+    /// `UnsupportedFeatures`, as for a device without layer views.
+    fn storage_layer_level(
+        &self,
+        _texture: TextureHandle,
+        _layer: u32,
+        _level: u32,
+    ) -> Result<u32> {
+        Err(GpuError::UnsupportedFeatures(Features::COMPUTE))
+    }
+
+    /// Frees the `storage_layer_level` and `storage_level` slots of one `layer`, as
+    /// `release_storage_levels` does for all of them. A stale handle is a no-op, and so is the
+    /// default.
+    fn release_storage_layer(&self, _texture: TextureHandle, _layer: u32) -> Result<()> {
+        Ok(())
+    }
+
     /// Nothing may still reference the image, as with `destroy_buffer`. A stale handle is a no-op.
     fn destroy_texture(&self, texture: TextureHandle);
 
