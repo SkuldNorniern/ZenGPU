@@ -412,6 +412,9 @@ fn scalar_kind_name(ty: TypeId, types: &TypeArena) -> &'static str {
             format: FloatFormat::F32,
         } => "F32",
         Type::Float {
+            format: FloatFormat::F64,
+        } => "F64",
+        Type::Float {
             format: FloatFormat::F16,
         } => "F16",
         Type::Float {
