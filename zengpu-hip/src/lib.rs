@@ -36,9 +36,9 @@ use zengpu_hal::{
     ComputePipelineDesc, DType, DeviceLimits, DeviceRequest, DeviceType, DispatchOp, Features,
     Fence, GpuAdapter, GpuDevice, GpuError, GpuFence, GpuInstance, GpuReadback, GpuSubmission,
     HalCapabilities, HostBuffer, HostTransfer, MemoryBudget, MemoryUsage, MmaShape, PipelineHandle,
-    PipelineStats, PowerPreference, QueueTicket, ReadSubmission, Result, SamplerDesc,
-    SamplerHandle, Scalar, ShaderDesc, ShaderHandle, ShaderSource, SlotMap, Submission,
-    SubmissionStatus, TextureDesc, TextureHandle, UsageError, WaitPolicy, marker,
+    PipelineStats, PowerPreference, QueryPoolHandle, QueueTicket, ReadSubmission, Result,
+    SamplerDesc, SamplerHandle, Scalar, ShaderDesc, ShaderHandle, ShaderSource, SlotMap,
+    Submission, SubmissionStatus, TextureDesc, TextureHandle, UsageError, WaitPolicy, marker,
 };
 
 mod hip_layout {
@@ -61,7 +61,9 @@ use alloc::{BlockCache, FreeReaper};
 mod cache;
 
 mod peer;
+mod timestamps;
 use peer::PeerStaging;
+use timestamps::TimestampPool;
 
 mod pinned;
 use pinned::{PinnedLease, PinnedPool};
@@ -758,6 +760,7 @@ struct HipCore {
     download: HipStream,
     /// Async compute queue, running beside `stream`.
     async_stream: HipStream,
+    timestamps: Mutex<SlotMap<marker::QueryPool, TimestampPool>>,
     tickets: Mutex<TicketTable>,
     ticket_issue: Mutex<()>,
     buffers: Mutex<SlotMap<marker::Buffer, HipBuffer>>,
@@ -829,6 +832,17 @@ impl HipCore {
             unsafe { self.check(hipEventSynchronize(event.raw), "hipEventSynchronize")? };
         }
         Ok(())
+    }
+
+    fn record_timestamp(&self, stream: HipStream, pool: QueryPoolHandle, index: u32) -> Result<()> {
+        let mut pools = lock(&self.timestamps)?;
+        if !pools.contains(pool) {
+            return Err(stale(&pools, pool));
+        }
+        match pools.get_mut(pool) {
+            Some(pool) => pool.record(self, stream, index),
+            None => Err(GpuError::DeviceLost),
+        }
     }
 
     fn buffer(&self, handle: BufferHandle) -> Result<HipBuffer> {
@@ -1300,6 +1314,11 @@ impl Drop for HipCore {
         if let Ok(shaders) = self.shaders.get_mut() {
             drop(shaders.drain().collect::<Vec<_>>());
         }
+        if let Ok(pools) = self.timestamps.get_mut() {
+            for pool in pools.drain().collect::<Vec<_>>() {
+                pool.destroy();
+            }
+        }
         let cached = self
             .block_cache
             .get_mut()
@@ -1701,6 +1720,7 @@ impl GpuAdapter for HipAdapter {
                 upload,
                 download,
                 async_stream,
+                timestamps: Mutex::new(SlotMap::new()),
                 tickets: Mutex::new(TicketTable::default()),
                 ticket_issue: Mutex::new(()),
                 buffers: Mutex::new(SlotMap::new()),
@@ -1884,7 +1904,9 @@ impl HipDevice {
             |core, stream, pipelines, buffers, op| match op {
                 ComputeOp::CopyBuffer(copy) => core.enqueue_copy(stream, buffers, copy),
                 ComputeOp::Dispatch(dispatch) => core.launch(stream, pipelines, buffers, dispatch),
-                ComputeOp::Timestamp { .. } => Ok(()),
+                ComputeOp::Timestamp { pool, index } => {
+                    core.record_timestamp(stream, *pool, *index)
+                }
                 ComputeOp::DispatchIndirect(_) => Err(zengpu_hal::GpuError::Unsupported(
                     "hip: indirect dispatch".into(),
                 )),
@@ -1926,6 +1948,8 @@ impl GpuDevice for HipDevice {
             max_storage_buffer_range: info.total_mem as u64,
             max_push_constant_size: (MAX_PARAMS * 4) as u32,
             max_storage_buffers: MAX_PARAMS as u32,
+            timestamp_supported: true,
+            timestamp_period_ns: 1.0,
             compute_units: if info.gfx_family.is_rdna() {
                 info.cu_count * 2
             } else {
@@ -2567,6 +2591,37 @@ impl GpuDevice for HipDevice {
                 sleep(POLL_SLEEP.min(left));
             }
         }
+    }
+
+    fn create_timestamp_pool(&self, count: u32) -> Result<QueryPoolHandle> {
+        self.core.activate()?;
+        let pool = TimestampPool::new(&self.core, count)?;
+        Ok(lock(&self.core.timestamps)?.insert(pool))
+    }
+
+    fn destroy_timestamp_pool(&self, pool: QueryPoolHandle) {
+        let Ok(_queue) = self.core.queue.lock() else {
+            return;
+        };
+        let removed = self
+            .core
+            .timestamps
+            .lock()
+            .ok()
+            .and_then(|mut pools| pools.remove(pool));
+        if let Some(pool) = removed {
+            let _ = self.core.activate();
+            pool.destroy();
+        }
+    }
+
+    fn read_timestamp_pool(&self, pool: QueryPoolHandle) -> Result<Option<Vec<u64>>> {
+        self.core.activate()?;
+        let pools = lock(&self.core.timestamps)?;
+        pools
+            .get(pool)
+            .ok_or_else(|| stale(&pools, pool))?
+            .read(&self.core)
     }
 
     fn allocate_host_buffer(&self, size: usize) -> Result<HostBuffer> {
@@ -4231,6 +4286,77 @@ extern "C" __global__ void increment(unsigned int* out) {
         assert_eq!(dst_dev.read_buffer(dst, 0, bytes as u64).unwrap(), data);
         src_dev.destroy_buffer(src);
         dst_dev.destroy_buffer(dst);
+    }
+
+    #[test]
+    fn timestamps_bracket_copies_without_stalling() {
+        let Some(device) = first_device() else { return };
+        assert!(device.limits().timestamp_supported);
+        assert_eq!(device.limits().timestamp_period_ns, 1.0);
+        let bytes = 256u64 << 20;
+        let usage = BufferUsage::STORAGE | BufferUsage::TRANSFER_SRC | BufferUsage::TRANSFER_DST;
+        let a = buffer(device.as_ref(), bytes, usage);
+        let b = buffer(device.as_ref(), bytes, usage);
+        let pool = device.create_timestamp_pool(3).unwrap();
+        let copy = |from, to| {
+            ComputeOp::CopyBuffer(BufferCopyOp {
+                src: from,
+                src_offset: 0,
+                dst: to,
+                dst_offset: 0,
+                len: bytes,
+            })
+        };
+        let ops = [
+            ComputeOp::Timestamp { pool, index: 0 },
+            copy(a, b),
+            ComputeOp::Timestamp { pool, index: 1 },
+            copy(b, a),
+            copy(a, b),
+            copy(b, a),
+            ComputeOp::Timestamp { pool, index: 2 },
+        ];
+        assert_eq!(device.read_timestamp_pool(pool).unwrap(), None);
+        device
+            .submit_compute_ops(1, &ops)
+            .unwrap()
+            .wait(Duration::from_secs(30))
+            .unwrap();
+        let host_start = Instant::now();
+        let submission = device.submit_compute_ops(1, &ops).unwrap();
+        submission.wait(Duration::from_secs(30)).unwrap();
+        let host_ns = host_start.elapsed().as_nanos() as u64;
+        let ticks = device.read_timestamp_pool(pool).unwrap().unwrap();
+        assert_eq!(ticks.len(), 3);
+        assert!(ticks[0] <= ticks[1] && ticks[1] < ticks[2], "{ticks:?}");
+        let one = ticks[1] - ticks[0];
+        let three = ticks[2] - ticks[1];
+        assert!(
+            one > 0 && ticks[2] - ticks[0] <= host_ns,
+            "{ticks:?} {host_ns}"
+        );
+        assert!(
+            three > one * 2 && three < one * 4,
+            "one copy {one} ns, three copies {three} ns, host {host_ns} ns"
+        );
+        let stale = pool;
+        device.destroy_timestamp_pool(pool);
+        assert!(device.read_timestamp_pool(stale).is_err());
+        let out_of_range = device.create_timestamp_pool(1).unwrap();
+        assert!(
+            device
+                .submit_compute_ops(
+                    2,
+                    &[ComputeOp::Timestamp {
+                        pool: out_of_range,
+                        index: 1
+                    }]
+                )
+                .is_err()
+        );
+        device.destroy_timestamp_pool(out_of_range);
+        device.destroy_buffer(a);
+        device.destroy_buffer(b);
     }
 
     /// One host buffer on two devices: each writes its half through its own handle.
