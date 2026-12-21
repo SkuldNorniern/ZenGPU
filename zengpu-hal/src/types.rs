@@ -146,6 +146,8 @@ impl Features {
     /// `u64` values, storage buffers and atomics. Vulkan needs `shaderInt64` and
     /// `shaderBufferInt64Atomics`. Graphics atomics also need [`Features::GRAPHICS_STORES`].
     pub const ATOMIC_U64: Self = Self(1 << 10);
+    /// `f64` values and storage buffers. Vulkan needs `shaderFloat64`.
+    pub const FLOAT64: Self = Self(1 << 11);
 
     pub const fn empty() -> Self {
         Self(0)
