@@ -6,10 +6,10 @@ use zengpu_hal::{
     BackendPreference, Bindings, BufferCopyOp, BufferDesc, BufferHandle, BufferUsage, ComputeCaps,
     ComputeOp, ComputePipelineDesc, ComputePipelineHints, DeviceLimits, DispatchOp, Fence, Format,
     FormatCaps, GpuDevice, GpuFence, HalCapabilities, HostBuffer, HostTransfer, ImageCodec,
-    ImageCodecCaps, ImageDecodeRequest, ImageEncodeRequest, MemoryBudget, PipelineHandle,
-    PipelineStats, QueryPoolHandle, QueueTicket, ReadSubmission, Result, SamplerDesc,
-    SamplerHandle, ShaderDesc, ShaderHandle, Submission, SubmissionStatus, TextureDesc,
-    TextureHandle, TextureRegion, TextureUsage, TextureWrite, UploadStats,
+    ImageCodecCaps, ImageDecodeRequest, ImageEncodeRequest, MemoryBudget, PeerCopyOp,
+    PipelineHandle, PipelineStats, QueryPoolHandle, QueueTicket, ReadSubmission, Result,
+    SamplerDesc, SamplerHandle, ShaderDesc, ShaderHandle, Submission, SubmissionStatus,
+    TextureDesc, TextureHandle, TextureRegion, TextureUsage, TextureWrite, UploadStats,
 };
 
 impl Debug for Device {
@@ -623,14 +623,12 @@ impl GpuDevice for Device {
     fn submit_copy_from_peer(
         &self,
         cycle_id: u64,
-        dst: BufferHandle,
+        copy: PeerCopyOp,
         src_device: &dyn GpuDevice,
-        src: BufferHandle,
-        bytes: u64,
         waits: &[QueueTicket],
     ) -> Result<(Submission, QueueTicket)> {
         self.inner
-            .submit_copy_from_peer(cycle_id, dst, src_device, src, bytes, waits)
+            .submit_copy_from_peer(cycle_id, copy, src_device, waits)
     }
 
     fn create_timestamp_pool(&self, count: u32) -> Result<QueryPoolHandle> {

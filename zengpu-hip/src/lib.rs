@@ -35,9 +35,9 @@ use zengpu_hal::{
     BufferHandle, BufferUsage, CompletedReadback, CompletedSubmission, ComputeCaps, ComputeOp,
     ComputePipelineDesc, DType, DeviceLimits, DeviceRequest, DeviceType, DispatchOp, Features,
     Fence, GpuAdapter, GpuDevice, GpuError, GpuFence, GpuInstance, GpuReadback, GpuSubmission,
-    HalCapabilities, HostBuffer, HostTransfer, MemoryBudget, MemoryUsage, MmaShape, PipelineHandle,
-    PipelineStats, PowerPreference, QueryPoolHandle, QueueTicket, ReadSubmission, Result,
-    SamplerDesc, SamplerHandle, Scalar, ShaderDesc, ShaderHandle, ShaderSource, SlotMap,
+    HalCapabilities, HostBuffer, HostTransfer, MemoryBudget, MemoryUsage, MmaShape, PeerCopyOp,
+    PipelineHandle, PipelineStats, PowerPreference, QueryPoolHandle, QueueTicket, ReadSubmission,
+    Result, SamplerDesc, SamplerHandle, Scalar, ShaderDesc, ShaderHandle, ShaderSource, SlotMap,
     Submission, SubmissionStatus, TextureDesc, TextureHandle, UsageError, WaitPolicy, marker,
 };
 
@@ -2579,18 +2579,15 @@ impl GpuDevice for HipDevice {
     fn submit_copy_from_peer(
         &self,
         cycle_id: u64,
-        dst: BufferHandle,
+        copy: PeerCopyOp,
         src_device: &dyn GpuDevice,
-        src: BufferHandle,
-        bytes: u64,
         waits: &[QueueTicket],
     ) -> Result<(Submission, QueueTicket)> {
         let src_device = src_device
             .as_any()
             .downcast_ref::<HipDevice>()
             .ok_or_else(|| GpuError::Unsupported("hip: peer source is not a HIP device".into()))?;
-        let (submission, event) =
-            self.peer_copy_async(cycle_id, dst, src_device, src, bytes, waits)?;
+        let (submission, event) = self.peer_copy_async(cycle_id, src_device, copy, waits)?;
         self.ticket_for(submission, event)
     }
 
@@ -4416,6 +4413,22 @@ extern "C" __global__ void increment(unsigned int* out) {
         device.destroy_buffer(b);
     }
 
+    fn peer_copy(
+        dst: BufferHandle,
+        dst_offset: u64,
+        src: BufferHandle,
+        src_offset: u64,
+        len: u64,
+    ) -> PeerCopyOp {
+        PeerCopyOp {
+            dst,
+            dst_offset,
+            src,
+            src_offset,
+            len,
+        }
+    }
+
     fn pattern(bytes: usize, salt: usize) -> Vec<u8> {
         (0..bytes).map(|i| ((i + salt) * 7 % 251) as u8).collect()
     }
@@ -4444,7 +4457,12 @@ extern "C" __global__ void increment(unsigned int* out) {
         for round in 0..2 {
             let started = Instant::now();
             let (copy, ticket) = dst_dev
-                .submit_copy_from_peer(1, dst, src_dev.as_ref(), src, bytes as u64, &[])
+                .submit_copy_from_peer(
+                    1,
+                    peer_copy(dst, 0, src, 0, bytes as u64),
+                    src_dev.as_ref(),
+                    &[],
+                )
                 .unwrap();
             let submitted = started.elapsed();
             assert_ne!(ticket, QueueTicket::COMPLETE);
@@ -4474,13 +4492,39 @@ extern "C" __global__ void increment(unsigned int* out) {
         let fresh = pattern(bytes, 11);
         src_dev.write_buffer(src, 0, &fresh).unwrap();
         let (copy, _) = dst_dev
-            .submit_copy_from_peer(3, dst, src_dev.as_ref(), src, bytes as u64, &[])
+            .submit_copy_from_peer(
+                3,
+                peer_copy(dst, 0, src, 0, bytes as u64),
+                src_dev.as_ref(),
+                &[],
+            )
             .unwrap();
         assert!(dst_dev.read_buffer(dst, 0, bytes as u64).unwrap() == fresh);
         drop(copy);
+        let len = 3 << 20;
+        let (part, _) = dst_dev
+            .submit_copy_from_peer(
+                5,
+                peer_copy(dst, 777, src, 12345, len),
+                src_dev.as_ref(),
+                &[],
+            )
+            .unwrap();
+        part.wait(Duration::from_secs(30)).unwrap();
+        let moved = dst_dev.read_buffer(dst, 0, bytes as u64).unwrap();
+        assert!(moved[777..777 + len as usize] == fresh[12345..12345 + len as usize]);
+        assert!(
+            moved[..777] == fresh[..777]
+                && moved[777 + len as usize..] == fresh[777 + len as usize..]
+        );
         assert!(
             dst_dev
-                .submit_copy_from_peer(4, dst, src_dev.as_ref(), src, bytes as u64 + 1, &[])
+                .submit_copy_from_peer(
+                    4,
+                    peer_copy(dst, 0, src, 0, bytes as u64 + 1),
+                    src_dev.as_ref(),
+                    &[]
+                )
                 .is_err()
         );
         for (device, buffers) in [(&src_dev, vec![src]), (&dst_dev, vec![dst, after])] {

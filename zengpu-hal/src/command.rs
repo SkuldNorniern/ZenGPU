@@ -169,6 +169,18 @@ pub struct BufferCopyOp {
     pub len: u64,
 }
 
+/// A copy of `len` bytes between buffers of two devices of one backend.
+#[derive(Debug, Clone, Copy)]
+pub struct PeerCopyOp {
+    /// On the device that runs the copy.
+    pub dst: BufferHandle,
+    pub dst_offset: u64,
+    /// On the other device.
+    pub src: BufferHandle,
+    pub src_offset: u64,
+    pub len: u64,
+}
+
 /// A dispatch whose group counts the GPU wrote: three `u32` (x, y, z) at `offset` in `args`,
 /// a buffer with `INDIRECT` usage. `offset` is a multiple of 4.
 #[derive(Debug, Clone, Copy)]

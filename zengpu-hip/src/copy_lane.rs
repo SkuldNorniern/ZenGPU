@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use zengpu_hal::{
-    BufferCopyOp, BufferHandle, CompletedSubmission, ComputeOp, GpuDevice, GpuSubmission,
+    BufferCopyOp, CompletedSubmission, ComputeOp, GpuDevice, GpuSubmission, PeerCopyOp,
     QueueTicket, Result, Submission,
 };
 
@@ -62,23 +62,28 @@ impl HipDevice {
     pub(crate) fn peer_copy_async(
         &self,
         cycle_id: u64,
-        dst: BufferHandle,
         src_device: &HipDevice,
-        src: BufferHandle,
-        bytes: u64,
+        copy: PeerCopyOp,
         waits: &[QueueTicket],
     ) -> Result<(Submission, Option<Arc<OwnedEvent>>)> {
+        let PeerCopyOp {
+            dst,
+            dst_offset,
+            src,
+            src_offset,
+            len: bytes,
+        } = copy;
         let (dst_core, src_core) = (&self.core, &src_device.core);
         let dst_buf = dst_core.buffer(dst)?;
         let src_buf = src_core.buffer(src)?;
-        checked_range(0, bytes, dst_buf.size, "peer copy destination")?;
-        checked_range(0, bytes, src_buf.size, "peer copy source")?;
+        let dst_at = checked_range(dst_offset, bytes, dst_buf.size, "peer copy destination")?;
+        let src_at = checked_range(src_offset, bytes, src_buf.size, "peer copy source")?;
         if Arc::ptr_eq(dst_core, src_core) {
             let copy = ComputeOp::CopyBuffer(BufferCopyOp {
                 src,
-                src_offset: 0,
+                src_offset,
                 dst,
-                dst_offset: 0,
+                dst_offset,
                 len: bytes,
             });
             return self.submit_compute_on(Lane::Copy, cycle_id, &[copy], waits);
@@ -99,9 +104,9 @@ impl HipDevice {
                 unsafe {
                     core.check(
                         hipMemcpyPeerAsync(
-                            dst_buf.ptr,
+                            dst_buf.ptr.cast::<u8>().add(dst_at).cast(),
                             dst_ordinal,
-                            src_buf.ptr,
+                            src_buf.ptr.cast::<u8>().add(src_at).cast(),
                             src_ordinal,
                             bytes,
                             core.copy,
@@ -132,7 +137,7 @@ impl HipDevice {
                             core.check(
                                 hipMemcpyAsync(
                                     host.add(start).cast(),
-                                    (src_buf.ptr as *const u8).add(start).cast(),
+                                    (src_buf.ptr as *const u8).add(src_at + start).cast(),
                                     len,
                                     src_buf.copy_kind(HIP_MEMCPY_D2H),
                                     core.copy,
@@ -156,7 +161,7 @@ impl HipDevice {
                     unsafe {
                         core.check(
                             hipMemcpyAsync(
-                                (dst_buf.ptr as *mut u8).add(start).cast(),
+                                (dst_buf.ptr as *mut u8).add(dst_at + start).cast(),
                                 host.add(start).cast(),
                                 len,
                                 dst_buf.copy_kind(HIP_MEMCPY_H2D),

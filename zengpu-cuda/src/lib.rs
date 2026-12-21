@@ -26,9 +26,9 @@ use zengpu_hal::{
     BufferHandle, BufferUsage, CompletedReadback, CompletedSubmission, ComputeCaps, ComputeOp,
     ComputePipelineDesc, DType, DeviceLimits, DeviceRequest, DeviceType, Features, GpuAdapter,
     GpuDevice, GpuError, GpuInstance, GpuReadback, GpuSubmission, HalCapabilities, MemoryBudget,
-    MmaShape, PipelineHandle, QueryPoolHandle, QueueTicket, ReadSubmission, Result, SamplerDesc,
-    SamplerHandle, Scalar, ShaderDesc, ShaderHandle, ShaderSource, SlotMap, Submission,
-    SubmissionStatus, TextureDesc, TextureHandle, UsageError, WaitPolicy, marker,
+    MmaShape, PeerCopyOp, PipelineHandle, QueryPoolHandle, QueueTicket, ReadSubmission, Result,
+    SamplerDesc, SamplerHandle, Scalar, ShaderDesc, ShaderHandle, ShaderSource, SlotMap,
+    Submission, SubmissionStatus, TextureDesc, TextureHandle, UsageError, WaitPolicy, marker,
 };
 
 use error::cu;
@@ -2447,10 +2447,8 @@ impl GpuDevice for CudaDevice {
     fn submit_copy_from_peer(
         &self,
         _cycle_id: u64,
-        _dst: BufferHandle,
+        _copy: PeerCopyOp,
         _src_device: &dyn GpuDevice,
-        _src: BufferHandle,
-        _bytes: u64,
         _waits: &[QueueTicket],
     ) -> Result<(Submission, QueueTicket)> {
         Err(GpuError::Unsupported(

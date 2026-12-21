@@ -7,7 +7,7 @@ use core::time::Duration;
 
 use crate::caps::ComputeCaps;
 use crate::codec::{ImageCodec, ImageCodecCaps, ImageDecodeRequest, ImageEncodeRequest};
-use crate::command::{Bindings, BufferCopyOp, ComputeOp, DispatchOp};
+use crate::command::{Bindings, BufferCopyOp, ComputeOp, DispatchOp, PeerCopyOp};
 use crate::desc::{
     BufferDesc, ComputePipelineDesc, ComputePipelineHints, PipelineStats, SamplerDesc, ShaderDesc,
     TextureDesc, TextureRegion, TextureWrite,
@@ -664,8 +664,8 @@ pub trait GpuDevice: Send + Sync {
         Err(GpuError::Unsupported("async copy queue".into()))
     }
 
-    /// Pulls `bytes` from `src` on `src_device` into `dst` on the copy queue, without a host
-    /// wait. The copy runs after queued work that writes `src` and before later work that writes
+    /// Pulls `copy.len` bytes from `copy.src` on `src_device` into `copy.dst` on the copy queue,
+    /// without a host wait. The copy runs after queued work that writes `src` and before later work that writes
     /// it, on either device. Later compute here that touches `dst` follows the copy; `waits` are
     /// tickets of this device. The ticket is valid on this device only.
     ///
@@ -673,10 +673,8 @@ pub trait GpuDevice: Send + Sync {
     fn submit_copy_from_peer(
         &self,
         _cycle_id: u64,
-        _dst: BufferHandle,
+        _copy: PeerCopyOp,
         _src_device: &dyn GpuDevice,
-        _src: BufferHandle,
-        _bytes: u64,
         _waits: &[QueueTicket],
     ) -> Result<(Submission, QueueTicket)> {
         Err(GpuError::Unsupported("async peer copy".into()))

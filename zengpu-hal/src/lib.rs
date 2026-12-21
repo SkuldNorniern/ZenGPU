@@ -24,7 +24,8 @@ pub use adapter::{AdapterInfo, DeviceType, GpuAdapter, GpuInstance};
 pub use caps::{ComputeCaps, ElemType, MmaShape};
 pub use codec::{ImageCodec, ImageCodecCaps, ImageDecodeRequest, ImageEncodeRequest};
 pub use command::{
-    Bindings, BufferCopyOp, CheckedBindings, ComputeOp, DispatchOp, IndirectDispatchOp, Scalar,
+    Bindings, BufferCopyOp, CheckedBindings, ComputeOp, DispatchOp, IndirectDispatchOp, PeerCopyOp,
+    Scalar,
 };
 pub use device::GpuDevice;
 pub use graphics::{
