@@ -3,13 +3,13 @@ use core::time::Duration;
 use std::fmt::{Debug, Formatter, Result as FmtResult};
 
 use zengpu_hal::{
-    BackendPreference, Bindings, BufferDesc, BufferHandle, BufferUsage, ComputeCaps, ComputeOp,
-    ComputePipelineDesc, ComputePipelineHints, DeviceLimits, DispatchOp, Fence, Format, FormatCaps,
-    GpuDevice, GpuFence, HalCapabilities, HostBuffer, HostTransfer, ImageCodec, ImageCodecCaps,
-    ImageDecodeRequest, ImageEncodeRequest, MemoryBudget, PipelineHandle, PipelineStats,
-    QueueTicket, ReadSubmission, Result, SamplerDesc, SamplerHandle, ShaderDesc, ShaderHandle,
-    Submission, SubmissionStatus, TextureDesc, TextureHandle, TextureRegion, TextureUsage,
-    TextureWrite, UploadStats,
+    BackendPreference, Bindings, BufferCopyOp, BufferDesc, BufferHandle, BufferUsage, ComputeCaps,
+    ComputeOp, ComputePipelineDesc, ComputePipelineHints, DeviceLimits, DispatchOp, Fence, Format,
+    FormatCaps, GpuDevice, GpuFence, HalCapabilities, HostBuffer, HostTransfer, ImageCodec,
+    ImageCodecCaps, ImageDecodeRequest, ImageEncodeRequest, MemoryBudget, PipelineHandle,
+    PipelineStats, QueryPoolHandle, QueueTicket, ReadSubmission, Result, SamplerDesc,
+    SamplerHandle, ShaderDesc, ShaderHandle, Submission, SubmissionStatus, TextureDesc,
+    TextureHandle, TextureRegion, TextureUsage, TextureWrite, UploadStats,
 };
 
 impl Debug for Device {
@@ -609,6 +609,40 @@ impl GpuDevice for Device {
 
     fn wait_ticket(&self, ticket: QueueTicket, timeout: Duration) -> Result<()> {
         self.inner.wait_ticket(ticket, timeout)
+    }
+
+    fn submit_copy_async(
+        &self,
+        cycle_id: u64,
+        copies: &[BufferCopyOp],
+        waits: &[QueueTicket],
+    ) -> Result<(Submission, QueueTicket)> {
+        self.inner.submit_copy_async(cycle_id, copies, waits)
+    }
+
+    fn submit_copy_from_peer(
+        &self,
+        cycle_id: u64,
+        dst: BufferHandle,
+        src_device: &dyn GpuDevice,
+        src: BufferHandle,
+        bytes: u64,
+        waits: &[QueueTicket],
+    ) -> Result<(Submission, QueueTicket)> {
+        self.inner
+            .submit_copy_from_peer(cycle_id, dst, src_device, src, bytes, waits)
+    }
+
+    fn create_timestamp_pool(&self, count: u32) -> Result<QueryPoolHandle> {
+        self.inner.create_timestamp_pool(count)
+    }
+
+    fn destroy_timestamp_pool(&self, pool: QueryPoolHandle) {
+        self.inner.destroy_timestamp_pool(pool)
+    }
+
+    fn read_timestamp_pool(&self, pool: QueryPoolHandle) -> Result<Option<Vec<u64>>> {
+        self.inner.read_timestamp_pool(pool)
     }
 
     fn submit_compute_ops(&self, cycle_id: u64, ops: &[ComputeOp<'_>]) -> Result<Submission> {

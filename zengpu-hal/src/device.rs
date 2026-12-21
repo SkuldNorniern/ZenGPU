@@ -7,13 +7,15 @@ use core::time::Duration;
 
 use crate::caps::ComputeCaps;
 use crate::codec::{ImageCodec, ImageCodecCaps, ImageDecodeRequest, ImageEncodeRequest};
-use crate::command::{Bindings, ComputeOp, DispatchOp};
+use crate::command::{Bindings, BufferCopyOp, ComputeOp, DispatchOp};
 use crate::desc::{
     BufferDesc, ComputePipelineDesc, ComputePipelineHints, PipelineStats, SamplerDesc, ShaderDesc,
     TextureDesc, TextureRegion, TextureWrite,
 };
 use crate::error::{GpuError, Result};
-use crate::handle::{BufferHandle, PipelineHandle, SamplerHandle, ShaderHandle, TextureHandle};
+use crate::handle::{
+    BufferHandle, PipelineHandle, QueryPoolHandle, SamplerHandle, ShaderHandle, TextureHandle,
+};
 use crate::request::{DeviceLimits, FormatCaps, HalCapabilities, MemoryBudget};
 use crate::submission::{
     CompletedReadback, CompletedSubmission, Fence, GpuFence, QueueTicket, ReadSubmission,
@@ -645,5 +647,56 @@ pub trait GpuDevice: Send + Sync {
     /// Blocks until the ticket completes, or returns `GpuError::Timeout` when `timeout` expires.
     fn wait_ticket(&self, _ticket: QueueTicket, _timeout: Duration) -> Result<()> {
         Ok(())
+    }
+
+    /// Copies buffers on a copy queue that runs beside compute, after each `waits` ticket of this
+    /// device completes on the GPU. Returns the submission and a ticket for its completion,
+    /// which compute (`submit_compute_ops_after`, `submit_compute_async`) can wait on without the
+    /// host. Buffers the copy touches are ordered against queued compute by their accesses.
+    ///
+    /// The default returns `GpuError::Unsupported`.
+    fn submit_copy_async(
+        &self,
+        _cycle_id: u64,
+        _copies: &[BufferCopyOp],
+        _waits: &[QueueTicket],
+    ) -> Result<(Submission, QueueTicket)> {
+        Err(GpuError::Unsupported("async copy queue".into()))
+    }
+
+    /// Pulls `bytes` from `src` on `src_device` into `dst` on the copy queue, without a host
+    /// wait. The copy runs after queued work that writes `src` and before later work that writes
+    /// it, on either device. Later compute here that touches `dst` follows the copy; `waits` are
+    /// tickets of this device. The ticket is valid on this device only.
+    ///
+    /// The default returns `GpuError::Unsupported`.
+    fn submit_copy_from_peer(
+        &self,
+        _cycle_id: u64,
+        _dst: BufferHandle,
+        _src_device: &dyn GpuDevice,
+        _src: BufferHandle,
+        _bytes: u64,
+        _waits: &[QueueTicket],
+    ) -> Result<(Submission, QueueTicket)> {
+        Err(GpuError::Unsupported("async peer copy".into()))
+    }
+
+    /// A pool of `count` device timestamps for `ComputeOp::Timestamp`. Ticks are in units of
+    /// `limits().timestamp_period_ns` nanoseconds; only differences between timestamps of one
+    /// pool carry meaning.
+    ///
+    /// The default returns `GpuError::Unsupported`.
+    fn create_timestamp_pool(&self, _count: u32) -> Result<QueryPoolHandle> {
+        Err(GpuError::Unsupported("device timestamps".into()))
+    }
+
+    /// Frees `pool` once the GPU is done with work that wrote to it. A stale handle is ignored.
+    fn destroy_timestamp_pool(&self, _pool: QueryPoolHandle) {}
+
+    /// Every timestamp of `pool` in ticks, or `None` while the GPU has not written them all.
+    /// Never waits.
+    fn read_timestamp_pool(&self, _pool: QueryPoolHandle) -> Result<Option<Vec<u64>>> {
+        Err(GpuError::Unsupported("device timestamps".into()))
     }
 }
