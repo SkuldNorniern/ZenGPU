@@ -3869,6 +3869,126 @@ mod tests {
     }
 
     #[test]
+    fn timestamp_pools_time_copies_against_host_clock() {
+        use std::time::Instant;
+        use zengpu_hal::BufferCopyOp;
+        let _guard = crate::test_gpu_lock();
+        let Ok(inst) = VulkanInstance::new() else {
+            return;
+        };
+        let Some(adapter) = inst.request_vulkan_adapter() else {
+            return;
+        };
+        let Ok(device) = adapter.open_headless(DeviceRequest::default()) else {
+            return;
+        };
+        let limits = device.limits();
+        if !limits.timestamp_supported {
+            return;
+        }
+        assert!(limits.timestamp_period_ns > 0.0);
+        let bytes = 64u64 << 20;
+        let usage = BufferUsage::STORAGE | BufferUsage::TRANSFER_SRC | BufferUsage::TRANSFER_DST;
+        let make = || {
+            device
+                .create_buffer(BufferDesc {
+                    size: bytes,
+                    usage,
+                    memory: MemoryUsage::GpuOnly,
+                })
+                .unwrap()
+        };
+        let (a, b) = (make(), make());
+        let copy = |src, dst| {
+            ComputeOp::CopyBuffer(BufferCopyOp {
+                src,
+                src_offset: 0,
+                dst,
+                dst_offset: 0,
+                len: bytes,
+            })
+        };
+        let pool = device.create_timestamp_pool(2).unwrap();
+        assert_eq!(device.read_timestamp_pool(pool).unwrap(), None);
+        let ops = [
+            ComputeOp::Timestamp { pool, index: 0 },
+            copy(a, b),
+            copy(b, a),
+            ComputeOp::Timestamp { pool, index: 1 },
+        ];
+        let started = Instant::now();
+        device
+            .submit_compute_ops(1, &ops)
+            .unwrap()
+            .wait(Duration::from_secs(30))
+            .unwrap();
+        let host_ns = started.elapsed().as_nanos() as f64;
+        let ticks = device.read_timestamp_pool(pool).unwrap().unwrap();
+        let gpu_ns = (ticks[1] - ticks[0]) as f64 * f64::from(limits.timestamp_period_ns);
+        assert!(gpu_ns > 0.0 && gpu_ns <= host_ns, "{gpu_ns} vs {host_ns}");
+        device.destroy_timestamp_pool(pool);
+        device.destroy_buffer(a);
+        device.destroy_buffer(b);
+    }
+
+    #[test]
+    fn async_copies_chain_by_ticket_and_compute_waits_for_them() {
+        use zengpu_hal::BufferCopyOp;
+        let _guard = crate::test_gpu_lock();
+        let Ok(inst) = VulkanInstance::new() else {
+            return;
+        };
+        let Some(adapter) = inst.request_vulkan_adapter() else {
+            return;
+        };
+        let Ok(device) = adapter.open_headless(DeviceRequest::default()) else {
+            return;
+        };
+        let bytes = 4u64 << 20;
+        let usage = BufferUsage::STORAGE
+            | BufferUsage::TRANSFER_SRC
+            | BufferUsage::TRANSFER_DST
+            | BufferUsage::READBACK;
+        let make = || {
+            device
+                .create_buffer(BufferDesc {
+                    size: bytes,
+                    usage,
+                    memory: MemoryUsage::GpuOnly,
+                })
+                .unwrap()
+        };
+        let (a, b, c) = (make(), make(), make());
+        let data: Vec<u8> = (0..bytes).map(|i| (i * 7 % 251) as u8).collect();
+        device.write_buffer(a, 0, &data).unwrap();
+        let copy = |src, dst| BufferCopyOp {
+            src,
+            src_offset: 0,
+            dst,
+            dst_offset: 0,
+            len: bytes,
+        };
+        let (first, t1) = device.submit_copy_async(1, &[copy(a, b)], &[]).unwrap();
+        let (second, t2) = device.submit_copy_async(2, &[copy(b, c)], &[t1]).unwrap();
+        device.wait_ticket(t2, Duration::from_secs(30)).unwrap();
+        first.wait(Duration::from_secs(30)).unwrap();
+        second.wait(Duration::from_secs(30)).unwrap();
+        assert_eq!(device.read_buffer(c, 0, bytes).unwrap(), data);
+
+        let after = make();
+        let (copying, ticket) = device.submit_copy_async(3, &[copy(a, b)], &[]).unwrap();
+        let follow = device
+            .submit_compute_ops_after(4, &[ComputeOp::CopyBuffer(copy(b, after))], &[ticket])
+            .unwrap();
+        follow.wait(Duration::from_secs(30)).unwrap();
+        copying.wait(Duration::from_secs(30)).unwrap();
+        assert_eq!(device.read_buffer(after, 0, bytes).unwrap(), data);
+        for handle in [a, b, c, after] {
+            device.destroy_buffer(handle);
+        }
+    }
+
+    #[test]
     fn a_pool_is_reset_and_written_every_frame_and_read_without_waiting() {
         let _guard = crate::test_gpu_lock();
         let Ok(inst) = VulkanInstance::new() else {

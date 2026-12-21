@@ -1,8 +1,8 @@
 use super::*;
 use std::ptr::NonNull;
 use zengpu_hal::{
-    BackendPreference, ComputeCaps, DType, Format, FormatCaps, MmaShape, PipelineStats,
-    ReadSubmission, Reduction, TextureRegion, TextureWrite, TransferCaps,
+    BackendPreference, BufferCopyOp, ComputeCaps, DType, Format, FormatCaps, MmaShape,
+    PipelineStats, ReadSubmission, Reduction, TextureRegion, TextureWrite, TransferCaps,
 };
 
 impl GpuDevice for VulkanDevice {
@@ -1248,6 +1248,28 @@ impl GpuDevice for VulkanDevice {
     ) -> Result<Submission> {
         self.submit_mixed_compute_on(Lane::Main, cycle_id, ops, waits)
             .map(|(submission, _)| submission)
+    }
+
+    fn submit_copy_async(
+        &self,
+        cycle_id: u64,
+        copies: &[BufferCopyOp],
+        waits: &[QueueTicket],
+    ) -> Result<(Submission, QueueTicket)> {
+        let ops: Vec<ComputeOp<'_>> = copies.iter().copied().map(ComputeOp::CopyBuffer).collect();
+        self.submit_compute_async(cycle_id, &ops, waits)
+    }
+
+    fn create_timestamp_pool(&self, count: u32) -> Result<QueryPoolHandle> {
+        GraphicsDevice::create_query_pool(self, count)
+    }
+
+    fn destroy_timestamp_pool(&self, pool: QueryPoolHandle) {
+        GraphicsDevice::destroy_query_pool(self, pool)
+    }
+
+    fn read_timestamp_pool(&self, pool: QueryPoolHandle) -> Result<Option<Vec<u64>>> {
+        GraphicsDevice::read_timestamps(self, pool)
     }
 
     fn poll_ticket(&self, ticket: QueueTicket) -> Result<SubmissionStatus> {
