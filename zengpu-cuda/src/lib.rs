@@ -22,13 +22,13 @@ use std::time::{Duration, Instant};
 use std::{env, fs, io, process, ptr, slice};
 
 use zengpu_hal::{
-    AdapterInfo, AdapterRequest, BackendPreference, Bindings, BufferDesc, BufferHandle,
-    BufferUsage, CompletedReadback, CompletedSubmission, ComputeCaps, ComputeOp,
+    AdapterInfo, AdapterRequest, BackendPreference, Bindings, BufferCopyOp, BufferDesc,
+    BufferHandle, BufferUsage, CompletedReadback, CompletedSubmission, ComputeCaps, ComputeOp,
     ComputePipelineDesc, DType, DeviceLimits, DeviceRequest, DeviceType, Features, GpuAdapter,
     GpuDevice, GpuError, GpuInstance, GpuReadback, GpuSubmission, HalCapabilities, MemoryBudget,
-    MmaShape, PipelineHandle, ReadSubmission, Result, SamplerDesc, SamplerHandle, Scalar,
-    ShaderDesc, ShaderHandle, ShaderSource, SlotMap, Submission, SubmissionStatus, TextureDesc,
-    TextureHandle, UsageError, WaitPolicy, marker,
+    MmaShape, PipelineHandle, QueryPoolHandle, QueueTicket, ReadSubmission, Result, SamplerDesc,
+    SamplerHandle, Scalar, ShaderDesc, ShaderHandle, ShaderSource, SlotMap, Submission,
+    SubmissionStatus, TextureDesc, TextureHandle, UsageError, WaitPolicy, marker,
 };
 
 use error::cu;
@@ -2433,6 +2433,43 @@ impl CudaDevice {
 }
 
 impl GpuDevice for CudaDevice {
+    fn submit_copy_async(
+        &self,
+        _cycle_id: u64,
+        _copies: &[BufferCopyOp],
+        _waits: &[QueueTicket],
+    ) -> Result<(Submission, QueueTicket)> {
+        Err(GpuError::Unsupported(
+            "cuda: async copy queue is not implemented".into(),
+        ))
+    }
+
+    fn submit_copy_from_peer(
+        &self,
+        _cycle_id: u64,
+        _dst: BufferHandle,
+        _src_device: &dyn GpuDevice,
+        _src: BufferHandle,
+        _bytes: u64,
+        _waits: &[QueueTicket],
+    ) -> Result<(Submission, QueueTicket)> {
+        Err(GpuError::Unsupported(
+            "cuda: async peer copy is not implemented".into(),
+        ))
+    }
+
+    fn create_timestamp_pool(&self, _count: u32) -> Result<QueryPoolHandle> {
+        Err(GpuError::Unsupported(
+            "cuda: device timestamps are not implemented".into(),
+        ))
+    }
+
+    fn read_timestamp_pool(&self, _pool: QueryPoolHandle) -> Result<Option<Vec<u64>>> {
+        Err(GpuError::Unsupported(
+            "cuda: device timestamps are not implemented".into(),
+        ))
+    }
+
     fn backend(&self) -> BackendPreference {
         BackendPreference::Cuda
     }
