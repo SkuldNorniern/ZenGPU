@@ -831,6 +831,10 @@ impl GpuDevice for VulkanDevice {
         {
             return Err(GpuError::UnsupportedFeatures(Features::ATOMIC_U64));
         }
+        const FLOAT64: u32 = 10;
+        if declares_capability(words, FLOAT64) && !self.inner.features.contains(Features::FLOAT64) {
+            return Err(GpuError::UnsupportedFeatures(Features::FLOAT64));
+        }
         let coop = uses_cooperative_matrix(words);
         if coop {
             if !self.inner.coop_matrix {

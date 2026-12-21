@@ -137,6 +137,10 @@ impl VulkanDevice {
         if atomic_u64 {
             available_features |= Features::ATOMIC_U64;
         }
+        let float64 = supported_features2.features.shader_float64 == vk::TRUE;
+        if float64 {
+            available_features |= Features::FLOAT64;
+        }
         let missing_required = req.required.difference(available_features);
         if !missing_required.is_empty() {
             return Err(GpuError::UnsupportedFeatures(missing_required));
@@ -312,6 +316,7 @@ impl VulkanDevice {
                 fragment_stores_and_atomics: on(graphics_stores),
                 vertex_pipeline_stores_and_atomics: on(graphics_stores),
                 shader_int64: on(atomic_u64),
+                shader_float64: on(float64),
                 ..Default::default()
             },
             ..Default::default()
