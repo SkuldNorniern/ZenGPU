@@ -1428,6 +1428,94 @@ int main() {{
         validate(&words);
     }
 
+    const F64_KERNEL: &str = r#"
+        @workgroup_size(64)
+        kernel f64_k(a: device buffer<f64>, out: device mut buffer<f64>, ou: device mut buffer<i32>, id: global_id) {
+            let x = a[id.x]
+            let y = sqrt(x) * 2.5f64 + fma(x, x, 1.0f64) + exp(x) + log(x) + pow(x, 2.0f64) + tanh(x)
+            out[id.x] = max(min(y, 4.0f64), f64(f32(x))) + f64(id.x)
+            ou[id.x] = i32(y)
+        }
+    "#;
+
+    #[test]
+    fn f64_lowers_to_double_on_hip_and_cuda() {
+        let module = parse_compute(F64_KERNEL).expect("parse f64 kernel");
+        for (name, source) in [
+            ("HIP", hip::lower_compute(&module).expect("HIP").source),
+            ("CUDA", cuda::lower_compute(&module).expect("CUDA").source),
+        ] {
+            assert!(
+                source.contains("const double* __restrict__ a"),
+                "{name}: {source}"
+            );
+            assert!(
+                source.contains("double* __restrict__ out"),
+                "{name}: {source}"
+            );
+            for call in [
+                "sqrt(", "exp(", "log(", "pow(", "tanh(", "fma(", "fmin(", "fmax(",
+            ] {
+                assert!(source.contains(call), "{name} missing {call}: {source}");
+            }
+            assert!(source.contains("zsl_f64_to_i32("), "{name}: {source}");
+        }
+    }
+
+    #[test]
+    fn f64_lowers_to_float64_spirv() {
+        let module = parse_compute(F64_KERNEL).expect("parse f64 kernel");
+        let words = spirv::lower_compute(&module).expect("lower to SPIR-V");
+        validate(&words);
+        assert!(
+            words
+                .windows(2)
+                .any(|w| w[0] == (2 << 16 | 17) && w[1] == 10)
+        );
+    }
+
+    #[test]
+    fn f64_is_refused_on_msl() {
+        let module = parse_compute(F64_KERNEL).expect("parse f64 kernel");
+        let err = msl::lower_compute(&module).err().expect("MSL must refuse");
+        assert!(err.message.contains("f64"), "got: {err}");
+    }
+
+    #[test]
+    fn f64_never_mixes_with_f32_silently() {
+        for body in [
+            "out[id.x] = a[id.x] + 1.0",
+            "out[id.x] = a[id.x] * f32(a[id.x])",
+            "let z: f32 = a[id.x]",
+            "out[id.x] = min(a[id.x], 1.0)",
+            "out[id.x] = f64(a[id.x]) + 1",
+            "out[id.x] = a[id.x] << 1u",
+            "out[id.x] = fast_exp(a[id.x])",
+            "out[id.x] = workgroup_reduce_add(a[id.x])",
+        ] {
+            let src = format!(
+                "@workgroup_size(64)\nkernel k(a: device buffer<f64>, out: device mut buffer<f64>, id: global_id) {{ {body} }}"
+            );
+            assert!(parse_compute(&src).is_err(), "accepted: {body}");
+        }
+        let atomic = "@workgroup_size(64)\nkernel k(a: device mut buffer<f64>, id: global_id) { atomic_add(a, id.x, 1.0f64) }";
+        assert!(parse_compute(atomic).is_err());
+    }
+
+    #[test]
+    fn f64_trig_has_no_spirv_form() {
+        let src = "@workgroup_size(1)\nkernel k(a: device buffer<f64>, out: device mut buffer<f64>, id: global_id) { out[id.x] = sin(a[id.x]) }";
+        let module = parse_compute(src).expect("parse");
+        let err = spirv::lower_compute(&module).expect_err("SPIR-V must refuse");
+        assert!(err.message.contains("sin"), "got: {err}");
+        assert!(
+            hip::lower_compute(&module)
+                .expect("HIP")
+                .source
+                .contains("sin(")
+        );
+    }
+
     #[test]
     fn u64_max_and_min_lower_on_msl() {
         let src = r#"
