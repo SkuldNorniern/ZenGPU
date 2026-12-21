@@ -55,6 +55,12 @@ impl TypeArena {
         })
     }
 
+    pub fn f64_id(&mut self) -> TypeId {
+        self.intern(Type::Float {
+            format: FloatFormat::F64,
+        })
+    }
+
     pub fn bool_id(&mut self) -> TypeId {
         self.intern(Type::Bool)
     }

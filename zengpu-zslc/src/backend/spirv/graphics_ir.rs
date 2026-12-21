@@ -957,6 +957,7 @@ fn lower_value(ctx: &mut Ctx<'_>, expr: &IrExpr) -> R<GVal> {
             let id = ctx.spv.constant_u64(ctx.t_u64, *v);
             Ok(GVal { id, ty: ctx.u64_id })
         }
+        IrExpr::LitF64(_) => Err("f64 values are only available in compute shaders".into()),
         IrExpr::LitF32(v) => {
             let id = ctx.spv.constant_f32(ctx.t_f32, *v);
             Ok(GVal { id, ty: ctx.f32_id })
@@ -1179,6 +1180,8 @@ fn lower_builtin(ctx: &mut Ctx<'_>, func: BuiltinFn, args: &[IrExpr]) -> R<GVal>
         | BuiltinFn::IsInf
         | BuiltinFn::IsFinite
         | BuiltinFn::MulAddF32
+        | BuiltinFn::F64
+        | BuiltinFn::Fma
         | BuiltinFn::Dot4I8
         | BuiltinFn::Dot4U8
         | BuiltinFn::Dot4IU8

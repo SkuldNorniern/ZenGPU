@@ -11,6 +11,8 @@ pub enum IrExpr {
     LitU64(u64),
     /// Typed as `f32`.
     LitF32(f32),
+    /// Typed as `f64`. Written with the `f64` suffix.
+    LitF64(f64),
     Local(String),
     ScalarParam(String),
     BufferLoad {
@@ -206,6 +208,8 @@ pub enum BuiltinFn {
     /// stays NaN. Compute only.
     F16Round,
     F32,
+    /// Converts an f32, u32, i32, u64 or f64 value to f64. f16 and bf16 loads arrive as f32.
+    F64,
     Step,
     Smoothstep,
     Abs,
@@ -246,6 +250,8 @@ pub enum BuiltinFn {
     /// Fused `a * b + acc` with a single rounding. This is the F32-accumulate primitive for
     /// low-precision products. Compute only.
     MulAddF32,
+    /// Fused `a * b + c` with a single rounding on f32 or f64 operands. Compute only.
+    Fma,
     /// Four-lane signed byte dot product. Results wrap without saturation. Compute only.
     Dot4I8,
     /// Four-lane unsigned byte dot product, otherwise as `dot4_i8`.
@@ -348,6 +354,8 @@ impl BuiltinFn {
             BuiltinFn::U32 => "u32",
             BuiltinFn::U64 => "u64",
             BuiltinFn::F32 => "f32",
+            BuiltinFn::F64 => "f64",
+            BuiltinFn::Fma => "fma",
             BuiltinFn::Step => "step",
             BuiltinFn::Smoothstep => "smoothstep",
             BuiltinFn::Abs => "abs",
@@ -536,6 +544,7 @@ fn expr_uses_subgroup_query(expr: &IrExpr) -> bool {
         IrExpr::LitU32(_)
         | IrExpr::LitU64(_)
         | IrExpr::LitF32(_)
+        | IrExpr::LitF64(_)
         | IrExpr::Local(_)
         | IrExpr::ScalarParam(_)
         | IrExpr::GlobalId(_)
@@ -637,6 +646,7 @@ fn expr_uses_workgroup_reduce(expr: &IrExpr) -> bool {
         IrExpr::LitU32(_)
         | IrExpr::LitU64(_)
         | IrExpr::LitF32(_)
+        | IrExpr::LitF64(_)
         | IrExpr::Local(_)
         | IrExpr::ScalarParam(_)
         | IrExpr::GlobalId(_)
@@ -812,6 +822,7 @@ fn expr_uses_subgroup_collectives(expr: &IrExpr) -> (bool, bool, bool, bool, boo
         IrExpr::LitU32(_)
         | IrExpr::LitU64(_)
         | IrExpr::LitF32(_)
+        | IrExpr::LitF64(_)
         | IrExpr::Local(_)
         | IrExpr::ScalarParam(_)
         | IrExpr::GlobalId(_)
@@ -937,6 +948,7 @@ fn expr_any(expr: &IrExpr, pred: &impl Fn(&IrExpr) -> bool) -> bool {
         IrExpr::LitU32(_)
         | IrExpr::LitU64(_)
         | IrExpr::LitF32(_)
+        | IrExpr::LitF64(_)
         | IrExpr::Local(_)
         | IrExpr::ScalarParam(_)
         | IrExpr::GlobalId(_)
@@ -956,6 +968,21 @@ pub fn stmts_use_u64(stmts: &[IrStmt]) -> bool {
             IrExpr::LitU64(_)
                 | IrExpr::Builtin {
                     func: BuiltinFn::U64,
+                    ..
+                }
+        )
+    })
+}
+
+/// True if the body uses `f64`: a literal or an `f64(…)` conversion. Locals, buffers and shared
+/// arrays are checked by their types.
+pub fn stmts_use_f64(stmts: &[IrStmt]) -> bool {
+    stmts_any_expr(stmts, &|e| {
+        matches!(
+            e,
+            IrExpr::LitF64(_)
+                | IrExpr::Builtin {
+                    func: BuiltinFn::F64,
                     ..
                 }
         )

@@ -519,6 +519,11 @@ impl<'a> Parser<'a> {
                             return self
                                 .err(format!("assignment to `{name}` must keep its u64 type"));
                         }
+                        let f64_id = self.types.f64_id();
+                        if (local_ty == f64_id || rhs_ty == f64_id) && rhs_ty != local_ty {
+                            return self
+                                .err(format!("assignment to `{name}` must keep its f64 type"));
+                        }
                         if (u32_vec_lanes(&self.types, local_ty).is_some()
                             || u32_vec_lanes(&self.types, rhs_ty).is_some())
                             && rhs_ty != local_ty
@@ -846,6 +851,10 @@ impl<'a> Parser<'a> {
                 if ty == u64_id && init_ty != u64_id {
                     return self.err("let initializer must be u64 for a u64 annotation");
                 }
+                let f64_id = self.types.f64_id();
+                if (ty == f64_id || init_ty == f64_id) && init_ty != ty {
+                    return self.err("let initializer must be f64 for an f64 annotation");
+                }
                 ty
             }
             None if is_zero_acc => {
@@ -861,13 +870,14 @@ impl<'a> Parser<'a> {
     fn parse_private_array_type(&mut self) -> Result<TypeId, ParseError> {
         self.expect(&Tok::Lt, "`<` in array<T, N>")?;
         let element = self.parse_scalar_type()?;
-        let (f32_id, u32_id, i32_id) = (
+        let (f32_id, f64_id, u32_id, i32_id) = (
             self.types.f32_id(),
+            self.types.f64_id(),
             self.types.u32_id(),
             self.types.i32_id(),
         );
-        if ![f32_id, u32_id, i32_id].contains(&element) {
-            return self.err("private arrays hold f32, u32 or i32");
+        if ![f32_id, f64_id, u32_id, i32_id].contains(&element) {
+            return self.err("private arrays hold f32, f64, u32 or i32");
         }
         self.expect(&Tok::Comma, "`,` in array<T, N>")?;
         let len = match self.peek() {

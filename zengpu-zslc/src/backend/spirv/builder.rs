@@ -187,6 +187,7 @@ pub mod sc {
 pub(crate) mod cap {
     pub const SHADER: u32 = 1;
     pub const FLOAT16: u32 = 9;
+    pub const FLOAT64: u32 = 10;
     pub const INT8: u32 = 39;
     pub const INT64: u32 = 11;
     pub const INT64_ATOMICS: u32 = 12;
@@ -638,6 +639,11 @@ impl SpvBuilder {
             &[ty.0, id.0, value as u32, (value >> 32) as u32],
         );
         id
+    }
+
+    /// Not deduplicated. Words are low, then high.
+    pub fn constant_f64(&mut self, ty: Id, value: f64) -> Id {
+        self.constant_u64(ty, value.to_bits())
     }
 
     pub fn constant_f32(&mut self, ty: Id, value: f32) -> Id {

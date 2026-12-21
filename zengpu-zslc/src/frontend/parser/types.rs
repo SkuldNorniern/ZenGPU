@@ -12,9 +12,10 @@ impl<'a> Parser<'a> {
             "u64" => Ok(self.types.u64_id()),
             "i32" => Ok(self.types.i32_id()),
             "f32" => Ok(self.types.f32_id()),
+            "f64" => Ok(self.types.f64_id()),
             "bool" => Ok(self.types.bool_id()),
             other => self.err(format!(
-                "unsupported scalar type `{other}`; use u32, u64, i32, f32, or bool"
+                "unsupported scalar type `{other}`; use u32, u64, i32, f32, f64, or bool"
             )),
         }
     }
@@ -31,6 +32,7 @@ impl<'a> Parser<'a> {
             "u64" => Ok(self.types.u64_id()),
             "i32" => Ok(self.types.i32_id()),
             "f32" => Ok(self.types.f32_id()),
+            "f64" => Ok(self.types.f64_id()),
             "bf16" => Ok(self.types.bf16_id()),
             "f16" => Ok(self.types.f16_id()),
             "i8" => Ok(self.types.intern(i8_type())),
@@ -38,7 +40,7 @@ impl<'a> Parser<'a> {
             "u32x2" => Ok(self.types.u32_vec_id(2)),
             "u32x4" => Ok(self.types.u32_vec_id(4)),
             other => self.err(format!(
-                "unsupported buffer element type `{other}`; use u32, u64, i32, f32, bf16, f16, i8, u8, u32x2, or u32x4"
+                "unsupported buffer element type `{other}`; use u32, u64, i32, f32, f64, bf16, f16, i8, u8, u32x2, or u32x4"
             )),
         }
     }

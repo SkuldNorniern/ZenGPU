@@ -762,6 +762,7 @@ fn emit_expr(ctx: &Ctx<'_>, expr: &IrExpr) -> Result<String, Diagnostic> {
         IrExpr::LitU32(v) => format!("{v}u"),
         IrExpr::LitU64(v) => format!("{v}ul"),
         IrExpr::LitF32(v) => msl_float(*v),
+        IrExpr::LitF64(_) => return Err(f64_unsupported()),
         IrExpr::Local(n) => n.clone(),
         IrExpr::ScalarParam(n) => format!("pc.{n}"),
         IrExpr::BufferLoad { buf, index } => {
@@ -847,6 +848,8 @@ fn emit_expr(ctx: &Ctx<'_>, expr: &IrExpr) -> Result<String, Diagnostic> {
                     ));
                 }
                 BuiltinFn::F32 => format!("float({})", a[0]),
+                BuiltinFn::F64 => return Err(f64_unsupported()),
+                BuiltinFn::Fma => format!("fma({}, {}, {})", a[0], a[1], a[2]),
                 BuiltinFn::Step => format!("step({}, {})", a[0], a[1]),
                 BuiltinFn::Smoothstep => format!("smoothstep({}, {}, {})", a[0], a[1], a[2]),
                 BuiltinFn::MulAddF32 => format!("fma({}, {}, {})", a[0], a[1], a[2]),
@@ -1547,6 +1550,13 @@ fn frag_store_lines(
         .collect())
 }
 
+pub(super) fn f64_unsupported() -> Diagnostic {
+    Diagnostic::new(
+        DiagnosticCode::Unsupported,
+        "MSL backend: f64 values and buffers are not supported on Metal",
+    )
+}
+
 fn msl_scalar(t: &Type) -> Result<&'static str, Diagnostic> {
     match t {
         Type::Int {
@@ -1564,6 +1574,9 @@ fn msl_scalar(t: &Type) -> Result<&'static str, Diagnostic> {
         Type::Float {
             format: FloatFormat::F32,
         } => Ok("float"),
+        Type::Float {
+            format: FloatFormat::F64,
+        } => Err(f64_unsupported()),
         Type::Bool => Ok("bool"),
         Type::Frag { .. } => Err(frag_unsupported("frag local")),
         Type::Vector { lanes: 2, .. } => Ok("uint2"),
@@ -1593,6 +1606,9 @@ pub(super) fn msl_buffer_elem(t: &Type) -> Result<&'static str, Diagnostic> {
         Type::Float {
             format: FloatFormat::Bf16,
         } => Ok("ushort"),
+        Type::Float {
+            format: FloatFormat::F64,
+        } => Err(f64_unsupported()),
         Type::Float {
             format: FloatFormat::F16,
         } => Ok("half"),

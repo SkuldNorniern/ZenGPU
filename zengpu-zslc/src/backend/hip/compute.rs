@@ -206,6 +206,13 @@ __device__ __forceinline__ int zsl_f32_to_i32(float x) {
 __device__ __forceinline__ unsigned int zsl_select(bool c, unsigned int a, unsigned int b) { return c ? a : b; }
 __device__ __forceinline__ int zsl_select(bool c, int a, int b) { return c ? a : b; }
 __device__ __forceinline__ float zsl_select(bool c, float a, float b) { return c ? a : b; }
+__device__ __forceinline__ double zsl_select(bool c, double a, double b) { return c ? a : b; }
+__device__ __forceinline__ int zsl_f64_to_i32(double x) {
+    if (x != x) return 0;
+    if (x >= 2147483648.0) return 2147483647;
+    if (x <= -2147483648.0) return (-2147483647 - 1);
+    return (int)x;
+}
 __device__ __forceinline__ unsigned int zsl_pk_add_u16(unsigned int a, unsigned int b) {
     return __builtin_bit_cast(unsigned int, __builtin_bit_cast(zsl_u16x2, a) + __builtin_bit_cast(zsl_u16x2, b));
 }
@@ -425,6 +432,7 @@ fn shared_c_type(types: &TypeArena, elem: TypeId) -> Result<&'static str, Diagno
         Some(StorageElem::I32) => "int",
         Some(StorageElem::U32) => "unsigned int",
         Some(StorageElem::U64) => "unsigned long long",
+        Some(StorageElem::F64) => "double",
         None => {
             return Err(Diagnostic::new(
                 DiagnosticCode::Unsupported,
@@ -472,6 +480,15 @@ fn emit_buffer_index(ctx: &Ctx<'_>, e: &IrExpr) -> Result<String, Diagnostic> {
 fn expr_is_f32(ctx: &Ctx<'_>, expr: &IrExpr) -> bool {
     let ty = expr_type_id(ctx, expr);
     ty == ctx.types.borrow_mut().f32_id()
+}
+
+fn expr_is_f64(ctx: &Ctx<'_>, expr: &IrExpr) -> bool {
+    let ty = expr_type_id(ctx, expr);
+    ty == ctx.types.borrow_mut().f64_id()
+}
+
+fn expr_is_float(ctx: &Ctx<'_>, expr: &IrExpr) -> bool {
+    expr_is_f32(ctx, expr) || expr_is_f64(ctx, expr)
 }
 
 /// Mixed `i32`/`u32` operands unify to `i32`, as in SPIR-V. Bitwise and `&&`/`||` excluded.
@@ -569,6 +586,9 @@ fn hip_scalar(ty: &Type) -> Result<&'static str, Diagnostic> {
         Type::Float {
             format: FloatFormat::F32,
         } => Ok("float"),
+        Type::Float {
+            format: FloatFormat::F64,
+        } => Ok("double"),
         Type::Bool => Ok("bool"),
         Type::Vector { lanes: 2, .. } => Ok("uint2"),
         Type::Vector { lanes: 4, .. } => Ok("uint4"),
@@ -594,6 +614,9 @@ fn hip_buffer_elem(ty: &Type) -> Result<&'static str, Diagnostic> {
         Type::Float {
             format: FloatFormat::F32,
         } => Ok("float"),
+        Type::Float {
+            format: FloatFormat::F64,
+        } => Ok("double"),
         Type::Float {
             format: FloatFormat::Bf16,
         } => Ok("unsigned short"),
@@ -810,6 +833,17 @@ fn emit_expr(ctx: &Ctx<'_>, e: &IrExpr) -> Result<String, Diagnostic> {
                 format!("{v}f")
             }
         }
+        IrExpr::LitF64(v) => {
+            if v.is_nan() {
+                "__builtin_nan(\"\")".to_string()
+            } else if *v == f64::INFINITY {
+                "__builtin_inf()".to_string()
+            } else if *v == f64::NEG_INFINITY {
+                "(-__builtin_inf())".to_string()
+            } else {
+                format!("{v:?}")
+            }
+        }
         IrExpr::Local(n) => n.clone(),
         IrExpr::ScalarParam(n) => format!("zsl_pc_{n}"),
         IrExpr::BufferLoad { buf, index } => {
@@ -891,12 +925,14 @@ fn emit_expr(ctx: &Ctx<'_>, e: &IrExpr) -> Result<String, Diagnostic> {
             for a in args {
                 args_s.push(emit_expr(ctx, a)?);
             }
-            if builtin_requires_f32(*func) && args.iter().any(|a| !expr_is_f32(ctx, a)) {
+            if builtin_requires_f32(*func) && args.iter().any(|a| !expr_is_float(ctx, a)) {
                 return Err(Diagnostic::new(
                     DiagnosticCode::Unsupported,
                     format!("ZSL: {}() requires f32 operands", func.name()),
                 ));
             }
+            let dbl = args.first().is_some_and(|a| expr_is_f64(ctx, a));
+            let (sf, zero_f) = if dbl { ("", "0.0") } else { ("f", "0.0f") };
             match func {
                 BuiltinFn::FragZeroAcc
                 | BuiltinFn::Mma
@@ -915,6 +951,13 @@ fn emit_expr(ctx: &Ctx<'_>, e: &IrExpr) -> Result<String, Diagnostic> {
                 BuiltinFn::U32 => format!("((unsigned int)({}))", args_s[0]),
                 BuiltinFn::U64 => format!("((unsigned long long)({}))", args_s[0]),
                 BuiltinFn::F32 => format!("((float)({}))", args_s[0]),
+                BuiltinFn::F64 => format!("((double)({}))", args_s[0]),
+                BuiltinFn::Fma if dbl => {
+                    format!("fma({}, {}, {})", args_s[0], args_s[1], args_s[2])
+                }
+                BuiltinFn::Fma => {
+                    format!("fmaf({}, {}, {})", args_s[0], args_s[1], args_s[2])
+                }
                 BuiltinFn::Step | BuiltinFn::Smoothstep => {
                     return Err(Diagnostic::new(
                         DiagnosticCode::Internal,
@@ -926,7 +969,7 @@ fn emit_expr(ctx: &Ctx<'_>, e: &IrExpr) -> Result<String, Diagnostic> {
                 | BuiltinFn::Min
                 | BuiltinFn::Max
                 | BuiltinFn::Clamp
-                    if !expr_is_f32(ctx, e) =>
+                    if !expr_is_float(ctx, e) =>
                 {
                     // Integer forms. Operands convert to the call's type, as in arithmetic.
                     let cty = if is_i32(ctx, e) {
@@ -947,33 +990,36 @@ fn emit_expr(ctx: &Ctx<'_>, e: &IrExpr) -> Result<String, Diagnostic> {
                         _ => format!("min(max({}, {}), {})", c[0], c[1], c[2]),
                     }
                 }
-                BuiltinFn::Abs => format!("fabsf({})", args_s[0]),
-                BuiltinFn::Sign => format!("(({0} > 0.0f) - ({0} < 0.0f))", args_s[0]),
-                BuiltinFn::Exp => format!("expf({})", args_s[0]),
+                BuiltinFn::Abs => format!("fabs{sf}({})", args_s[0]),
+                BuiltinFn::Sign => format!("(({0} > {zero_f}) - ({0} < {zero_f}))", args_s[0]),
+                BuiltinFn::Exp => format!("exp{sf}({})", args_s[0]),
                 BuiltinFn::FastExp => format!("__expf({})", args_s[0]),
-                BuiltinFn::RoundEven => format!("rintf({})", args_s[0]),
-                BuiltinFn::Tanh => format!("tanhf({})", args_s[0]),
-                BuiltinFn::Sin => format!("sinf({})", args_s[0]),
-                BuiltinFn::Cos => format!("cosf({})", args_s[0]),
-                BuiltinFn::Tan => format!("tanf({})", args_s[0]),
-                BuiltinFn::Asin => format!("asinf({})", args_s[0]),
-                BuiltinFn::Acos => format!("acosf({})", args_s[0]),
-                BuiltinFn::Atan => format!("atanf({})", args_s[0]),
-                BuiltinFn::Atan2 => format!("atan2f({}, {})", args_s[0], args_s[1]),
+                BuiltinFn::RoundEven => format!("rint{sf}({})", args_s[0]),
+                BuiltinFn::Tanh => format!("tanh{sf}({})", args_s[0]),
+                BuiltinFn::Sin => format!("sin{sf}({})", args_s[0]),
+                BuiltinFn::Cos => format!("cos{sf}({})", args_s[0]),
+                BuiltinFn::Tan => format!("tan{sf}({})", args_s[0]),
+                BuiltinFn::Asin => format!("asin{sf}({})", args_s[0]),
+                BuiltinFn::Acos => format!("acos{sf}({})", args_s[0]),
+                BuiltinFn::Atan => format!("atan{sf}({})", args_s[0]),
+                BuiltinFn::Atan2 => format!("atan2{sf}({}, {})", args_s[0], args_s[1]),
                 BuiltinFn::IsNan => format!("isnan({})", args_s[0]),
                 BuiltinFn::IsInf => format!("isinf({})", args_s[0]),
                 BuiltinFn::IsFinite => format!("isfinite({})", args_s[0]),
-                BuiltinFn::Log => format!("logf({})", args_s[0]),
-                BuiltinFn::Sqrt => format!("sqrtf({})", args_s[0]),
-                BuiltinFn::Rsqrt => format!("rsqrtf({})", args_s[0]),
-                BuiltinFn::Floor => format!("floorf({})", args_s[0]),
-                BuiltinFn::Ceil => format!("ceilf({})", args_s[0]),
-                BuiltinFn::Fract => format!("({0} - floorf({0}))", args_s[0]),
-                BuiltinFn::Pow => format!("powf({}, {})", args_s[0], args_s[1]),
-                BuiltinFn::Min => format!("fminf({}, {})", args_s[0], args_s[1]),
-                BuiltinFn::Max => format!("fmaxf({}, {})", args_s[0], args_s[1]),
+                BuiltinFn::Log => format!("log{sf}({})", args_s[0]),
+                BuiltinFn::Sqrt => format!("sqrt{sf}({})", args_s[0]),
+                BuiltinFn::Rsqrt => format!("rsqrt{sf}({})", args_s[0]),
+                BuiltinFn::Floor => format!("floor{sf}({})", args_s[0]),
+                BuiltinFn::Ceil => format!("ceil{sf}({})", args_s[0]),
+                BuiltinFn::Fract => format!("({0} - floor{sf}({0}))", args_s[0]),
+                BuiltinFn::Pow => format!("pow{sf}({}, {})", args_s[0], args_s[1]),
+                BuiltinFn::Min => format!("fmin{sf}({}, {})", args_s[0], args_s[1]),
+                BuiltinFn::Max => format!("fmax{sf}({}, {})", args_s[0], args_s[1]),
                 BuiltinFn::Clamp => {
-                    format!("fminf(fmaxf({}, {}), {})", args_s[0], args_s[1], args_s[2])
+                    format!(
+                        "fmin{sf}(fmax{sf}({}, {}), {})",
+                        args_s[0], args_s[1], args_s[2]
+                    )
                 }
                 BuiltinFn::Mix => format!(
                     "({0} + ({2}) * ({1} - {0}))",
@@ -985,7 +1031,7 @@ fn emit_expr(ctx: &Ctx<'_>, e: &IrExpr) -> Result<String, Diagnostic> {
                         args_s[0]
                     )
                 }
-                BuiltinFn::Length => format!("sqrtf(dot({0}, {0}))", args_s[0]),
+                BuiltinFn::Length => format!("sqrt{sf}(dot({0}, {0}))", args_s[0]),
                 BuiltinFn::MulAddF32 => {
                     format!("fmaf({}, {}, {})", args_s[0], args_s[1], args_s[2])
                 }
@@ -1024,6 +1070,8 @@ fn emit_expr(ctx: &Ctx<'_>, e: &IrExpr) -> Result<String, Diagnostic> {
                 BuiltinFn::I32 => {
                     if expr_is_f32(ctx, &args[0]) {
                         format!("zsl_f32_to_i32({})", args_s[0])
+                    } else if expr_is_f64(ctx, &args[0]) {
+                        format!("zsl_f64_to_i32({})", args_s[0])
                     } else {
                         format!("((int)({}))", args_s[0])
                     }
@@ -1156,9 +1204,14 @@ fn emit_expr(ctx: &Ctx<'_>, e: &IrExpr) -> Result<String, Diagnostic> {
         }
         IrExpr::Neg(inner) => format!("(-{})", emit_expr(ctx, inner)?),
         IrExpr::Binary { op, lhs, rhs } => {
-            if *op == IrBinOp::Rem && expr_is_f32(ctx, lhs) {
+            if *op == IrBinOp::Rem && expr_is_float(ctx, lhs) {
+                let name = if expr_is_f64(ctx, lhs) {
+                    "fmod"
+                } else {
+                    "fmodf"
+                };
                 return Ok(format!(
-                    "fmodf({}, {})",
+                    "{name}({}, {})",
                     emit_expr(ctx, lhs)?,
                     emit_expr(ctx, rhs)?
                 ));

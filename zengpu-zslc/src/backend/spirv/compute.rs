@@ -46,7 +46,7 @@ use crate::frontend::diagnostic::{Diagnostic, DiagnosticCode};
 use crate::ir::arena::TypeArena;
 use crate::ir::binding::{IMAGE_BINDING, TEXTURE_BINDING, ssbo_binding_for};
 use crate::ir::node::{
-    AtomicOp, BuiltinFn, IrBinOp, IrExpr, IrStmt, TexelOp, stmts_any_expr,
+    AtomicOp, BuiltinFn, IrBinOp, IrExpr, IrStmt, TexelOp, stmts_any_expr, stmts_use_f64,
     stmts_use_subgroup_collectives, stmts_use_subgroup_query, stmts_use_u64,
     stmts_use_workgroup_reduce,
 };
@@ -60,6 +60,7 @@ use crate::ir::validate::check_uniformity;
 use crate::ir::{EntryKind, Module, ParamKind};
 
 mod coop;
+mod f64_math;
 
 use coop::Coop;
 
@@ -143,6 +144,7 @@ fn lower_compute_inner(module: &Module) -> Result<Vec<u32>, String> {
     let bool_id = types.bool_id();
     let u32x4_id = types.u32_vec_id(4);
     let u64_id = types.u64_id();
+    let f64_id = types.f64_id();
 
     let t_void = spv.type_void();
     let t_bool = spv.type_bool();
@@ -157,6 +159,21 @@ fn lower_compute_inner(module: &Module) -> Result<Vec<u32>, String> {
             .any(|p| matches!(p.kind, ParamKind::Buffer { elem, .. } if elem == u64_id));
     let t_u64 = if uses_u64 {
         spv.type_int(64, false)
+    } else {
+        Id(0)
+    };
+    let is_f64 =
+        |ty: TypeId| ty == f64_id || private_array(&types, ty).is_some_and(|(e, _)| e == f64_id);
+    let uses_f64 = stmts_use_f64(&entry.body)
+        || entry.locals.iter().any(|(_, ty)| is_f64(*ty))
+        || entry.shared.iter().any(|d| d.elem == f64_id)
+        || entry
+            .params
+            .iter()
+            .any(|p| matches!(p.kind, ParamKind::Buffer { elem, .. } if elem == f64_id));
+    let t_f64 = if uses_f64 {
+        spv.capability(cap::FLOAT64);
+        spv.type_float(64)
     } else {
         Id(0)
     };
@@ -217,7 +234,7 @@ fn lower_compute_inner(module: &Module) -> Result<Vec<u32>, String> {
         }
     };
     let table_of = |elem: TypeId| {
-        if half_of(elem).is_some() || byte_of(elem).is_some() {
+        if half_of(elem).is_some() || byte_of(elem).is_some() || elem == f64_id {
             u32_id
         } else {
             elem
@@ -384,6 +401,7 @@ fn lower_compute_inner(module: &Module) -> Result<Vec<u32>, String> {
             }
             Some(StorageElem::I32) => t_i32,
             Some(StorageElem::U32 | StorageElem::Bf16) => t_u32,
+            Some(StorageElem::F64) => t_f64,
             Some(StorageElem::U64) => {
                 return Err(format!("ZSL: shared `{}` cannot hold u64", decl.name));
             }
@@ -493,6 +511,7 @@ fn lower_compute_inner(module: &Module) -> Result<Vec<u32>, String> {
                     },
                     half: half_of(*elem),
                     byte: byte_of(*elem),
+                    wide_f64: *elem == f64_id,
                 },
             )
         })
@@ -533,6 +552,7 @@ fn lower_compute_inner(module: &Module) -> Result<Vec<u32>, String> {
     let mut ptr_func_i32 = Id(0);
     let mut ptr_func_u64 = Id(0);
     let mut ptr_func_f32 = Id(0);
+    let mut ptr_func_f64 = Id(0);
     let mut ptr_func_bool = Id(0);
     let mut ptr_func_uvec2 = Id(0);
     let mut ptr_func_uvec4 = Id(0);
@@ -566,6 +586,8 @@ fn lower_compute_inner(module: &Module) -> Result<Vec<u32>, String> {
             (&mut ptr_func_u64, t_u64)
         } else if base == f32_id {
             (&mut ptr_func_f32, t_f32)
+        } else if base == f64_id {
+            (&mut ptr_func_f64, t_f64)
         } else if sty == u32x4_id || u32_vec_lanes(&types, sty) == Some(4) {
             (&mut ptr_func_uvec4, t_uvec4)
         } else if u32_vec_lanes(&types, sty) == Some(2) {
@@ -634,6 +656,7 @@ fn lower_compute_inner(module: &Module) -> Result<Vec<u32>, String> {
         u32_id,
         i32_id,
         f32_id,
+        f64_id,
         bool_id,
         u32x4_id,
         u64_id,
@@ -642,6 +665,7 @@ fn lower_compute_inner(module: &Module) -> Result<Vec<u32>, String> {
         t_i32,
         t_u64,
         t_f32,
+        t_f64,
         t_uvec2,
         t_uvec3,
         t_uvec4,
@@ -691,6 +715,8 @@ struct BufInfo {
     half: Option<Half>,
     /// `Some(signed)` for an i8 (`true`) or u8 (`false`) buffer.
     byte: Option<bool>,
+    /// An f64 buffer: each element is two words of the u32 table, low word first.
+    wide_f64: bool,
 }
 
 /// A 16-bit float buffer element, stored packed two per `u32` word.
@@ -774,6 +800,7 @@ struct LowerCtx<'a> {
     u32_id: TypeId,
     i32_id: TypeId,
     f32_id: TypeId,
+    f64_id: TypeId,
     bool_id: TypeId,
     u32x4_id: TypeId,
     u64_id: TypeId,
@@ -783,6 +810,8 @@ struct LowerCtx<'a> {
     /// `Id(0)` unless the kernel uses u64.
     t_u64: Id,
     t_f32: Id,
+    /// `Id(0)` unless the kernel uses f64.
+    t_f64: Id,
     t_uvec2: Id,
     t_uvec3: Id,
     t_uvec4: Id,
@@ -843,6 +872,8 @@ impl LowerCtx<'_> {
             self.t_u64
         } else if tid == self.f32_id {
             self.t_f32
+        } else if tid == self.f64_id {
+            self.t_f64
         } else if tid == self.u32x4_id {
             self.t_uvec4
         } else {
@@ -966,6 +997,12 @@ fn lower_stmt(ctx: &mut LowerCtx<'_>, stmt: &IrStmt) -> Result<(), String> {
                 let c0 = ctx.const_0_u32;
                 let ptr = ctx.spv.op_access_chain(t_ptr, var, &[buf_idx, c0, idx_id]);
                 ctx.spv.op_store(ptr, rhs_id);
+                return Ok(());
+            }
+            if info.wide_f64 {
+                let rhs = lower_expr(ctx, value)?;
+                let rhs_id = coerce(ctx, rhs, ctx.f64_id);
+                store_f64(ctx, table, buf_idx, idx_id, rhs_id);
                 return Ok(());
             }
             if let Some(half) = info.half {
@@ -1245,6 +1282,11 @@ fn lower_expr(ctx: &mut LowerCtx<'_>, expr: &IrExpr) -> Result<Val, String> {
             Ok(Val { id, ty: ctx.f32_id })
         }
 
+        IrExpr::LitF64(v) => {
+            let id = ctx.spv.constant_f64(ctx.t_f64, *v);
+            Ok(Val { id, ty: ctx.f64_id })
+        }
+
         IrExpr::Local(name) => {
             let local = ctx
                 .locals
@@ -1311,6 +1353,10 @@ fn lower_expr(ctx: &mut LowerCtx<'_>, expr: &IrExpr) -> Result<Val, String> {
                 let elem_ty = ctx.spv_ty(info.elem);
                 let id = ctx.spv.op_load(elem_ty, ptr);
                 return Ok(Val { id, ty: info.elem });
+            }
+            if info.wide_f64 {
+                let id = load_f64(ctx, table, buf_idx, idx_id);
+                return Ok(Val { id, ty: ctx.f64_id });
             }
             if let Some(half) = info.half {
                 let id = load_half(ctx, half, table, buf_idx, idx_id);
@@ -1396,7 +1442,7 @@ fn lower_expr(ctx: &mut LowerCtx<'_>, expr: &IrExpr) -> Result<Val, String> {
         IrExpr::Neg(inner) => {
             let val = lower_expr(ctx, inner)?;
             let ty_id = ctx.spv_ty(val.ty);
-            let id = if val.ty == ctx.f32_id {
+            let id = if val.ty == ctx.f32_id || val.ty == ctx.f64_id {
                 ctx.spv.op_fnegate(ty_id, val.id)
             } else {
                 ctx.spv.op_snegate(ty_id, val.id)
@@ -1541,6 +1587,50 @@ fn lower_texel(
 
 /// Rust `as` semantics: NaN -> 0, saturate, truncate. Replaced before `OpConvertFToS`, which is
 /// undefined for NaN and out-of-range.
+fn unsupported_f64(name: &str) -> String {
+    format!("ZSL: {name}() has no f64 form on SPIR-V")
+}
+
+fn lower_f64_unary(ctx: &mut LowerCtx<'_>, func: BuiltinFn, x: Id) -> Result<Id, String> {
+    let (t_f64, glsl) = (ctx.t_f64, ctx.glsl_ext);
+    Ok(match func {
+        BuiltinFn::Exp => f64_math::exp(ctx, x),
+        BuiltinFn::Log => f64_math::log(ctx, x),
+        BuiltinFn::Tanh => f64_math::tanh(ctx, x),
+        BuiltinFn::Sqrt => ctx.spv.op_ext_inst(t_f64, glsl, glsl_op::SQRT, &[x]),
+        BuiltinFn::Rsqrt => {
+            let root = ctx.spv.op_ext_inst(t_f64, glsl, glsl_op::SQRT, &[x]);
+            let one = ctx.spv.constant_f64(t_f64, 1.0);
+            ctx.spv.op_fdiv(t_f64, one, root)
+        }
+        BuiltinFn::Floor => ctx.spv.op_ext_inst(t_f64, glsl, glsl_op::FLOOR, &[x]),
+        BuiltinFn::Ceil => ctx.spv.op_ext_inst(t_f64, glsl, glsl_op::CEIL, &[x]),
+        BuiltinFn::RoundEven => ctx.spv.op_ext_inst(t_f64, glsl, glsl_op::ROUND_EVEN, &[x]),
+        BuiltinFn::Fract => {
+            let floor = ctx.spv.op_ext_inst(t_f64, glsl, glsl_op::FLOOR, &[x]);
+            ctx.spv.op_fsub(t_f64, x, floor)
+        }
+        other => return Err(unsupported_f64(other.name())),
+    })
+}
+
+fn f64_to_i32(ctx: &mut LowerCtx<'_>, x: Id) -> Id {
+    let (t_f64, t_i32, t_bool) = (ctx.t_f64, ctx.t_i32, ctx.t_bool);
+    let zero_f = ctx.spv.constant_f64(t_f64, 0.0);
+    let two31 = ctx.spv.constant_f64(t_f64, 2147483648.0);
+    let below_two31 = ctx.spv.constant_f64(t_f64, 2147483647.0);
+    let min_f = ctx.spv.constant_f64(t_f64, -2147483648.0);
+    let i_max = ctx.spv.constant_u32(t_i32, 0x7fff_ffff);
+    let is_nan = ctx.spv.op_is_nan(t_bool, x);
+    let hi = ctx.spv.op_ford_ge(t_bool, x, two31);
+    let x0 = ctx.spv.op_select(t_f64, is_nan, zero_f, x);
+    let x1 = ctx.spv.op_select(t_f64, hi, below_two31, x0);
+    let lo = ctx.spv.op_ford_le(t_bool, x1, min_f);
+    let x2 = ctx.spv.op_select(t_f64, lo, min_f, x1);
+    let converted = ctx.spv.op_convert_f_to_s(t_i32, x2);
+    ctx.spv.op_select(t_i32, hi, i_max, converted)
+}
+
 fn f32_to_i32(ctx: &mut LowerCtx<'_>, x: Id) -> Id {
     let (t_f32, t_i32, t_bool) = (ctx.t_f32, ctx.t_i32, ctx.t_bool);
     let zero_f = ctx.spv.constant_f32(t_f32, 0.0);
@@ -1566,7 +1656,7 @@ fn lower_binary(ctx: &mut LowerCtx<'_>, op: IrBinOp, lhs: Val, rhs: Val) -> Resu
         IrBinOp::Div => {
             let (lhs, rhs) = unify(ctx, lhs, rhs);
             let ty = ctx.spv_ty(lhs.ty);
-            let id = if lhs.ty == ctx.f32_id {
+            let id = if lhs.ty == ctx.f32_id || lhs.ty == ctx.f64_id {
                 ctx.spv.op_fdiv(ty, lhs.id, rhs.id)
             } else if lhs.ty == ctx.i32_id {
                 ctx.spv.op_sdiv(ty, lhs.id, rhs.id)
@@ -1580,7 +1670,7 @@ fn lower_binary(ctx: &mut LowerCtx<'_>, op: IrBinOp, lhs: Val, rhs: Val) -> Resu
         IrBinOp::Rem => {
             let (lhs, rhs) = unify(ctx, lhs, rhs);
             let ty = ctx.spv_ty(lhs.ty);
-            let id = if lhs.ty == ctx.f32_id {
+            let id = if lhs.ty == ctx.f32_id || lhs.ty == ctx.f64_id {
                 ctx.spv.op_frem(ty, lhs.id, rhs.id)
             } else if lhs.ty == ctx.i32_id {
                 // Vulkan without maintenance8 leaves negative OpSRem operands
@@ -1610,7 +1700,7 @@ fn lower_binary(ctx: &mut LowerCtx<'_>, op: IrBinOp, lhs: Val, rhs: Val) -> Resu
         IrBinOp::Lt | IrBinOp::Le | IrBinOp::Gt | IrBinOp::Ge | IrBinOp::Eq | IrBinOp::Ne => {
             let (lhs, rhs) = unify(ctx, lhs, rhs);
             let bool_ty = ctx.t_bool;
-            let id = if lhs.ty == ctx.f32_id {
+            let id = if lhs.ty == ctx.f32_id || lhs.ty == ctx.f64_id {
                 match op {
                     IrBinOp::Lt => ctx.spv.op_ford_lt(bool_ty, lhs.id, rhs.id),
                     IrBinOp::Le => ctx.spv.op_ford_le(bool_ty, lhs.id, rhs.id),
@@ -1723,12 +1813,14 @@ fn lower_builtin(ctx: &mut LowerCtx<'_>, func: BuiltinFn, args: &[IrExpr]) -> Re
             let v = lower_expr(ctx, &args[0])?;
             let id = if v.ty == ctx.f32_id {
                 f32_to_i32(ctx, v.id)
+            } else if v.ty == ctx.f64_id {
+                f64_to_i32(ctx, v.id)
             } else if v.ty == ctx.u32_id {
                 ctx.spv.op_bitcast(ctx.t_i32, v.id)
             } else if v.ty == ctx.i32_id {
                 v.id
             } else {
-                return Err("ZSL: i32() takes an f32, u32 or i32 value".into());
+                return Err("ZSL: i32() takes an f32, f64, u32 or i32 value".into());
             };
             Ok(Val {
                 id,
@@ -1759,6 +1851,32 @@ fn lower_builtin(ctx: &mut LowerCtx<'_>, func: BuiltinFn, args: &[IrExpr]) -> Re
             let id = coerce(ctx, v, ctx.f32_id);
             Ok(Val { id, ty: ctx.f32_id })
         }
+        BuiltinFn::F64 => {
+            if args.len() != 1 {
+                return Err("ZSL: f64() takes 1 arg".into());
+            }
+            let v = lower_expr(ctx, &args[0])?;
+            let id = coerce(ctx, v, ctx.f64_id);
+            Ok(Val { id, ty: ctx.f64_id })
+        }
+        BuiltinFn::Fma => {
+            if args.len() != 3 {
+                return Err("ZSL: fma(a, b, c) takes 3 args".into());
+            }
+            let a = lower_expr(ctx, &args[0])?;
+            let b = lower_expr(ctx, &args[1])?;
+            let c = lower_expr(ctx, &args[2])?;
+            let ty = a.ty;
+            if ![ctx.f32_id, ctx.f64_id].contains(&ty) || b.ty != ty || c.ty != ty {
+                return Err("ZSL: fma() takes three f32 values or three f64 values".into());
+            }
+            let t = ctx.spv_ty(ty);
+            let glsl = ctx.glsl_ext;
+            let id = ctx
+                .spv
+                .op_ext_inst(t, glsl, glsl_op::FMA, &[a.id, b.id, c.id]);
+            Ok(Val { id, ty })
+        }
         BuiltinFn::Dot | BuiltinFn::Extend | BuiltinFn::Step | BuiltinFn::Smoothstep => {
             Err("ZSL: vector/graphics expression not supported in compute shaders".to_string())
         }
@@ -1767,8 +1885,8 @@ fn lower_builtin(ctx: &mut LowerCtx<'_>, func: BuiltinFn, args: &[IrExpr]) -> Re
                 return Err(format!("ZSL: {name}() takes 1 arg"));
             }
             let value = lower_expr(ctx, &args[0])?;
-            if value.ty != ctx.f32_id {
-                return Err(format!("ZSL: {name}() requires f32"));
+            if value.ty != ctx.f32_id && value.ty != ctx.f64_id {
+                return Err(format!("ZSL: {name}() requires f32 or f64"));
             }
             let id = match func {
                 BuiltinFn::IsNan => ctx.spv.op_is_nan(ctx.t_bool, value.id),
@@ -1793,8 +1911,8 @@ fn lower_builtin(ctx: &mut LowerCtx<'_>, func: BuiltinFn, args: &[IrExpr]) -> Re
             let v = lower_expr(ctx, &args[0])?;
             let glsl = ctx.glsl_ext;
             let abs = func == BuiltinFn::Abs;
-            let id = if v.ty == ctx.f32_id {
-                let t = ctx.t_f32;
+            let id = if v.ty == ctx.f32_id || v.ty == ctx.f64_id {
+                let t = ctx.spv_ty(v.ty);
                 let op = if abs { glsl_op::F_ABS } else { glsl_op::F_SIGN };
                 ctx.spv.op_ext_inst(t, glsl, op, &[v.id])
             } else if v.ty == ctx.i32_id {
@@ -1837,6 +1955,10 @@ fn lower_builtin(ctx: &mut LowerCtx<'_>, func: BuiltinFn, args: &[IrExpr]) -> Re
                 return Err(format!("ZSL: {name}() takes 1 arg"));
             }
             let v = lower_expr(ctx, &args[0])?;
+            if v.ty == ctx.f64_id {
+                let id = lower_f64_unary(ctx, func, v.id)?;
+                return Ok(Val { id, ty: ctx.f64_id });
+            }
             if v.ty != ctx.f32_id {
                 return Err(format!("ZSL: {name}() requires f32"));
             }
@@ -1871,7 +1993,7 @@ fn lower_builtin(ctx: &mut LowerCtx<'_>, func: BuiltinFn, args: &[IrExpr]) -> Re
             let b = lower_expr(ctx, &args[1])?;
             let (a, b) = unify(ctx, a, b);
             let min = func == BuiltinFn::Min;
-            let opcode = if a.ty == ctx.f32_id {
+            let opcode = if a.ty == ctx.f32_id || a.ty == ctx.f64_id {
                 if min { glsl_op::F_MIN } else { glsl_op::F_MAX }
             } else if a.ty == ctx.i32_id {
                 if min { glsl_op::S_MIN } else { glsl_op::S_MAX }
@@ -1891,6 +2013,13 @@ fn lower_builtin(ctx: &mut LowerCtx<'_>, func: BuiltinFn, args: &[IrExpr]) -> Re
             }
             let a = lower_expr(ctx, &args[0])?;
             let b = lower_expr(ctx, &args[1])?;
+            if a.ty == ctx.f64_id && b.ty == ctx.f64_id {
+                if func == BuiltinFn::Atan2 {
+                    return Err(unsupported_f64(name));
+                }
+                let id = f64_math::pow(ctx, a, b);
+                return Ok(Val { id, ty: ctx.f64_id });
+            }
             if a.ty != ctx.f32_id {
                 return Err(format!("ZSL: {name}() requires f32"));
             }
@@ -1916,14 +2045,16 @@ fn lower_builtin(ctx: &mut LowerCtx<'_>, func: BuiltinFn, args: &[IrExpr]) -> Re
             let x = lower_expr(ctx, &args[0])?;
             let lo = lower_expr(ctx, &args[1])?;
             let hi = lower_expr(ctx, &args[2])?;
-            let ty = if [x.ty, lo.ty, hi.ty].contains(&ctx.f32_id) {
+            let ty = if [x.ty, lo.ty, hi.ty].contains(&ctx.f64_id) {
+                ctx.f64_id
+            } else if [x.ty, lo.ty, hi.ty].contains(&ctx.f32_id) {
                 ctx.f32_id
             } else if [x.ty, lo.ty, hi.ty].contains(&ctx.i32_id) {
                 ctx.i32_id
             } else {
                 ctx.u32_id
             };
-            let opcode = if ty == ctx.f32_id {
+            let opcode = if ty == ctx.f32_id || ty == ctx.f64_id {
                 glsl_op::F_CLAMP
             } else if ty == ctx.i32_id {
                 glsl_op::S_CLAMP
@@ -1931,8 +2062,8 @@ fn lower_builtin(ctx: &mut LowerCtx<'_>, func: BuiltinFn, args: &[IrExpr]) -> Re
                 glsl_op::U_CLAMP
             };
             for v in [&x, &lo, &hi] {
-                if ![ctx.f32_id, ctx.i32_id, ctx.u32_id].contains(&v.ty) {
-                    return Err("ZSL: clamp() requires f32, i32 or u32 args".into());
+                if ![ctx.f32_id, ctx.f64_id, ctx.i32_id, ctx.u32_id].contains(&v.ty) {
+                    return Err("ZSL: clamp() requires f32, f64, i32 or u32 args".into());
                 }
             }
             let ids = [x, lo, hi].map(|v| coerce(ctx, v, ty));
@@ -1948,6 +2079,12 @@ fn lower_builtin(ctx: &mut LowerCtx<'_>, func: BuiltinFn, args: &[IrExpr]) -> Re
             let a = lower_expr(ctx, &args[0])?;
             let b = lower_expr(ctx, &args[1])?;
             let t = lower_expr(ctx, &args[2])?;
+            if a.ty == ctx.f64_id && b.ty == ctx.f64_id && t.ty == ctx.f64_id {
+                let span = ctx.spv.op_fsub(ctx.t_f64, b.id, a.id);
+                let step = ctx.spv.op_fmul(ctx.t_f64, t.id, span);
+                let id = ctx.spv.op_fadd(ctx.t_f64, a.id, step);
+                return Ok(Val { id, ty: ctx.f64_id });
+            }
             if a.ty != ctx.f32_id || b.ty != ctx.f32_id || t.ty != ctx.f32_id {
                 return Err("ZSL: mix() requires f32 args".into());
             }
@@ -2665,6 +2802,7 @@ fn store_shared_value(ctx: &mut LowerCtx<'_>, sv: SharedVar, rhs: Val) -> Result
         }
         Some(StorageElem::I32) => coerce(ctx, rhs, ctx.i32_id),
         Some(StorageElem::U32) => coerce(ctx, rhs, ctx.u32_id),
+        Some(StorageElem::F64) => coerce(ctx, rhs, ctx.f64_id),
         _ => coerce(ctx, rhs, ctx.f32_id),
     })
 }
@@ -2705,6 +2843,38 @@ fn bf16_bits(ctx: &mut LowerCtx<'_>, value: Id) -> Id {
 }
 
 /// `u32` word holding half element `idx`, and its bit offset (0 or 16).
+/// The two u32 words of f64 element `idx`: word `2 * idx` is the low half.
+fn f64_words(ctx: &mut LowerCtx<'_>, table: SsboTable, buf_idx: Id, idx: Id) -> (Id, Id) {
+    let c0 = ctx.const_0_u32;
+    let c1 = ctx.spv.constant_u32(ctx.t_u32, 1);
+    let lo_idx = ctx.spv.op_shift_left_logical(ctx.t_u32, idx, c1);
+    let hi_idx = ctx.spv.op_bitwise_or(ctx.t_u32, lo_idx, c1);
+    let lo = ctx
+        .spv
+        .op_access_chain(table.t_ptr_elem, table.var, &[buf_idx, c0, lo_idx]);
+    let hi = ctx
+        .spv
+        .op_access_chain(table.t_ptr_elem, table.var, &[buf_idx, c0, hi_idx]);
+    (lo, hi)
+}
+
+fn load_f64(ctx: &mut LowerCtx<'_>, table: SsboTable, buf_idx: Id, idx: Id) -> Id {
+    let (lo, hi) = f64_words(ctx, table, buf_idx, idx);
+    let lo = ctx.spv.op_load(ctx.t_u32, lo);
+    let hi = ctx.spv.op_load(ctx.t_u32, hi);
+    let pair = ctx.spv.op_composite_construct(ctx.t_uvec2, &[lo, hi]);
+    ctx.spv.op_bitcast(ctx.t_f64, pair)
+}
+
+fn store_f64(ctx: &mut LowerCtx<'_>, table: SsboTable, buf_idx: Id, idx: Id, value: Id) {
+    let (lo_ptr, hi_ptr) = f64_words(ctx, table, buf_idx, idx);
+    let pair = ctx.spv.op_bitcast(ctx.t_uvec2, value);
+    let lo = ctx.spv.op_composite_extract(ctx.t_u32, pair, &[0]);
+    let hi = ctx.spv.op_composite_extract(ctx.t_u32, pair, &[1]);
+    ctx.spv.op_store(lo_ptr, lo);
+    ctx.spv.op_store(hi_ptr, hi);
+}
+
 fn half_word(ctx: &mut LowerCtx<'_>, table: SsboTable, buf_idx: Id, idx: Id) -> (Id, Id) {
     let t_u32 = ctx.t_u32;
     let c1 = ctx.spv.constant_u32(t_u32, 1);
@@ -3020,7 +3190,30 @@ fn coerce(ctx: &mut LowerCtx<'_>, val: Val, target: TypeId) -> Id {
     if val.ty == target {
         return val.id;
     }
-    if val.ty == ctx.u32_id && target == ctx.f32_id {
+    if target == ctx.f64_id {
+        let t_f64 = ctx.t_f64;
+        if val.ty == ctx.f32_id {
+            ctx.spv.op_convert_f_to_f(t_f64, val.id)
+        } else if val.ty == ctx.i32_id {
+            ctx.spv.op_convert_s_to_f(t_f64, val.id)
+        } else if val.ty == ctx.u32_id || val.ty == ctx.u64_id {
+            ctx.spv.op_convert_u_to_f(t_f64, val.id)
+        } else {
+            val.id
+        }
+    } else if val.ty == ctx.f64_id {
+        if target == ctx.f32_id {
+            ctx.spv.op_convert_f_to_f(ctx.t_f32, val.id)
+        } else if target == ctx.i32_id {
+            ctx.spv.op_convert_f_to_s(ctx.t_i32, val.id)
+        } else if target == ctx.u32_id {
+            ctx.spv.op_convert_f_to_u(ctx.t_u32, val.id)
+        } else if target == ctx.u64_id {
+            ctx.spv.op_convert_f_to_u(ctx.t_u64, val.id)
+        } else {
+            val.id
+        }
+    } else if val.ty == ctx.u32_id && target == ctx.f32_id {
         let f32_ty = ctx.t_f32;
         ctx.spv.op_convert_u_to_f(f32_ty, val.id)
     } else if val.ty == ctx.f32_id && target == ctx.u32_id {
@@ -3051,7 +3244,9 @@ fn unify(ctx: &mut LowerCtx<'_>, lhs: Val, rhs: Val) -> (Val, Val) {
     if lhs.ty == rhs.ty {
         return (lhs, rhs);
     }
-    let target = if lhs.ty == ctx.f32_id || rhs.ty == ctx.f32_id {
+    let target = if lhs.ty == ctx.f64_id || rhs.ty == ctx.f64_id {
+        ctx.f64_id
+    } else if lhs.ty == ctx.f32_id || rhs.ty == ctx.f32_id {
         ctx.f32_id
     } else if lhs.ty == ctx.u64_id || rhs.ty == ctx.u64_id {
         ctx.u64_id
@@ -3081,7 +3276,7 @@ fn binary_arith(
 ) -> Result<Val, String> {
     let (lhs, rhs) = unify(ctx, lhs, rhs);
     let ty = ctx.spv_ty(lhs.ty);
-    let id = if lhs.ty == ctx.f32_id {
+    let id = if lhs.ty == ctx.f32_id || lhs.ty == ctx.f64_id {
         float_op(ctx.spv, ty, lhs.id, rhs.id)
     } else {
         int_op(ctx.spv, ty, lhs.id, rhs.id)

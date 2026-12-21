@@ -473,6 +473,7 @@ fn emit_expr(ctx: &Ctx<'_>, expr: &IrExpr) -> Result<String, Diagnostic> {
         IrExpr::LitU32(v) => format!("{v}u"),
         IrExpr::LitU64(_) => return Err(u64_graphics_unsupported()),
         IrExpr::LitF32(v) => super::compute::msl_float(*v),
+        IrExpr::LitF64(_) => return Err(super::compute::f64_unsupported()),
         IrExpr::Local(n) => n.clone(),
         IrExpr::Input(n) if ctx.builtins.contains(n.as_str()) => n.clone(),
         IrExpr::Input(n) => format!("in.{n}"),
@@ -544,6 +545,8 @@ fn emit_expr(ctx: &Ctx<'_>, expr: &IrExpr) -> Result<String, Diagnostic> {
                 | BuiltinFn::FragGet
                 | BuiltinFn::FragSet => return Err(super::compute::frag_unsupported(func.name())),
                 BuiltinFn::F32 => format!("float({})", a[0]),
+                BuiltinFn::F64 => return Err(super::compute::f64_unsupported()),
+                BuiltinFn::Fma => return Err(super::compute::f64_unsupported()),
                 BuiltinFn::RoundEven => format!("rint({})", a[0]),
                 BuiltinFn::FastExp => format!("fast::exp({})", a[0]),
                 _ => format!("{}({})", func.name(), a.join(", ")),

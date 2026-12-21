@@ -14,12 +14,14 @@ pub struct BindingInfo {
 
 /// Binding numbers match `zengpu-vulkan` by convention, with no shared crate constant.
 ///
-/// `f16` and `bf16` buffers are read through the u32 table, two halves per word.
+/// `f16` and `bf16` buffers are read through the u32 table, two halves per word. `f64` buffers
+/// use it too, two words per element, so they need no table of their own.
 pub fn ssbo_binding_for(elem: TypeId, types: &mut TypeArena) -> u32 {
     if elem == types.f32_id() {
         0
     } else if elem == types.u32_id()
         || elem == types.f16_id()
+        || elem == types.f64_id()
         || elem == types.bf16_id()
         || elem == types.intern(i8_type())
         || elem == types.intern(u8_type())

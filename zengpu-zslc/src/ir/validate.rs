@@ -76,6 +76,7 @@ fn check_expr(
         IrExpr::LitU32(_)
         | IrExpr::LitU64(_)
         | IrExpr::LitF32(_)
+        | IrExpr::LitF64(_)
         | IrExpr::Local(_)
         | IrExpr::ScalarParam(_)
         | IrExpr::GlobalId(_)

@@ -20,6 +20,7 @@ pub struct ComputeTypeCtx {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StorageElem {
     F32,
+    F64,
     F16,
     Bf16,
     I8,
@@ -38,7 +39,7 @@ pub fn storage_byte_size(arena: &TypeArena, elem: TypeId) -> Option<u32> {
         StorageElem::F16 | StorageElem::Bf16 => 2,
         StorageElem::I8 | StorageElem::U8 => 1,
         StorageElem::F32 | StorageElem::I32 | StorageElem::U32 => 4,
-        StorageElem::U64 => 8,
+        StorageElem::U64 | StorageElem::F64 => 8,
     })
 }
 
@@ -47,6 +48,9 @@ pub fn storage_elem(arena: &TypeArena, elem: TypeId) -> Option<StorageElem> {
         Type::Float {
             format: FloatFormat::F32,
         } => StorageElem::F32,
+        Type::Float {
+            format: FloatFormat::F64,
+        } => StorageElem::F64,
         Type::Float {
             format: FloatFormat::F16,
         } => StorageElem::F16,
@@ -154,11 +158,13 @@ pub fn type_of_compute_expr(expr: &IrExpr, ctx: &ComputeTypeCtx, arena: &mut Typ
     let u64_id = arena.u64_id();
     let i32_id = arena.i32_id();
     let f32_id = arena.f32_id();
+    let f64_id = arena.f64_id();
     let bool_id = arena.bool_id();
     match expr {
         IrExpr::LitU32(_) => u32_id,
         IrExpr::LitU64(_) => u64_id,
         IrExpr::LitF32(_) => f32_id,
+        IrExpr::LitF64(_) => f64_id,
         IrExpr::Local(n) => ctx.locals.get(n).copied().unwrap_or(u32_id),
         IrExpr::ScalarParam(n) => ctx.scalars.get(n).copied().unwrap_or(f32_id),
         IrExpr::GlobalId(_) => u32_id,
@@ -185,6 +191,7 @@ pub fn type_of_compute_expr(expr: &IrExpr, ctx: &ComputeTypeCtx, arena: &mut Typ
         IrExpr::Builtin { func, args } => match func {
             BuiltinFn::I32 => i32_id,
             BuiltinFn::U64 => u64_id,
+            BuiltinFn::F64 => f64_id,
             BuiltinFn::F16Round => f32_id,
             BuiltinFn::Select => args
                 .get(1)
@@ -246,7 +253,9 @@ pub fn type_of_compute_expr(expr: &IrExpr, ctx: &ComputeTypeCtx, arena: &mut Typ
                     .iter()
                     .map(|a| type_of_compute_expr(a, ctx, arena))
                     .collect();
-                if tys.is_empty() || tys.contains(&f32_id) {
+                if tys.contains(&f64_id) {
+                    f64_id
+                } else if tys.is_empty() || tys.contains(&f32_id) {
                     f32_id
                 } else if tys.contains(&u64_id) {
                     u64_id
@@ -283,6 +292,31 @@ pub fn type_of_compute_expr(expr: &IrExpr, ctx: &ComputeTypeCtx, arena: &mut Typ
                 .first()
                 .map(|a| type_of_compute_expr(a, ctx, arena))
                 .unwrap_or(f32_id),
+            BuiltinFn::Exp
+            | BuiltinFn::FastExp
+            | BuiltinFn::RoundEven
+            | BuiltinFn::Tanh
+            | BuiltinFn::Sin
+            | BuiltinFn::Cos
+            | BuiltinFn::Tan
+            | BuiltinFn::Asin
+            | BuiltinFn::Acos
+            | BuiltinFn::Atan
+            | BuiltinFn::Atan2
+            | BuiltinFn::Log
+            | BuiltinFn::Sqrt
+            | BuiltinFn::Rsqrt
+            | BuiltinFn::Floor
+            | BuiltinFn::Ceil
+            | BuiltinFn::Fract
+            | BuiltinFn::Pow
+            | BuiltinFn::Mix
+            | BuiltinFn::Fma => {
+                let is_f64 = args
+                    .first()
+                    .is_some_and(|a| type_of_compute_expr(a, ctx, arena) == f64_id);
+                if is_f64 { f64_id } else { f32_id }
+            }
             _ => f32_id,
         },
         IrExpr::Neg(e) => type_of_compute_expr(e, ctx, arena),
@@ -299,7 +333,9 @@ pub fn type_of_compute_expr(expr: &IrExpr, ctx: &ComputeTypeCtx, arena: &mut Typ
             _ => {
                 let l = type_of_compute_expr(lhs, ctx, arena);
                 let r = type_of_compute_expr(rhs, ctx, arena);
-                if l == f32_id || r == f32_id {
+                if l == f64_id || r == f64_id {
+                    f64_id
+                } else if l == f32_id || r == f32_id {
                     f32_id
                 } else if l == u64_id || r == u64_id {
                     u64_id
@@ -345,7 +381,7 @@ pub fn type_of_graphics_expr(
     match expr {
         IrExpr::LitU32(_) => u32_id,
         IrExpr::LitU64(_) => u64_id,
-        IrExpr::LitF32(_) => f32_id,
+        IrExpr::LitF32(_) | IrExpr::LitF64(_) => f32_id,
         IrExpr::Local(n) => ctx.locals.get(n).copied().unwrap_or(f32_id),
         IrExpr::ScalarParam(n) => ctx.scalars.get(n).copied().unwrap_or(f32_id),
         IrExpr::Input(n) => ctx.inputs.get(n).copied().unwrap_or(f32_id),

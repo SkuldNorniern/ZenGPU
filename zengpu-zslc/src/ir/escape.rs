@@ -311,6 +311,7 @@ fn expr(e: &mut IrExpr, map: &HashMap<String, String>) {
         IrExpr::LitU32(_)
         | IrExpr::LitU64(_)
         | IrExpr::LitF32(_)
+        | IrExpr::LitF64(_)
         | IrExpr::GlobalId(_)
         | IrExpr::LocalId(_)
         | IrExpr::GroupId(_) => {}

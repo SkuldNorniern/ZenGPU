@@ -18,6 +18,7 @@ fn expr_is_uniform(expr: &IrExpr, scope: &Scope<'_>) -> bool {
         IrExpr::LitU32(_)
         | IrExpr::LitU64(_)
         | IrExpr::LitF32(_)
+        | IrExpr::LitF64(_)
         | IrExpr::ScalarParam(_)
         | IrExpr::GroupId(_)
         | IrExpr::Input(_) => true,
@@ -111,6 +112,7 @@ fn expr_contains_subgroup_collective(expr: &IrExpr) -> bool {
         IrExpr::LitU32(_)
         | IrExpr::LitU64(_)
         | IrExpr::LitF32(_)
+        | IrExpr::LitF64(_)
         | IrExpr::Local(_)
         | IrExpr::ScalarParam(_)
         | IrExpr::GlobalId(_)

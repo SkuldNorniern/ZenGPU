@@ -35,8 +35,19 @@ impl<'a> Parser<'a> {
     ) -> Result<IrExpr, ParseError> {
         let tc = ctx.type_ctx();
         let u64_id = self.types.u64_id();
+        let f64_id = self.types.f64_id();
         let lhs_ty = type_of_compute_expr(&lhs, &tc, &mut self.types);
         let rhs_ty = type_of_compute_expr(&rhs, &tc, &mut self.types);
+        if lhs_ty == f64_id || rhs_ty == f64_id {
+            if lhs_ty != rhs_ty {
+                return self
+                    .err("f64 operands must both be f64: write `1.0f64` or convert with `f64(x)`");
+            }
+            if matches!(op, IrBinOp::BitAnd | IrBinOp::BitOr | IrBinOp::BitXor) {
+                return self.err("`&`, `|` and `^` take integer operands, not f64");
+            }
+            return Ok(bin(op, lhs, rhs));
+        }
         if lhs_ty != u64_id && rhs_ty != u64_id {
             return Ok(bin(op, lhs, rhs));
         }
@@ -138,6 +149,14 @@ impl<'a> Parser<'a> {
             };
             self.pos += 1;
             let rhs = self.parse_add(ctx)?;
+            let f64_id = self.types.f64_id();
+            let tc = ctx.type_ctx();
+            if [&lhs, &rhs]
+                .iter()
+                .any(|e| type_of_compute_expr(e, &tc, &mut self.types) == f64_id)
+            {
+                return self.err("`<<` and `>>` take integer operands, not f64");
+            }
             lhs = bin(op, lhs, rhs);
         }
         Ok(lhs)
@@ -217,6 +236,11 @@ impl<'a> Parser<'a> {
                 let v = *v as f32;
                 self.pos += 1;
                 Ok(IrExpr::LitF32(v))
+            }
+            Some(Tok::F64(v)) => {
+                let v = *v;
+                self.pos += 1;
+                Ok(IrExpr::LitF64(v))
             }
             Some(Tok::LParen) => {
                 self.pos += 1;
@@ -531,8 +555,11 @@ impl<'a> Parser<'a> {
         if matches!(func, BuiltinFn::U32 | BuiltinFn::U64) && args.len() != 1 {
             return self.err(format!("{}() takes 1 arg", func.name()));
         }
-        if func == BuiltinFn::F32 && args.len() != 1 {
-            return self.err("f32() takes 1 arg");
+        if matches!(func, BuiltinFn::F32 | BuiltinFn::F64) && args.len() != 1 {
+            return self.err(format!("{}() takes 1 arg", func.name()));
+        }
+        if func == BuiltinFn::Fma && args.len() != 3 {
+            return self.err("fma(a, b, c) takes 3 args");
         }
         if func == BuiltinFn::MulAddF32 && args.len() != 3 {
             return self.err("mul_add_f32(a, b, acc) takes 3 args");
@@ -593,9 +620,10 @@ impl<'a> Parser<'a> {
                 self.types.u32_id(),
                 self.types.i32_id(),
                 self.types.u64_id(),
+                self.types.f64_id(),
             ];
             if !ok.contains(&arg) {
-                return self.err("u64(x) takes a u32, i32 or u64 value");
+                return self.err("u64(x) takes a u32, i32, u64 or f64 value");
             }
         }
         if func == BuiltinFn::I32 {
@@ -603,13 +631,15 @@ impl<'a> Parser<'a> {
             let arg = type_of_compute_expr(&args[0], &tc, &mut self.types);
             let ok = [
                 self.types.f32_id(),
+                self.types.f64_id(),
                 self.types.u32_id(),
                 self.types.i32_id(),
             ];
             if !ok.contains(&arg) {
-                return self.err("i32(x) takes an f32, u32 or i32 value");
+                return self.err("i32(x) takes an f32, f64, u32 or i32 value");
             }
         }
+        self.check_f64_call(ctx, func, &args)?;
         if func == BuiltinFn::Select {
             let tc = ctx.type_ctx();
             let cond = type_of_compute_expr(&args[0], &tc, &mut self.types);
@@ -664,5 +694,91 @@ impl<'a> Parser<'a> {
             return self.err(format!("{}(value) takes 1 arg", func.name()));
         }
         Ok(IrExpr::Builtin { func, args })
+    }
+
+    /// `f64` never mixes with another float type inside one call, and the calls that have no f64
+    /// lowering say so here instead of in a backend.
+    fn check_f64_call(
+        &mut self,
+        ctx: &Ctx,
+        func: BuiltinFn,
+        args: &[IrExpr],
+    ) -> Result<(), ParseError> {
+        let tc = ctx.type_ctx();
+        let f64_id = self.types.f64_id();
+        let f32_id = self.types.f32_id();
+        let tys: Vec<TypeId> = args
+            .iter()
+            .map(|a| type_of_compute_expr(a, &tc, &mut self.types))
+            .collect();
+        let any_f64 = tys.contains(&f64_id);
+        if func == BuiltinFn::F64 {
+            let ok = [
+                f32_id,
+                f64_id,
+                self.types.u32_id(),
+                self.types.i32_id(),
+                self.types.u64_id(),
+            ];
+            if !ok.contains(&tys[0]) {
+                return self.err("f64(x) takes an f32, f64, u32, i32 or u64 value");
+            }
+            return Ok(());
+        }
+        if func == BuiltinFn::Fma
+            && !tys
+                .iter()
+                .all(|t| *t == tys[0] && [f32_id, f64_id].contains(t))
+        {
+            return self.err("fma(a, b, c) takes three f32 values or three f64 values");
+        }
+        if !any_f64 {
+            return Ok(());
+        }
+        let same_float = matches!(
+            func,
+            BuiltinFn::Abs
+                | BuiltinFn::Sign
+                | BuiltinFn::Min
+                | BuiltinFn::Max
+                | BuiltinFn::Clamp
+                | BuiltinFn::Mix
+                | BuiltinFn::Pow
+                | BuiltinFn::Atan2
+                | BuiltinFn::Select
+        );
+        if same_float
+            && !tys
+                .iter()
+                .all(|t| *t == f64_id || (func == BuiltinFn::Select && *t == self.types.bool_id()))
+        {
+            return self.err(format!(
+                "{}() cannot mix f64 with another type: convert with `f64(x)`",
+                func.name()
+            ));
+        }
+        let unsupported = matches!(
+            func,
+            BuiltinFn::FastExp
+                | BuiltinFn::F16Round
+                | BuiltinFn::MulAddF32
+                | BuiltinFn::SubgroupBroadcast
+                | BuiltinFn::SubgroupShuffle
+                | BuiltinFn::SubgroupShuffleXor
+                | BuiltinFn::SubgroupShuffleUp
+                | BuiltinFn::SubgroupShuffleDown
+                | BuiltinFn::SubgroupReduceAdd
+                | BuiltinFn::SubgroupReduceMin
+                | BuiltinFn::SubgroupReduceMax
+                | BuiltinFn::SubgroupScanInclusiveAdd
+                | BuiltinFn::SubgroupScanExclusiveAdd
+                | BuiltinFn::WorkgroupReduceAdd
+                | BuiltinFn::WorkgroupReduceMin
+                | BuiltinFn::WorkgroupReduceMax
+        );
+        if unsupported {
+            return self.err(format!("{}() does not take f64 values", func.name()));
+        }
+        Ok(())
     }
 }

@@ -7,6 +7,8 @@ pub(super) fn builtin_from_name(name: &str) -> Option<BuiltinFn> {
         "i32" => BuiltinFn::I32,
         "f16_round" => BuiltinFn::F16Round,
         "f32" => BuiltinFn::F32,
+        "f64" => BuiltinFn::F64,
+        "fma" => BuiltinFn::Fma,
         "abs" => BuiltinFn::Abs,
         "sign" => BuiltinFn::Sign,
         "exp" => BuiltinFn::Exp,
@@ -94,6 +96,9 @@ pub(super) fn buffer_elem_name(elem: TypeId, arena: &TypeArena) -> &'static str 
         Type::Float {
             format: FloatFormat::F32,
         } => "f32",
+        Type::Float {
+            format: FloatFormat::F64,
+        } => "f64",
         Type::Int {
             width: IntWidth::W32,
             signedness: Signedness::Unsigned,

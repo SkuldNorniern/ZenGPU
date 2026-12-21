@@ -31,6 +31,7 @@ pub(super) fn rename_expr(expr: &IrExpr, map: &HashMap<String, String>) -> IrExp
         IrExpr::LitU32(v) => IrExpr::LitU32(*v),
         IrExpr::LitU64(v) => IrExpr::LitU64(*v),
         IrExpr::LitF32(v) => IrExpr::LitF32(*v),
+        IrExpr::LitF64(v) => IrExpr::LitF64(*v),
         IrExpr::Local(name) => IrExpr::Local(renamed(name)),
         IrExpr::ScalarParam(name) => IrExpr::ScalarParam(name.clone()),
         IrExpr::BufferLoad { buf, index } => IrExpr::BufferLoad {
@@ -218,6 +219,7 @@ pub(super) fn resolve_construct_types_expr(expr: &IrExpr, types: &mut TypeArena)
         IrExpr::LitU32(v) => IrExpr::LitU32(*v),
         IrExpr::LitU64(v) => IrExpr::LitU64(*v),
         IrExpr::LitF32(v) => IrExpr::LitF32(*v),
+        IrExpr::LitF64(v) => IrExpr::LitF64(*v),
         IrExpr::Local(name) => IrExpr::Local(name.clone()),
         IrExpr::ScalarParam(name) => IrExpr::ScalarParam(name.clone()),
         IrExpr::BufferLoad { buf, index } => IrExpr::BufferLoad {

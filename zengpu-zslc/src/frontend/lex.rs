@@ -17,6 +17,8 @@ pub enum Tok {
     U64(u64),
     /// Float literal value (narrowed to `f32` later).
     Float(f64),
+    /// Float literal with the `f64` suffix.
+    F64(f64),
 
     Plus,
     Minus,
@@ -234,6 +236,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, LexError> {
             }
             let num_end = i;
             let mut wide = false;
+            let mut double = false;
             if i < n && (bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
                 let suffix_start = i;
                 i += 1;
@@ -244,13 +247,15 @@ pub fn lex(src: &str) -> Result<Vec<Token>, LexError> {
                     is_float = true;
                 }
                 wide = &src[suffix_start..i] == "u64";
+                double = &src[suffix_start..i] == "f64";
             }
             let text = &src[start..num_end];
             let tok = if is_float {
-                Tok::Float(text.parse::<f64>().map_err(|_| LexError {
+                let v = text.parse::<f64>().map_err(|_| LexError {
                     msg: format!("invalid float literal `{text}`"),
                     at: start,
-                })?)
+                })?;
+                if double { Tok::F64(v) } else { Tok::Float(v) }
             } else {
                 let v = text.parse::<u64>().map_err(|_| LexError {
                     msg: format!("invalid integer literal `{text}`"),
@@ -365,6 +370,13 @@ mod tests {
         assert_eq!(kinds("0xFFFF_FFFF_FFFF_FFFFu64"), vec![Tok::U64(u64::MAX)]);
         assert!(lex("18446744073709551616u64").is_err());
         assert!(lex("0x1_0000_0000_0000_0000u64").is_err());
+    }
+
+    #[test]
+    fn f64_literals_take_the_double_suffix() {
+        assert_eq!(kinds("1.5f64"), vec![Tok::F64(1.5)]);
+        assert_eq!(kinds("2f64"), vec![Tok::F64(2.0)]);
+        assert_eq!(kinds("1e-300f64"), vec![Tok::F64(1e-300)]);
     }
 
     #[test]
