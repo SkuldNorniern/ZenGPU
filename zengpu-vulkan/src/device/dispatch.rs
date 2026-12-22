@@ -815,6 +815,7 @@ impl VulkanDevice {
         ops: &[ComputeOp<'_>],
         waits: &[QueueTicket],
     ) -> Result<(Submission, QueueTicket)> {
+        self.flush_queued_writes()?;
         self.reap_orphans();
         if ops.is_empty() && lane == Lane::Main && waits.is_empty() {
             return Ok((
@@ -1124,6 +1125,7 @@ impl VulkanDevice {
         cycle_id: u64,
         ops: &[DispatchOp<'_>],
     ) -> Result<Submission> {
+        self.flush_queued_writes()?;
         self.reap_orphans();
         if ops.is_empty() {
             return Ok(Box::new(zengpu_hal::CompletedSubmission::new(cycle_id)));

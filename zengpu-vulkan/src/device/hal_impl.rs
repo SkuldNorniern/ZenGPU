@@ -1099,6 +1099,7 @@ impl GpuDevice for VulkanDevice {
         if ops.is_empty() {
             return Ok(());
         }
+        self.flush_queued_writes()?;
 
         let buffers = self.buffers.lock().unwrap();
         let textures = self.textures.lock().unwrap();
