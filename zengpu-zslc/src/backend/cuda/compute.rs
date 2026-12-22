@@ -377,13 +377,16 @@ template <typename T, typename Op> __device__ __forceinline__ T zsl_wg_reduce(fl
         block_size,
         local_size,
         frag_elements: Cell::new(false),
+        acc_positions: RefCell::new(Vec::new()),
     };
     let body_start = s.len();
     for st in &e.body {
         emit_stmt(&mut s, &ctx, st, 1)?;
     }
     if ctx.frag_elements.get() {
-        s.insert_str(body_start, &frag::element_prologue(local_size, block_size));
+        let mut prologue = frag::element_prologue(local_size, block_size);
+        prologue.push_str(&frag::acc_position_prologue(&ctx.acc_positions.borrow()));
+        s.insert_str(body_start, &prologue);
     }
 
     s.push_str("}\n");
@@ -414,6 +417,9 @@ struct Ctx<'a> {
     local_size: [u32; 3],
     /// A fragment element builtin was emitted: the kernel needs their scratch.
     frag_elements: Cell<bool>,
+    /// Accumulator fragment types read by `frag_row`/`frag_col`. Their positions are found once,
+    /// at kernel start.
+    acc_positions: RefCell<Vec<&'static str>>,
 }
 
 fn is_i32(ctx: &Ctx<'_>, expr: &IrExpr) -> bool {

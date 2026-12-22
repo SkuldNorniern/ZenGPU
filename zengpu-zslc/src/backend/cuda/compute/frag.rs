@@ -247,6 +247,37 @@ pub(super) fn element_prologue(local_size: [u32; 3], block_size: u32) -> String 
     )
 }
 
+/// Each accumulator type's element positions, `row << 16 | col`, found once with every lane
+/// converged. Per-element lookups through the scratch tile cost more than the kernel's math on
+/// small GEMMs.
+pub(super) fn acc_position_prologue(types: &[&'static str]) -> String {
+    let mut s = String::new();
+    for (slot, ty) in types.iter().enumerate() {
+        let _ = write!(
+            s,
+            "    unsigned int zsl_acc_pos{slot}[8];\n\
+             \x20   {{\n\
+             \x20       {ty} r, c;\n\
+             \x20       zsl_frag_index(r, true, zsl_frag_scratch, zsl_frag_lane);\n\
+             \x20       zsl_frag_index(c, false, zsl_frag_scratch, zsl_frag_lane);\n\
+             \x20       for (int k = 0; k < 8; ++k) zsl_acc_pos{slot}[k] = ((unsigned int)(float)r.x[k] << 16) | (unsigned int)(float)c.x[k];\n\
+             \x20   }}\n"
+        );
+    }
+    s
+}
+
+/// The C++ type of an accumulator fragment local, or `None` for other locals.
+fn acc_frag_type(ctx: &Ctx<'_>, local: &str) -> Option<&'static str> {
+    let types = ctx.types.borrow();
+    let ty = *ctx.type_ctx.locals.get(local)?;
+    let (_, usage) = frag_parts(&types, ty)?;
+    if usage != FragUse::Acc {
+        return None;
+    }
+    cuda_frag_type(&types, ty)
+}
+
 /// `frag_len`, `frag_row`, `frag_col` and `frag_get` as expressions.
 pub(super) fn element_expr(
     ctx: &Ctx<'_>,
@@ -264,6 +295,19 @@ pub(super) fn element_expr(
         return Ok(format!("((unsigned int){f}.num_elements)"));
     }
     let i = emit_expr(ctx, &args[1])?;
+    let position = matches!(func, BuiltinFn::FragRow | BuiltinFn::FragCol);
+    if position && let Some(ty) = acc_frag_type(ctx, f) {
+        let mut seen = ctx.acc_positions.borrow_mut();
+        let slot = seen.iter().position(|&t| t == ty).unwrap_or_else(|| {
+            seen.push(ty);
+            seen.len() - 1
+        });
+        return Ok(if func == BuiltinFn::FragRow {
+            format!("(zsl_acc_pos{slot}[{i}] >> 16)")
+        } else {
+            format!("(zsl_acc_pos{slot}[{i}] & 65535u)")
+        });
+    }
     let f32_ab = f32_ab_usage(ctx, f);
     Ok(match func {
         BuiltinFn::FragRow | BuiltinFn::FragCol if f32_ab.is_some() => {
