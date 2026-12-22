@@ -70,6 +70,9 @@ pub struct Occupancy {
     pub waves_per_eu: Option<(u32, Option<u32>)>,
     /// Minimum number of resident blocks per SM (CUDA), from `@min_blocks(n)`.
     pub min_blocks: Option<u32>,
+    /// Keeps a workgroup on one compute unit of an RDNA workgroup processor, from `@cu_mode`.
+    /// Cheaper barriers and shared memory; half the L0 cache per group.
+    pub cu_mode: bool,
 }
 
 #[derive(Debug, Clone)]

@@ -22,8 +22,8 @@ pub struct ParamReflection {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModuleReflection {
     pub params: Vec<ParamReflection>,
-    /// Hints that SPIR-V cannot express (`@waves_per_eu`, `@min_blocks`), which SPIR-V drops. Empty
-    /// if there are none.
+    /// Hints that SPIR-V cannot express (`@waves_per_eu`, `@min_blocks`, `@cu_mode`), which SPIR-V
+    /// drops. Empty if there are none.
     pub spirv_ignored_hints: Vec<&'static str>,
 }
 
@@ -60,6 +60,9 @@ pub fn reflect_compute(module: &Module) -> ModuleReflection {
     }
     if occupancy.min_blocks.is_some() {
         reflection.spirv_ignored_hints.push("min_blocks");
+    }
+    if occupancy.cu_mode {
+        reflection.spirv_ignored_hints.push("cu_mode");
     }
     reflection
 }

@@ -42,6 +42,7 @@ impl<'a> Parser<'a> {
                     occupancy.min_blocks = Some(self.parse_hint_int("@min_blocks")?);
                     self.expect(&Tok::RParen, "`)` closing @min_blocks")?;
                 }
+                "cu_mode" => occupancy.cu_mode = true,
                 "waves_per_eu" => {
                     self.expect(&Tok::LParen, "`(` after @waves_per_eu")?;
                     let min = self.parse_hint_int("@waves_per_eu")?;
@@ -76,7 +77,7 @@ impl<'a> Parser<'a> {
                 }
                 other => {
                     return self.err(format!(
-                        "unknown attribute `@{other}`; expected @workgroup_size, @launch_bounds, @waves_per_eu, @min_blocks or @backends"
+                        "unknown attribute `@{other}`; expected @workgroup_size, @launch_bounds, @waves_per_eu, @min_blocks, @cu_mode or @backends"
                     ));
                 }
             }

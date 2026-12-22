@@ -285,16 +285,30 @@ __device__ __forceinline__ unsigned int zsl_byte_perm(unsigned int a, unsigned i
 }
 "#);
 
+    if occupancy.cu_mode {
+        s.push_str(
+            "#if defined(__GFX10__) || defined(__GFX11__) || defined(__GFX12__)\n\
+             #define ZSL_CU_MODE __attribute__((target(\"cumode\")))\n\
+             #else\n\
+             #define ZSL_CU_MODE\n\
+             #endif\n",
+        );
+    }
     let kernel_start = s.len();
     let waves = match occupancy.waves_per_eu {
         Some((min, Some(max))) => format!(" __attribute__((amdgpu_waves_per_eu({min}, {max})))"),
         Some((min, None)) => format!(" __attribute__((amdgpu_waves_per_eu({min})))"),
         None => String::new(),
     };
+    let cu_mode = if occupancy.cu_mode {
+        " ZSL_CU_MODE"
+    } else {
+        ""
+    };
     let bounds = occupancy.launch_bounds(local_size);
     let _ = writeln!(
         s,
-        "extern \"C\" __global__ __launch_bounds__({bounds}){waves}"
+        "extern \"C\" __global__ __launch_bounds__({bounds}){waves}{cu_mode}"
     );
     let _ = writeln!(s, "{ENTRY_SLOT}");
 
