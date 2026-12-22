@@ -1,4 +1,4 @@
-use zengpu_hal::{AdapterRequest, BackendPreference, GpuInstance, WaitPolicy};
+use zengpu_hal::{AdapterRequest, BackendPreference, DeviceType, GpuInstance, WaitPolicy};
 
 use crate::adapter::Adapter;
 
@@ -40,12 +40,23 @@ impl Instance {
     /// The first backend, in the order they were added, with an adapter matching `req`, or
     /// `None`. Each backend ranks its own adapters by `req.power`. A backend other than
     /// [`BackendPreference::Auto`] only matches adapters of that backend.
+    ///
+    /// A software adapter ([`DeviceType::Cpu`], e.g. llvmpipe) is taken only when no backend has
+    /// a hardware one, so a Vulkan added first can't hide CUDA behind a CPU rasterizer.
     pub fn request_adapter(&self, req: AdapterRequest) -> Option<Adapter> {
-        self.backends
+        let mut software = None;
+        let matching = self
+            .backends
             .iter()
             .filter_map(|b| b.request_adapter(req))
-            .find(|a| req.backend == BackendPreference::Auto || a.info().backend == req.backend)
-            .map(|inner| Adapter { inner })
+            .filter(|a| req.backend == BackendPreference::Auto || a.info().backend == req.backend);
+        for inner in matching {
+            if inner.info().device_type != DeviceType::Cpu {
+                return Some(Adapter { inner });
+            }
+            software.get_or_insert(inner);
+        }
+        software.map(|inner| Adapter { inner })
     }
 }
 
