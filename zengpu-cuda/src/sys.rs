@@ -195,6 +195,13 @@ unsafe extern "C" {
         copy: *const CUDA_MEMCPY3D,
         ctx: CUcontext,
     ) -> CUresult;
+    pub(crate) fn cuGraphAddEventRecordNode(
+        node: *mut CUgraphNode,
+        graph: CUgraph,
+        deps: *const CUgraphNode,
+        dep_count: usize,
+        event: CUevent,
+    ) -> CUresult;
     pub(crate) fn cuGraphInstantiate_v2(
         exec: *mut CUgraphExec,
         graph: CUgraph,
@@ -208,6 +215,11 @@ unsafe extern "C" {
         exec: CUgraphExec,
         node: CUgraphNode,
         params: *const CUDA_KERNEL_NODE_PARAMS,
+    ) -> CUresult;
+    pub(crate) fn cuGraphExecEventRecordNodeSetEvent(
+        exec: CUgraphExec,
+        node: CUgraphNode,
+        event: CUevent,
     ) -> CUresult;
     pub(crate) fn cuGraphExecMemcpyNodeSetParams(
         exec: CUgraphExec,

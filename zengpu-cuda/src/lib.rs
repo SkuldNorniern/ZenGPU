@@ -956,7 +956,7 @@ enum Launch {
         dst_buf: u64,
         src_buf: u64,
     },
-    /// Records a timing event from a timestamp pool. Never part of a graph.
+    /// Records a timing event from a timestamp pool. A full barrier in a graph.
     Timestamp { event: sys::CUevent },
 }
 
@@ -1074,12 +1074,13 @@ fn launch_accesses(launch: &Launch, out: &mut Vec<(u64, bool)>) {
     }
 }
 
-/// Flatten a batch's structure, which graph topology depends on. Pointers, scalars and copy
-/// addresses are patched in, not keyed. Buffers become their first-occurrence number, so the key
-/// records which launches share a buffer.
+/// Flatten a batch's structure, which graph topology depends on. Pointers, scalars, copy
+/// addresses and timestamp events are patched in, not keyed. Buffers become their first-occurrence
+/// number, so the key records which launches share a buffer.
 fn plan_key(plan: &[Launch]) -> Vec<u64> {
     const KERNEL_TAG: u64 = 0;
     const COPY_TAG: u64 = 1;
+    const TIMESTAMP_TAG: u64 = 2;
     let mut key = Vec::new();
     let mut ids: HashMap<u64, u64> = HashMap::new();
     let mut accesses = Vec::new();
@@ -1115,15 +1116,15 @@ fn plan_key(plan: &[Launch]) -> Vec<u64> {
                 let len = *len as u64;
                 key.extend([COPY_TAG, len, id_of(*src_buf), id_of(*dst_buf)]);
             }
-            // Plans with a timestamp are issued directly, so no key is built for them.
-            Launch::Timestamp { .. } => {}
+            Launch::Timestamp { .. } => key.push(TIMESTAMP_TAG),
         }
     }
     key
 }
 
 /// For each launch of `plan`, the earlier launches it must wait for: last writer of each buffer it
-/// touches (RAW, WAW), and readers since that writer (WAR). Sorted, unique.
+/// touches (RAW, WAW), and readers since that writer (WAR). A timestamp is a full barrier: it
+/// waits for everything before it and everything after it waits for it. Sorted, unique.
 fn launch_deps(plan: &[Launch]) -> Vec<Vec<usize>> {
     #[derive(Default)]
     struct Resource {
@@ -1133,9 +1134,20 @@ fn launch_deps(plan: &[Launch]) -> Vec<Vec<usize>> {
     let mut resources: HashMap<u64, Resource> = HashMap::new();
     let mut accesses = Vec::new();
     let mut all_deps = Vec::with_capacity(plan.len());
+    let mut barrier: Option<usize> = None;
+    let mut since_barrier: Vec<usize> = Vec::new();
     for (i, launch) in plan.iter().enumerate() {
+        if matches!(launch, Launch::Timestamp { .. }) {
+            let mut deps = take(&mut since_barrier);
+            deps.extend(barrier);
+            deps.sort_unstable();
+            all_deps.push(deps);
+            barrier = Some(i);
+            continue;
+        }
+        since_barrier.push(i);
         launch_accesses(launch, &mut accesses);
-        let mut deps = Vec::new();
+        let mut deps: Vec<usize> = barrier.into_iter().collect();
         for &(base, written) in &accesses {
             if let Some(res) = resources.get(&base) {
                 deps.extend(res.last_writer);
@@ -1257,7 +1269,7 @@ fn same_values(a: &Launch, b: &Launch) -> bool {
                 ..
             },
         ) => da == db && sa == sb && la == lb,
-        // Timestamps never reach a graph, so no node holds one.
+        (Launch::Timestamp { event: ea }, Launch::Timestamp { event: eb }) => ea == eb,
         _ => false,
     }
 }
@@ -1564,8 +1576,17 @@ impl CudaShared {
                         )
                     })?;
                 }
-                Launch::Timestamp { .. } => {
-                    return Err(GpuError::Backend("cuda: timestamp in a graph".into()));
+                Launch::Timestamp { event } => {
+                    // SAFETY: `deps` lives across the call; the event belongs to a live pool.
+                    cu(unsafe {
+                        sys::cuGraphAddEventRecordNode(
+                            &mut node,
+                            graph,
+                            deps.as_ptr(),
+                            dep_count,
+                            event,
+                        )
+                    })?;
                 }
             }
             nodes.push((node, *launch));
@@ -1605,8 +1626,10 @@ impl CudaShared {
                         sys::cuGraphExecMemcpyNodeSetParams(*exec, *node, &copy, self.raw_ctx)
                     })?;
                 }
-                Launch::Timestamp { .. } => {
-                    return Err(GpuError::Backend("cuda: timestamp in a graph".into()));
+                Launch::Timestamp { event } => {
+                    // SAFETY: `exec` and `node` belong to this graph and are live; the event
+                    // belongs to a live pool.
+                    cu(unsafe { sys::cuGraphExecEventRecordNodeSetEvent(*exec, *node, event) })?;
                 }
             }
             *applied = *launch;
@@ -1619,10 +1642,7 @@ impl CudaShared {
     /// sharing, so a replayed graph keeps the deps it was built with. The context must be current,
     /// and `ctx_lock` must be held.
     fn launch_plan(&self, plan: &[Launch], op_count: usize) -> Result<()> {
-        let timed = plan
-            .iter()
-            .any(|launch| matches!(launch, Launch::Timestamp { .. }));
-        if op_count < GRAPH_MIN_OPS || plan.is_empty() || timed {
+        if op_count < GRAPH_MIN_OPS || plan.is_empty() {
             return self.issue(plan);
         }
         let key = plan_key(plan);
@@ -4707,6 +4727,70 @@ extern "C" __global__ void fill(float* out, float v, unsigned int n) {
         }
         assert_eq!(ready_graphs(&*device), 1);
 
+        device.destroy_pipeline(pipeline);
+        device.destroy_shader(shader);
+        device.destroy_buffer(out);
+    }
+
+    #[test]
+    fn timed_batches_replay_as_graphs_with_patched_events() {
+        let Some(device) = cuda_device() else { return };
+        const N: usize = 256;
+        let size = (N * size_of::<f32>()) as u64;
+        let out = graph_buffer(&*device, size);
+        device
+            .write_buffer(out, 0, &vec![0u8; size as usize])
+            .unwrap();
+        let shader = device
+            .create_shader(ShaderDesc::cuda_src(ACCUM_CUDA))
+            .expect("compile accum");
+        let pipeline = device
+            .create_compute_pipeline(ComputePipelineDesc {
+                shader,
+                entry: "accum",
+                block: [64, 1, 1],
+            })
+            .expect("create pipeline");
+        let pools = [
+            device.create_timestamp_pool(5).unwrap(),
+            device.create_timestamp_pool(5).unwrap(),
+        ];
+        let slots = [out.index()];
+        let scalars = [Scalar::F32(1.0), Scalar::U32(N as u32)];
+        let mut ready_after_build = 0;
+        for run in 0..6usize {
+            let pool = pools[run % 2];
+            let mut ops = Vec::new();
+            for index in 0..4 {
+                ops.push(ComputeOp::Timestamp { pool, index });
+                ops.push(graph_op(pipeline, &slots, &scalars, N as u32));
+            }
+            ops.push(ComputeOp::Timestamp { pool, index: 4 });
+            assert!(ops.len() >= GRAPH_MIN_OPS);
+            device
+                .submit_compute_ops(1, &ops)
+                .unwrap()
+                .wait(Duration::from_secs(30))
+                .unwrap();
+            let ticks = device.read_timestamp_pool(pool).unwrap().unwrap();
+            assert_eq!(ticks.len(), 5);
+            assert!(
+                ticks.windows(2).all(|w| w[0] <= w[1]),
+                "run {run}: {ticks:?}"
+            );
+            assert!(ticks[4] > ticks[0], "run {run}: {ticks:?}");
+            let expected = vec![4.0 * (run + 1) as f32; N];
+            assert_eq!(read_f32(&*device, out, N), expected, "run {run}");
+            if run == 1 {
+                ready_after_build = ready_graphs(&*device);
+            }
+        }
+        assert_eq!(ready_after_build, 1);
+        assert_eq!(ready_graphs(&*device), 1);
+
+        for pool in pools {
+            device.destroy_timestamp_pool(pool);
+        }
         device.destroy_pipeline(pipeline);
         device.destroy_shader(shader);
         device.destroy_buffer(out);
