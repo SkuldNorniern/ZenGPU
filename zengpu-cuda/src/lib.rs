@@ -6,6 +6,7 @@
 
 mod error;
 mod sys;
+mod timestamps;
 
 use std::any::Any;
 use std::collections::HashMap;
@@ -32,6 +33,7 @@ use zengpu_hal::{
 };
 
 use error::cu;
+use timestamps::TimestampPool;
 
 type NvrtcProgram = *mut c_void;
 
@@ -571,6 +573,7 @@ impl GpuAdapter for CudaAdapter {
             shaders: Arc::new(Mutex::new(SlotMap::new())),
             pipelines: Arc::new(Mutex::new(SlotMap::new())),
             lifetime: Arc::new(Mutex::new(CudaLifetimeState::default())),
+            timestamps: Mutex::new(SlotMap::new()),
         }))
     }
 }
@@ -953,6 +956,8 @@ enum Launch {
         dst_buf: u64,
         src_buf: u64,
     },
+    /// Records a timing event from a timestamp pool. Never part of a graph.
+    Timestamp { event: sys::CUevent },
 }
 
 /// Instantiated batch graph. The template `graph` lives beside `exec`, since parameter updates need
@@ -1065,6 +1070,7 @@ fn launch_accesses(launch: &Launch, out: &mut Vec<(u64, bool)>) {
             out.push((*src_buf, false));
             out.push((*dst_buf, true));
         }
+        Launch::Timestamp { .. } => {}
     }
 }
 
@@ -1109,6 +1115,8 @@ fn plan_key(plan: &[Launch]) -> Vec<u64> {
                 let len = *len as u64;
                 key.extend([COPY_TAG, len, id_of(*src_buf), id_of(*dst_buf)]);
             }
+            // Plans with a timestamp are issued directly, so no key is built for them.
+            Launch::Timestamp { .. } => {}
         }
     }
     key
@@ -1249,6 +1257,7 @@ fn same_values(a: &Launch, b: &Launch) -> bool {
                 ..
             },
         ) => da == db && sa == sb && la == lb,
+        // Timestamps never reach a graph, so no node holds one.
         _ => false,
     }
 }
@@ -1472,6 +1481,10 @@ impl CudaShared {
                     // SAFETY: both ranges were bounds-checked against their buffers when resolved.
                     cu(unsafe { sys::cuMemcpyDtoDAsync_v2(dst, src, len, self.stream) })?;
                 }
+                Launch::Timestamp { event } => {
+                    // SAFETY: the event belongs to a live pool of this context.
+                    cu(unsafe { sys::cuEventRecord(event, self.stream) })?;
+                }
             }
         }
         Ok(())
@@ -1551,6 +1564,9 @@ impl CudaShared {
                         )
                     })?;
                 }
+                Launch::Timestamp { .. } => {
+                    return Err(GpuError::Backend("cuda: timestamp in a graph".into()));
+                }
             }
             nodes.push((node, *launch));
         }
@@ -1589,6 +1605,9 @@ impl CudaShared {
                         sys::cuGraphExecMemcpyNodeSetParams(*exec, *node, &copy, self.raw_ctx)
                     })?;
                 }
+                Launch::Timestamp { .. } => {
+                    return Err(GpuError::Backend("cuda: timestamp in a graph".into()));
+                }
             }
             *applied = *launch;
         }
@@ -1600,7 +1619,10 @@ impl CudaShared {
     /// sharing, so a replayed graph keeps the deps it was built with. The context must be current,
     /// and `ctx_lock` must be held.
     fn launch_plan(&self, plan: &[Launch], op_count: usize) -> Result<()> {
-        if op_count < GRAPH_MIN_OPS || plan.is_empty() {
+        let timed = plan
+            .iter()
+            .any(|launch| matches!(launch, Launch::Timestamp { .. }));
+        if op_count < GRAPH_MIN_OPS || plan.is_empty() || timed {
             return self.issue(plan);
         }
         let key = plan_key(plan);
@@ -1866,6 +1888,7 @@ pub struct CudaDevice {
     shaders: Arc<Mutex<SlotMap<marker::Shader, CudaShader>>>,
     pipelines: Arc<Mutex<SlotMap<marker::Pipeline, CudaPipeline>>>,
     lifetime: Arc<Mutex<CudaLifetimeState>>,
+    timestamps: Mutex<SlotMap<marker::QueryPool, TimestampPool>>,
 }
 
 // SAFETY: see the CudaShared doc comment above.
@@ -2051,6 +2074,11 @@ impl Drop for CudaDevice {
         let buffers: Vec<CudaBuffer> = self.buffers.lock().unwrap().drain().collect();
         let shaders: Vec<CudaShader> = self.shaders.lock().unwrap().drain().collect();
         let pipelines: Vec<CudaPipeline> = self.pipelines.lock().unwrap().drain().collect();
+        let timestamps: Vec<TimestampPool> = self
+            .timestamps
+            .get_mut()
+            .map(|pools| pools.drain().collect())
+            .unwrap_or_default();
 
         let _ = self.shared.with_current(|| {
             cu(unsafe { sys::cuStreamSynchronize(self.shared.stream) })?;
@@ -2060,6 +2088,9 @@ impl Drop for CudaDevice {
                 lifetime.hazards.clear();
             }
             self.shared.clear_graphs();
+            for pool in timestamps {
+                pool.destroy();
+            }
             for cb in buffers {
                 // SAFETY: ptr came from cuMemAlloc_v2 and is freed exactly once here.
                 let _ = unsafe { sys::cuMemFree_v2(cb.ptr) };
@@ -2170,6 +2201,16 @@ impl CudaDevice {
         })
     }
 
+    /// Resolves a timestamp write to its pool's event and marks the slot written.
+    fn resolve_timestamp(&self, pool: QueryPoolHandle, index: u32) -> Result<Option<Launch>> {
+        let mut pools = self.timestamps.lock().map_err(|_| GpuError::DeviceLost)?;
+        let Some(slot) = pools.get_mut(pool) else {
+            return Err(stale_pool(&pools, pool));
+        };
+        let event = slot.claim(index)?;
+        Ok(Some(Launch::Timestamp { event }))
+    }
+
     /// Validates and resolves a buffer copy. Zero-length copies need no launch.
     fn resolve_copy(&self, copy: &zengpu_hal::BufferCopyOp) -> Result<Option<Launch>> {
         let buffers = self.buffers.lock().map_err(|_| GpuError::DeviceLost)?;
@@ -2229,6 +2270,17 @@ impl CudaDevice {
             src_buf: src.ptr,
         }))
     }
+}
+
+fn stale_pool(
+    table: &SlotMap<marker::QueryPool, TimestampPool>,
+    handle: QueryPoolHandle,
+) -> GpuError {
+    GpuError::InvalidUsage(UsageError::StaleHandle {
+        index: handle.index(),
+        expected_gen: handle.generation(),
+        actual_gen: table.generation_at(handle.index()).unwrap_or(0),
+    })
 }
 
 /// Buffers a plan touches, as `(base pointer, written)`, in plan order.
@@ -2456,16 +2508,41 @@ impl GpuDevice for CudaDevice {
         ))
     }
 
-    fn create_timestamp_pool(&self, _count: u32) -> Result<QueryPoolHandle> {
-        Err(GpuError::Unsupported(
-            "cuda: device timestamps are not implemented".into(),
-        ))
+    fn create_timestamp_pool(&self, count: u32) -> Result<QueryPoolHandle> {
+        self.shared.with_current(|| {
+            let pool = TimestampPool::new(count)?;
+            match self.timestamps.lock() {
+                Ok(mut pools) => Ok(pools.insert(pool)),
+                Err(_) => {
+                    pool.destroy();
+                    Err(GpuError::DeviceLost)
+                }
+            }
+        })
     }
 
-    fn read_timestamp_pool(&self, _pool: QueryPoolHandle) -> Result<Option<Vec<u64>>> {
-        Err(GpuError::Unsupported(
-            "cuda: device timestamps are not implemented".into(),
-        ))
+    fn destroy_timestamp_pool(&self, pool: QueryPoolHandle) {
+        let _ = self.shared.with_current(|| {
+            let removed = self
+                .timestamps
+                .lock()
+                .ok()
+                .and_then(|mut pools| pools.remove(pool));
+            if let Some(pool) = removed {
+                pool.destroy();
+            }
+            Ok(())
+        });
+    }
+
+    fn read_timestamp_pool(&self, pool: QueryPoolHandle) -> Result<Option<Vec<u64>>> {
+        self.shared.with_current(|| {
+            let pools = self.timestamps.lock().map_err(|_| GpuError::DeviceLost)?;
+            pools
+                .get(pool)
+                .ok_or_else(|| stale_pool(&pools, pool))?
+                .read()
+        })
     }
 
     fn backend(&self) -> BackendPreference {
@@ -2541,6 +2618,8 @@ impl GpuDevice for CudaDevice {
         });
         DeviceLimits {
             compute_units: sms.unwrap_or(0),
+            timestamp_supported: true,
+            timestamp_period_ns: 1.0,
             ..DeviceLimits::default()
         }
     }
@@ -2989,7 +3068,7 @@ impl GpuDevice for CudaDevice {
             let (plan, resolve_error) = resolve_all(ops, |op| match op {
                 ComputeOp::CopyBuffer(copy) => self.resolve_copy(copy),
                 ComputeOp::Dispatch(op) => self.resolve_dispatch(op).map(Some),
-                ComputeOp::Timestamp { .. } => Ok(None),
+                ComputeOp::Timestamp { pool, index } => self.resolve_timestamp(*pool, *index),
                 ComputeOp::DispatchIndirect(_) => Err(zengpu_hal::GpuError::Unsupported(
                     "cuda: indirect dispatch".into(),
                 )),
@@ -3703,6 +3782,80 @@ mod tests {
         device.destroy_shader(shader);
         device.destroy_buffer(src);
         device.destroy_buffer(out);
+    }
+
+    #[test]
+    fn timestamps_bracket_copies_without_stalling() {
+        let Some(device) = cuda_device() else { return };
+        assert!(device.limits().timestamp_supported);
+        assert_eq!(device.limits().timestamp_period_ns, 1.0);
+        let bytes = 256u64 << 20;
+        let usage = BufferUsage::STORAGE | BufferUsage::TRANSFER_SRC | BufferUsage::TRANSFER_DST;
+        let make = || {
+            device
+                .create_buffer(BufferDesc {
+                    size: bytes,
+                    usage,
+                    memory: zengpu_hal::MemoryUsage::GpuOnly,
+                })
+                .unwrap()
+        };
+        let (a, b) = (make(), make());
+        let pool = device.create_timestamp_pool(3).unwrap();
+        let copy = |from, to| {
+            ComputeOp::CopyBuffer(zengpu_hal::BufferCopyOp {
+                src: from,
+                src_offset: 0,
+                dst: to,
+                dst_offset: 0,
+                len: bytes,
+            })
+        };
+        let ops = [
+            ComputeOp::Timestamp { pool, index: 0 },
+            copy(a, b),
+            ComputeOp::Timestamp { pool, index: 1 },
+            copy(b, a),
+            copy(a, b),
+            copy(b, a),
+            ComputeOp::Timestamp { pool, index: 2 },
+        ];
+        assert_eq!(device.read_timestamp_pool(pool).unwrap(), None);
+        device
+            .submit_compute_ops(1, &ops)
+            .unwrap()
+            .wait(Duration::from_secs(30))
+            .unwrap();
+        let host_start = Instant::now();
+        device
+            .submit_compute_ops(1, &ops)
+            .unwrap()
+            .wait(Duration::from_secs(30))
+            .unwrap();
+        let host_ns = host_start.elapsed().as_nanos() as u64;
+        let ticks = device.read_timestamp_pool(pool).unwrap().unwrap();
+        assert_eq!(ticks.len(), 3);
+        assert!(ticks[0] <= ticks[1] && ticks[1] <= ticks[2], "{ticks:?}");
+        assert!(ticks[2] > ticks[0], "{ticks:?}");
+        assert!(ticks[2] - ticks[0] <= host_ns, "{ticks:?} {host_ns}");
+        let stale = pool;
+        device.destroy_timestamp_pool(pool);
+        assert!(device.read_timestamp_pool(stale).is_err());
+        let small = device.create_timestamp_pool(1).unwrap();
+        assert!(
+            device
+                .submit_compute_ops(
+                    2,
+                    &[ComputeOp::Timestamp {
+                        pool: small,
+                        index: 1
+                    }]
+                )
+                .is_err()
+        );
+        device.destroy_timestamp_pool(small);
+        device.destroy_buffer(a);
+        device.destroy_buffer(b);
     }
 
     #[test]

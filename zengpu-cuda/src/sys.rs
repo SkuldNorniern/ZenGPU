@@ -119,6 +119,8 @@ unsafe extern "C" {
     pub(crate) fn cuEventDestroy_v2(event: CUevent) -> CUresult;
     pub(crate) fn cuEventQuery(event: CUevent) -> CUresult;
     pub(crate) fn cuEventRecord(event: CUevent, stream: CUstream) -> CUresult;
+    pub(crate) fn cuEventSynchronize(event: CUevent) -> CUresult;
+    pub(crate) fn cuEventElapsedTime(ms: *mut f32, start: CUevent, end: CUevent) -> CUresult;
 
     pub(crate) fn cuMemAlloc_v2(dptr: *mut CUdeviceptr, bytesize: usize) -> CUresult;
     pub(crate) fn cuMemAllocManaged(
