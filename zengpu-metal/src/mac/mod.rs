@@ -7,6 +7,7 @@ mod device;
 mod instance;
 mod offscreen;
 mod pipeline;
+mod readback;
 mod surface;
 mod table;
 mod timestamps;

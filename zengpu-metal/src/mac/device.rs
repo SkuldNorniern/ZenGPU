@@ -25,13 +25,14 @@ use zengpu_hal::{
     BackendPreference, Bindings, BufferCopyOp, BufferDesc, BufferHandle, BufferUsage, ComputeCaps,
     ComputeOp, ComputePipelineDesc, DType, DeviceLimits, DispatchOp, Features, Format, FormatCaps,
     GpuDevice, GpuError, GpuSubmission, HalCapabilities, Handle, IndirectDispatchOp, MathMode,
-    MemoryBudget, MmaShape, PipelineHandle, QueryPoolHandle, Reduction, Result, SamplerDesc,
-    SamplerHandle, Scalar, ShaderDesc, ShaderHandle, ShaderSource, SlotMap, Submission,
-    SubmissionStatus, TargetHandle, TexDim, TextureDesc, TextureHandle, TextureRegion,
-    TextureUsage, TextureWrite, TransferCaps, UsageError, marker,
+    MemoryBudget, MmaShape, PipelineHandle, QueryPoolHandle, ReadbackStats, Reduction, Result,
+    SamplerDesc, SamplerHandle, Scalar, ShaderDesc, ShaderHandle, ShaderSource, SlotMap,
+    Submission, SubmissionStatus, TargetHandle, TexDim, TextureDesc, TextureHandle, TextureRead,
+    TextureReadback, TextureRegion, TextureUsage, TextureWrite, TransferCaps, UsageError, marker,
 };
 
 use super::convert;
+use super::readback::ReadPool;
 use super::table::{TABLE_CAPACITY, TextureTable};
 use super::timestamps::{self, MetalQueryPool};
 use crate::transfer;
@@ -145,6 +146,8 @@ pub(crate) struct Inner {
     pub(crate) query_pools: Mutex<SlotMap<marker::QueryPool, MetalQueryPool>>,
     /// Nanoseconds a GPU timestamp tick lasts, measured on first use.
     pub(crate) tick_ns: OnceLock<f32>,
+    /// Staging of `read_textures`.
+    pub(crate) read_pool: Arc<ReadPool>,
 }
 
 /// A destroyed texture. Its slot index stays taken, and the texture alive, until `after` buffers
@@ -520,6 +523,7 @@ impl MetalDevice {
                 count_clamp: OnceLock::new(),
                 query_pools: Mutex::new(SlotMap::default()),
                 tick_ns: OnceLock::new(),
+                read_pool: Arc::default(),
             }),
         })
     }
@@ -675,7 +679,7 @@ impl MetalDevice {
         }
     }
 
-    fn texture(&self, handle: TextureHandle) -> Result<(Texture, TextureDesc)> {
+    pub(super) fn texture(&self, handle: TextureHandle) -> Result<(Texture, TextureDesc)> {
         lock(&self.inner.textures)?
             .get(handle)
             .map(|t| (t.tex.clone(), t.desc))
@@ -1623,6 +1627,18 @@ impl GpuDevice for MetalDevice {
         });
         self.inner.commit(&cmd);
         Ok(MetalSubmission::boxed(&self.inner, vec![cmd]))
+    }
+
+    fn read_textures(&self, reads: &[TextureRead]) -> Result<TextureReadback> {
+        self.read_textures_impl(reads)
+    }
+
+    fn readback_stats(&self) -> ReadbackStats {
+        self.inner.read_pool.stats()
+    }
+
+    fn trim_memory(&self) -> u64 {
+        self.inner.read_pool.trim()
     }
 
     fn copy_buffer_to_texture(
