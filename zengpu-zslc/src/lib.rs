@@ -986,7 +986,7 @@ int main() {{
         assert!(hip_source.contains("__shared__ float __zsl_wg_reduce_f32[256]"));
         assert!(hip_source.contains("fminf(__zsl_v, __zsl_o)"));
         assert!(hip_source.contains("fmaxf(__zsl_v, __zsl_o)"));
-        assert!(hip_source.contains("__zsl_s[0]"));
+        assert!(hip_source.contains("zsl_wg_reduce<256u, float>(__zsl_wg_reduce_f32, "));
         assert!(cuda_source.contains("__shared__ float __zsl_wg_reduce_f32[256]"));
         assert!(cuda_source.contains("zsl_wg_reduce(__zsl_wg_reduce_f32, 256u, "));
         assert!(cuda_source.contains("__syncthreads()"));
@@ -1121,7 +1121,7 @@ int main() {{
         let cuda_source = cuda::lower_compute(&module).expect("lower to CUDA").source;
         assert!(hip_source.contains("auto __zsl_v = (v + o);"));
         assert!(hip_source.contains("auto __zsl_v = off;"));
-        assert!(hip_source.contains("__zsl_s[threadIdx.x] = (float)(v);"));
+        assert!(hip_source.contains("zsl_wg_reduce<64u, float>(__zsl_wg_reduce_f32, v, "));
         assert!(cuda_source.contains("zsl_sg_xor_reduce((v + o), ZslAddOp())"));
         assert!(cuda_source.contains("zsl_sg_scan_incl_add(off)"));
         assert!(cuda_source.contains("zsl_wg_reduce(__zsl_wg_reduce_f32, 64u, v, ZslAddOp())"));

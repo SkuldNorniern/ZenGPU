@@ -250,6 +250,25 @@ __device__ __forceinline__ unsigned int zsl_load_u32_at(const unsigned int* w, u
     unsigned int hi = w[(off + 3u) >> 2];
     return __builtin_amdgcn_alignbyte(hi, lo, off & 3u);
 }
+// One exchange between the waves, then shuffles inside each. Pairs the lanes N/2, N/4, .. 1 apart.
+template <unsigned int N, typename T, typename Op>
+__device__ __forceinline__ T zsl_wg_reduce(float* scratch_f, T v, Op op) {
+    const unsigned int width = warpSize;
+    if (N > width) {
+        T* scratch = reinterpret_cast<T*>(scratch_f);
+        __syncthreads();
+        scratch[threadIdx.x] = v;
+        __syncthreads();
+        T part[N / 32u + 1u];
+        const unsigned int waves = N / width;
+        for (unsigned int i = 0; i < waves; ++i) part[i] = scratch[threadIdx.x % width + i * width];
+        for (unsigned int half = waves / 2u; half > 0; half /= 2u)
+            for (unsigned int i = 0; i < half; ++i) part[i] = op(part[i], part[i + half]);
+        v = part[0];
+    }
+    for (unsigned int off = (N < width ? N : width) / 2u; off > 0; off /= 2u) v = op(v, (T)__shfl_xor(v, (int)off));
+    return v;
+}
 __device__ __forceinline__ unsigned int zsl_byte_perm(unsigned int a, unsigned int b, unsigned int sel) {
 #if __has_builtin(__builtin_amdgcn_perm)
     unsigned int bytes = (sel & 7u) | ((sel & 0x70u) << 4) | ((sel & 0x700u) << 8) | ((sel & 0x7000u) << 12);
@@ -1184,17 +1203,9 @@ fn emit_expr(ctx: &Ctx<'_>, e: &IrExpr) -> Result<String, Diagnostic> {
                         (BuiltinFn::WorkgroupReduceMax, false) => "max(__zsl_v, __zsl_o)",
                         _ => unreachable!(),
                     };
-                    let mut steps = String::new();
-                    let mut s = ctx.block_size / 2;
-                    while s > 0 {
-                        steps.push_str(&format!(
-                            "if (threadIdx.x < {s}u) {{ auto __zsl_o = __zsl_s[threadIdx.x + {s}u]; auto __zsl_v = __zsl_s[threadIdx.x]; __zsl_s[threadIdx.x] = {combine}; }} __syncthreads(); "
-                        ));
-                        s /= 2;
-                    }
                     format!(
-                        "({{ {cty} *__zsl_s = reinterpret_cast<{cty} *>(__zsl_wg_reduce_f32); __syncthreads(); __zsl_s[threadIdx.x] = ({cty})({}); __syncthreads(); {steps} __zsl_s[0]; }})",
-                        args_s[0]
+                        "zsl_wg_reduce<{}u, {cty}>(__zsl_wg_reduce_f32, {}, []({cty} __zsl_v, {cty} __zsl_o) {{ return {combine}; }})",
+                        ctx.block_size, args_s[0]
                     )
                 }
                 BuiltinFn::SubgroupSize => "((unsigned int)warpSize)".to_string(),
