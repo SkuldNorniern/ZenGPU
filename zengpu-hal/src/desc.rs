@@ -531,6 +531,20 @@ pub struct TextureWrite<'a> {
     pub bytes_per_row: u32,
 }
 
+/// One region to read back, for `read_textures`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TextureRead {
+    pub texture: TextureHandle,
+    pub region: TextureRegion,
+}
+
+impl TextureRead {
+    pub const fn new(texture: TextureHandle, region: TextureRegion) -> Self {
+        Self { texture, region }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{TexDim, TextureDesc};

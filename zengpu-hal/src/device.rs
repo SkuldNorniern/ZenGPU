@@ -10,16 +10,16 @@ use crate::codec::{ImageCodec, ImageCodecCaps, ImageDecodeRequest, ImageEncodeRe
 use crate::command::{Bindings, BufferCopyOp, ComputeOp, DispatchOp, PeerCopyOp};
 use crate::desc::{
     BufferDesc, ComputePipelineDesc, ComputePipelineHints, PipelineStats, SamplerDesc, ShaderDesc,
-    TextureDesc, TextureRegion, TextureWrite,
+    TextureDesc, TextureRead, TextureRegion, TextureWrite,
 };
 use crate::error::{GpuError, Result};
 use crate::handle::{
     BufferHandle, PipelineHandle, QueryPoolHandle, SamplerHandle, ShaderHandle, TextureHandle,
 };
-use crate::request::{DeviceLimits, FormatCaps, HalCapabilities, MemoryBudget};
+use crate::request::{DeviceLimits, FormatCaps, HalCapabilities, MemoryBudget, ReadbackStats};
 use crate::submission::{
     CompletedReadback, CompletedSubmission, Fence, GpuFence, QueueTicket, ReadSubmission,
-    Submission, SubmissionStatus,
+    Submission, SubmissionStatus, TextureReadback,
 };
 use crate::types::{BackendPreference, BufferUsage, Features, Format, TextureUsage};
 use crate::{HostBuffer, HostTransfer, MemoryUsage};
@@ -352,6 +352,38 @@ pub trait GpuDevice: Send + Sync {
     /// Upload counters, see [`crate::UploadStats`].
     fn upload_stats(&self) -> crate::UploadStats {
         crate::UploadStats::default()
+    }
+
+    /// Reads every region of `reads` in one submission, without a buffer or a wait per region.
+    /// Returns before the GPU is done. Queued texture writes and work submitted earlier are seen;
+    /// for `submit_compute_async` work, wait for its ticket first. Regions may overlap. Each
+    /// texture needs `TRANSFER_SRC`.
+    ///
+    /// Fails without submitting on an empty list, a bad region, a missing usage flag or a
+    /// compressed or packed depth format. Also fails when staging cannot be allocated. The default
+    /// returns `GpuError::Unsupported`.
+    ///
+    /// ```rust,no_run
+    /// # use zengpu_hal::{GpuDevice, Result, TextureHandle, TextureRead, TextureRegion};
+    /// # fn example(dev: &dyn GpuDevice, tiles: &[TextureHandle]) -> Result<()> {
+    /// let reads: Vec<_> = tiles
+    ///     .iter()
+    ///     .map(|&tile| TextureRead::new(tile, TextureRegion::rect(0, 0, 256, 256)))
+    ///     .collect();
+    /// let pixels = dev.read_textures(&reads)?;
+    /// for index in 0..pixels.region_count() {
+    ///     let _bytes: &[u8] = pixels.bytes(index)?;
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    fn read_textures(&self, _reads: &[TextureRead]) -> Result<TextureReadback> {
+        Err(GpuError::Unsupported("batched texture readback".into()))
+    }
+
+    /// `read_textures` counters, see [`ReadbackStats`].
+    fn readback_stats(&self) -> ReadbackStats {
+        ReadbackStats::default()
     }
 
     /// Copies rows of `buffer` (from `offset`, `bytes_per_row` apart) into `region`. `buffer` needs
@@ -713,6 +745,18 @@ pub trait GpuDevice: Send + Sync {
 
     /// Frees `pool` once the GPU is done with work that wrote to it. A stale handle is ignored.
     fn destroy_timestamp_pool(&self, _pool: QueryPoolHandle) {}
+
+    /// A timestamp pool that is read only after work writing every index has completed, which
+    /// lets a backend skip the setup of `create_timestamp_pool`. Fails as it does. Used by
+    /// `submit_batch_timed`.
+    fn create_batch_timestamps(&self, count: u32) -> Result<QueryPoolHandle> {
+        self.create_timestamp_pool(count)
+    }
+
+    /// Low bits of a timestamp that count. Differences wrap at this width.
+    fn timestamp_valid_bits(&self) -> u32 {
+        64
+    }
 
     /// Every timestamp of `pool` in ticks, or `None` while the GPU has not written them all.
     /// Never waits.

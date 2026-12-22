@@ -70,6 +70,34 @@ pub trait GpuReadback: GpuSubmission {
 
 pub type ReadSubmission = Box<dyn GpuReadback>;
 
+/// Texel bytes of a batch of regions, kept in the backend's staging memory until drop.
+pub trait GpuTextureReadback: GpuSubmission {
+    /// Regions in the batch, in the order they were asked for.
+    fn region_count(&self) -> usize;
+
+    /// Region `index`, rows tightly packed, top row first. Borrows the staging memory, so nothing
+    /// is copied. Waits for completion if needed. Fails past `region_count` or on device loss.
+    fn bytes(&self, index: usize) -> Result<&[u8]>;
+
+    /// Copies region `index` into `dst`, which must be exactly its size. Fails as `bytes` does.
+    fn read_into(&self, index: usize, dst: &mut [u8]) -> Result<()> {
+        let bytes = self.bytes(index)?;
+        if dst.len() != bytes.len() {
+            return Err(GpuError::InvalidUsage(UsageError::BindingMismatch(
+                format!(
+                    "region has {} bytes, destination has {}",
+                    bytes.len(),
+                    dst.len()
+                ),
+            )));
+        }
+        dst.copy_from_slice(bytes);
+        Ok(())
+    }
+}
+
+pub type TextureReadback = Box<dyn GpuTextureReadback>;
+
 /// Synchronous and reference backends return a handle that is already complete.
 pub struct CompletedSubmission {
     cycle_id: u64,

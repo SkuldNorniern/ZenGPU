@@ -51,6 +51,25 @@ impl UploadStats {
     }
 }
 
+/// Counts since the device opened, for `read_textures`. Backends without it report zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub struct ReadbackStats {
+    /// Queue submissions made for texture reads.
+    pub submits: u64,
+    /// Staging buffers allocated. It stays flat while the pool is reused.
+    pub staging_buffers: u64,
+}
+
+impl ReadbackStats {
+    pub fn new(submits: u64, staging_buffers: u64) -> Self {
+        Self {
+            submits,
+            staging_buffers,
+        }
+    }
+}
+
 /// `false` means refused or undefined. Check before relying on it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct FormatCaps {
