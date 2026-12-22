@@ -125,6 +125,8 @@ pub trait Surface {
     /// Backbuffer format, which pipelines must target. May differ from the one requested.
     fn format(&self) -> Format;
 
+    /// The next frame to draw. Waits a bounded time for the GPU and an image, then fails with
+    /// [`SurfaceError::Timeout`](crate::SurfaceError::Timeout): draw nothing and try again later.
     fn acquire(&self) -> Result<Acquire<Self::Frame>>;
 
     /// The windowed path owns its synchronization. There is no public fence.

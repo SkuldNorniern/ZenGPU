@@ -112,9 +112,10 @@ impl VulkanSurface {
     /// Barrier `target` to `PRESENT_SRC_KHR` if needed. Dynamic rendering makes no automatic
     /// transitions: do this before presenting.
     /// Presents a frame that was acquired and then dropped, so its image, semaphore and slot come
-    /// back. What it shows is undefined; the next frame draws over it.
+    /// back. What it shows is undefined; the next frame draws over it. When the queue does not take
+    /// it, the next call tries again.
     fn recover_dropped(&self) -> Result<()> {
-        let Some((current, index, _)) = self.outstanding.lock().unwrap().take() else {
+        let Some((current, index, _)) = *self.outstanding.lock().unwrap() else {
             return Ok(());
         };
         let target = self.targets.lock().unwrap()[index as usize];
@@ -143,17 +144,22 @@ impl VulkanSurface {
                 );
             }
         }
-        unsafe {
-            self.inner
-                .device
-                .end_command_buffer(cmd)
-                .map_err(|e| GpuError::Backend(format!("end_command_buffer: {e}")))?;
+        if let Err(e) = unsafe { self.inner.device.end_command_buffer(cmd) } {
+            self.cmd_list_pool.release(cmd);
+            return Err(GpuError::Backend(format!("end_command_buffer: {e}")));
         }
-        let recreated = self
+        let mut submitted = false;
+        let frame = BeginFrame::Image { current, index };
+        let result = self
             .swapchain
-            .end_frame(&BeginFrame::Image { current, index }, cmd)?;
-        self.pending_cmd.lock().unwrap()[current] = [Some(cmd), None];
-        if recreated {
+            .end_frame_using(&frame, None, cmd, &[], &mut submitted);
+        if submitted {
+            self.outstanding.lock().unwrap().take();
+            self.pending_cmd.lock().unwrap()[current] = [Some(cmd), None];
+        } else {
+            self.cmd_list_pool.release(cmd);
+        }
+        if result? {
             self.rebuild_targets();
         }
         Ok(())
@@ -252,9 +258,9 @@ impl Surface for VulkanSurface {
                 .map_err(|e| GpuError::Backend(format!("end_command_buffer: {e}")))?;
         }
 
-        // from here the frame is submitted or failed for good; either way not dropped
+        // until the queue takes it the frame stays outstanding: a failure before that leaves the
+        // image acquired and the slot's fence unsignaled, and the next acquire gets both back
         let cmd = list.take_cmd();
-        self.outstanding.lock().unwrap().take();
         let locks = match list.lock_targets() {
             Ok(locks) => locks,
             Err(error) => {
@@ -268,6 +274,7 @@ impl Surface for VulkanSurface {
             .swapchain
             .end_frame_using(&frame.state, pre, cmd, &uses, &mut submitted);
         if submitted {
+            self.outstanding.lock().unwrap().take();
             locks.commit();
             self.pending_cmd.lock().unwrap()[current] = [Some(cmd), pre];
         } else {

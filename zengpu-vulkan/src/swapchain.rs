@@ -22,6 +22,10 @@ use crate::metal_layer::metal_layer_for;
 #[cfg(target_os = "macos")]
 use ash::ext;
 
+/// Most time one frame waits for the GPU, and again for an image. The caller is often a UI thread,
+/// and a driver that never answers must not hold it for good.
+const FRAME_WAIT_NS: u64 = 500_000_000;
+
 /// Per-image state, rebuilt on resize or surface loss.
 struct SwapchainResources {
     swapchain: vk::SwapchainKHR,
@@ -241,7 +245,8 @@ impl Swapchain {
     }
 
     /// Wait for the next in-flight slot, then acquire an image. `Skip` (minimised) and `Recreated`
-    /// both mean skip the frame, with no `end_frame` call.
+    /// both mean skip the frame, with no `end_frame` call. Fails with [`SurfaceError::Timeout`] when
+    /// either takes longer than half a second; the next call waits again.
     pub fn begin_frame(&self) -> Result<BeginFrame> {
         let (current, last_serial) = {
             let state = self.frame_state.lock().unwrap();
@@ -251,8 +256,11 @@ impl Swapchain {
         unsafe {
             self.inner
                 .device
-                .wait_for_fences(&[self.in_flight[current]], true, u64::MAX)
-                .map_err(|e| map_vk_err("wait_for_fences", e))?;
+                .wait_for_fences(&[self.in_flight[current]], true, FRAME_WAIT_NS)
+                .map_err(|e| match e {
+                    vk::Result::TIMEOUT => SurfaceError::Timeout.into(),
+                    e => map_vk_err("wait_for_fences", e),
+                })?;
         }
         self.inner.serials.complete(last_serial);
 
@@ -264,7 +272,7 @@ impl Swapchain {
         let index = match unsafe {
             self.swapchain_loader.acquire_next_image(
                 res.swapchain,
-                u64::MAX,
+                FRAME_WAIT_NS,
                 self.image_available[current],
                 vk::Fence::null(),
             )
@@ -646,6 +654,7 @@ pub(crate) fn map_surface_err(e: vk::Result) -> GpuError {
         vk::Result::ERROR_DEVICE_LOST => GpuError::DeviceLost,
         vk::Result::ERROR_OUT_OF_DATE_KHR => SurfaceError::Outdated.into(),
         vk::Result::ERROR_SURFACE_LOST_KHR => SurfaceError::Lost.into(),
+        vk::Result::TIMEOUT | vk::Result::NOT_READY => SurfaceError::Timeout.into(),
         vk::Result::ERROR_OUT_OF_HOST_MEMORY | vk::Result::ERROR_OUT_OF_DEVICE_MEMORY => {
             SurfaceError::OutOfMemory.into()
         }
