@@ -3,7 +3,9 @@
 
 use metal::foreign_types::ForeignType;
 use metal::{
-    ArgumentEncoder, Buffer, CompileOptions, DeviceRef, MTLResourceOptions, SamplerState, Texture,
+    ArgumentEncoder, Buffer, CompileOptions, DeviceRef, MTLPixelFormat, MTLResourceOptions,
+    MTLStorageMode, MTLTextureType, MTLTextureUsage, SamplerDescriptor, SamplerState, Texture,
+    TextureDescriptor,
 };
 use zengpu_hal::{GpuError, Result};
 
@@ -53,12 +55,12 @@ fragment float4 zengpu_table_probe(const device ZslTexture* zsl_textures [[buffe
 
 pub(crate) struct TextureTable {
     pub(crate) tier1: bool,
-    /// Holds `depth2d` textures, for `sample_compare`.
-    pub(crate) depth: bool,
     encoder: ArgumentEncoder,
     buffer: Buffer,
     /// Each slot's contents: passes make them resident, and compute binds them.
     bound: Vec<Option<(Texture, SamplerState)>>,
+    /// What a scrubbed slot points at, so no entry names a released texture.
+    placeholder: (Texture, SamplerState),
 }
 
 impl TextureTable {
@@ -80,13 +82,12 @@ impl TextureTable {
         let function = library
             .get_function("zengpu_table_probe", None)
             .map_err(|e| GpuError::Backend(format!("metal: depth table probe: {e}")))?;
-        let mut table = Self::from_encoder(
+        Ok(Some(Self::from_encoder(
             device,
             function.new_argument_encoder(DEPTH_TEXTURE_BUFFER_INDEX),
             false,
-        );
-        table.depth = true;
-        Ok(Some(table))
+            true,
+        )))
     }
 
     pub(crate) fn with_tier(device: &DeviceRef, tier1: bool) -> Result<Self> {
@@ -104,10 +105,30 @@ impl TextureTable {
             device,
             function.new_argument_encoder(TEXTURE_BUFFER_INDEX),
             tier1,
+            false,
         ))
     }
 
-    fn from_encoder(device: &DeviceRef, encoder: ArgumentEncoder, tier1: bool) -> Self {
+    fn from_encoder(
+        device: &DeviceRef,
+        encoder: ArgumentEncoder,
+        tier1: bool,
+        depth: bool,
+    ) -> Self {
+        let td = TextureDescriptor::new();
+        td.set_texture_type(MTLTextureType::D2);
+        td.set_pixel_format(if depth {
+            MTLPixelFormat::Depth32Float
+        } else {
+            MTLPixelFormat::RGBA8Unorm
+        });
+        td.set_width(1);
+        td.set_height(1);
+        td.set_usage(MTLTextureUsage::ShaderRead);
+        td.set_storage_mode(MTLStorageMode::Private);
+        let sd = SamplerDescriptor::new();
+        sd.set_support_argument_buffers(true);
+        let placeholder = (device.new_texture(&td), device.new_sampler(&sd));
         // one entry as the shader steps `zsl_textures[i]`: the encoded length, not rounded to the
         // encoder's alignment, which is larger on some GPUs (Intel: 16 and 32)
         let stride = encoder.encoded_length();
@@ -121,10 +142,10 @@ impl TextureTable {
         );
         Self {
             tier1,
-            depth: false,
             encoder,
             buffer,
             bound: vec![None; TABLE_CAPACITY as usize],
+            placeholder,
         }
     }
 
@@ -197,6 +218,18 @@ impl TextureTable {
         {
             *entry = None;
         }
+    }
+
+    /// Points a slot nobody has rebound at the placeholder. Call once no work can read the old
+    /// texture: `unbind` leaves the entry as it was for work still in flight.
+    pub(crate) fn scrub(&mut self, slot: u32) {
+        if self.tier1 || self.bound.get(slot as usize).is_none_or(Option::is_some) {
+            return;
+        }
+        self.encoder
+            .set_argument_buffer_to_element(u64::from(slot), &self.buffer, 0);
+        self.encoder.set_texture(0, &self.placeholder.0);
+        self.encoder.set_sampler_state(1, &self.placeholder.1);
     }
 
     pub(crate) fn buffer(&self) -> &Buffer {

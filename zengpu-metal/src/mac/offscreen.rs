@@ -72,14 +72,6 @@ impl Drop for OffscreenTarget {
         if let Ok(mut targets) = self.inner.targets.lock() {
             targets.remove(self.target);
         }
-        let removed = self
-            .inner
-            .textures
-            .lock()
-            .ok()
-            .and_then(|mut t| t.remove(self.texture));
-        if let (Some(t), Ok(mut table)) = (removed, self.inner.table.lock()) {
-            table.unbind(self.texture.index(), &t.tex);
-        }
+        self.inner.retire_texture(self.texture);
     }
 }

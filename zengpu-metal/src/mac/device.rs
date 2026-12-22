@@ -6,7 +6,7 @@ use std::ffi::c_void;
 use std::mem::{discriminant, take};
 use std::ptr::copy_nonoverlapping;
 use std::str::from_utf8;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -134,6 +134,10 @@ pub(crate) struct Inner {
     pub(crate) lost: AtomicBool,
     /// Signalled as each command buffer completes.
     pub(crate) completions: Arc<Completions>,
+    /// Buffers committed so far. A destroyed texture's slot waits for the next one to finish.
+    pub(crate) committed: AtomicU64,
+    /// Destroyed textures whose slots may still be read by work in flight.
+    pub(crate) retired: Mutex<Vec<RetiredTexture>>,
     /// Async submissions and their buffer slots. The host must not touch those buffers until done.
     pub(crate) in_flight: Mutex<Vec<(CommandBuffer, Vec<u32>)>>,
     /// The kernel count driven draws clamp their arguments with, built on first use.
@@ -141,6 +145,15 @@ pub(crate) struct Inner {
     pub(crate) query_pools: Mutex<SlotMap<marker::QueryPool, MetalQueryPool>>,
     /// Nanoseconds a GPU timestamp tick lasts, measured on first use.
     pub(crate) tick_ns: OnceLock<f32>,
+}
+
+/// A destroyed texture. Its slot index stays taken, and the texture alive, until `after` buffers
+/// have completed: a command list recorded before the destroy may sample the slot, and it
+/// commits as the next buffer or later.
+pub(crate) struct RetiredTexture {
+    index: u32,
+    _tex: Texture,
+    after: u64,
 }
 
 /// Completed-buffer count. Waiters block on the condvar instead of polling.
@@ -151,6 +164,10 @@ pub(crate) struct Completions {
 }
 
 impl Completions {
+    fn done(&self) -> u64 {
+        self.count.lock().map_or(0, |count| *count)
+    }
+
     fn ring(&self) {
         if let Ok(mut count) = self.count.lock() {
             *count += 1;
@@ -191,6 +208,7 @@ impl Inner {
     }
 
     pub(crate) fn commit(&self, cmd: &CommandBufferRef) {
+        self.committed.fetch_add(1, Ordering::AcqRel);
         let completions = Arc::clone(&self.completions);
         let handler = ConcreteBlock::new(move |_: &CommandBufferRef| completions.ring()).copy();
         cmd.add_completed_handler(&handler);
@@ -211,6 +229,61 @@ impl Inner {
         in_flight.retain(|(cmd, _)| !is_done(cmd));
         in_flight.push((cmd.to_owned(), slots));
         Ok(())
+    }
+
+    /// Destroys a texture handle. The slot index is not handed out again, and the texture lives,
+    /// until work that may sample the slot is done.
+    pub(crate) fn retire_texture(&self, handle: TextureHandle) -> Option<MetalTexture> {
+        let removed = self.textures.lock().ok()?.retire(handle)?;
+        if let Ok(mut table) = self.table.lock() {
+            table.unbind(handle.index(), &removed.tex);
+        }
+        if let Ok(mut depth) = self.depth_table.lock()
+            && let Some(depth) = depth.as_mut()
+        {
+            depth.unbind(handle.index(), &removed.tex);
+        }
+        if let Ok(mut retired) = self.retired.lock() {
+            retired.push(RetiredTexture {
+                index: handle.index(),
+                _tex: removed.tex.clone(),
+                after: self.committed.load(Ordering::Acquire) + 1,
+            });
+        }
+        self.reap_textures();
+        Some(removed)
+    }
+
+    /// Frees the slots of retired textures that no work in flight can read.
+    pub(crate) fn reap_textures(&self) {
+        let done = self.completions.done();
+        let freed: Vec<u32> = {
+            let Ok(mut retired) = self.retired.lock() else {
+                return;
+            };
+            let mut freed = Vec::new();
+            retired.retain(|r| {
+                let free = r.after <= done;
+                if free {
+                    freed.push(r.index);
+                }
+                !free
+            });
+            freed
+        };
+        for index in freed {
+            if let Ok(mut table) = self.table.lock() {
+                table.scrub(index);
+            }
+            if let Ok(mut depth) = self.depth_table.lock()
+                && let Some(depth) = depth.as_mut()
+            {
+                depth.scrub(index);
+            }
+            if let Ok(mut textures) = self.textures.lock() {
+                textures.release_retired(index);
+            }
+        }
     }
 
     pub(crate) fn commit_and_wait(&self, cmd: &CommandBufferRef) -> Result<()> {
@@ -316,9 +389,7 @@ impl DepthTarget {
 
 impl Drop for DepthTarget {
     fn drop(&mut self) {
-        if let Ok(mut textures) = self.inner.textures.lock() {
-            textures.remove(self.texture);
-        }
+        self.inner.retire_texture(self.texture);
     }
 }
 
@@ -443,6 +514,8 @@ impl MetalDevice {
                 last_submit: Mutex::new(None),
                 lost: AtomicBool::new(false),
                 completions: Arc::default(),
+                committed: AtomicU64::new(0),
+                retired: Mutex::new(Vec::new()),
                 in_flight: Mutex::new(Vec::new()),
                 count_clamp: OnceLock::new(),
                 query_pools: Mutex::new(SlotMap::default()),
@@ -1440,6 +1513,7 @@ impl GpuDevice for MetalDevice {
         td.set_usage(usage);
         td.set_storage_mode(self.inner.texture_storage(&desc));
         let tex = self.inner.device.new_texture(&td);
+        self.inner.reap_textures();
         Ok(lock(&self.inner.textures)?.insert(MetalTexture {
             tex,
             desc,
@@ -1710,27 +1784,12 @@ impl GpuDevice for MetalDevice {
     }
 
     fn destroy_texture(&self, texture: TextureHandle) {
-        let removed = self
-            .inner
-            .textures
-            .lock()
-            .ok()
-            .and_then(|mut t| t.remove(texture));
+        let removed = self.inner.retire_texture(texture);
         if let Some(t) = &removed
             && let Ok(mut views) = self.inner.level_views.lock()
         {
             for &(_, slot) in &t.level_slots {
                 views.release(slot);
-            }
-        }
-        if let Some(t) = removed {
-            if let Ok(mut table) = self.inner.table.lock() {
-                table.unbind(texture.index(), &t.tex);
-            }
-            if let Ok(mut depth) = self.inner.depth_table.lock()
-                && let Some(depth) = depth.as_mut()
-            {
-                depth.unbind(texture.index(), &t.tex);
             }
         }
     }

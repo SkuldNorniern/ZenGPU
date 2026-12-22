@@ -112,6 +112,25 @@ unsafe impl Sync for MetalSurface {}
 
 impl MetalSurface {
     fn apply(&self, config: SurfaceConfig) {
+        // no implicit animations: they ease the layer through half-sized frames while resizing
+        let transaction = Class::get("CATransaction");
+        if let Some(transaction) = transaction {
+            // SAFETY: plain class methods of Core Animation.
+            unsafe {
+                let _: () = msg_send![transaction, begin];
+                let _: () = msg_send![transaction, setDisableActions: YES];
+            }
+        }
+        self.apply_layer(config);
+        if let Some(transaction) = transaction {
+            // SAFETY: closes the transaction opened above.
+            unsafe {
+                let _: () = msg_send![transaction, commit];
+            }
+        }
+    }
+
+    fn apply_layer(&self, config: SurfaceConfig) {
         if let Some(Parent(parent)) = self.parent {
             // SAFETY: the view outlives the surface, as its handle promised; resizes come on the
             // main thread, after UIKit laid the view out.
@@ -123,10 +142,22 @@ impl MetalSurface {
         }
         self.layer
             .set_pixel_format(convert::pixel_format(config.format));
-        self.layer.set_drawable_size(CGSize::new(
+        let (width, height) = (
             f64::from(config.width.max(1)),
             f64::from(config.height.max(1)),
-        ));
+        );
+        self.layer.set_drawable_size(CGSize::new(width, height));
+        // the backing scale changes when the window crosses to another display, and nothing else
+        // updates a layer that was added by hand
+        // SAFETY: the layer is live; `bounds` is a plain read.
+        let bounds: CGRect = unsafe {
+            let raw: *mut Object = self.layer.as_ref() as *const MetalLayerRef as *mut Object;
+            msg_send![raw, bounds]
+        };
+        let scale = width / bounds.size.width;
+        if (1.0..=8.0).contains(&scale) {
+            self.layer.set_contents_scale(scale);
+        }
         // iOS always syncs to the display, and has no such setting.
         if cfg!(target_os = "macos") {
             self.layer
@@ -210,9 +241,12 @@ impl Surface for MetalSurface {
     }
 
     fn present(&self, frame: Self::Frame, list: Self::CommandList) -> Result<()> {
-        // the frame still goes out, then the error is returned
+        // a failed list skipped draws, so its drawable holds undefined pixels: the layer keeps its
+        // last good contents and the error is returned
         let (cmd, recorded, used) = list.finish();
-        cmd.present_drawable(&frame.drawable);
+        if recorded.is_none() {
+            cmd.present_drawable(&frame.drawable);
+        }
         self.inner.track(&cmd, used)?;
         self.inner.commit(&cmd);
         drop(frame);
