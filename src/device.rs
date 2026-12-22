@@ -7,9 +7,10 @@ use zengpu_hal::{
     ComputeOp, ComputePipelineDesc, ComputePipelineHints, DeviceLimits, DispatchOp, Fence, Format,
     FormatCaps, GpuDevice, GpuFence, HalCapabilities, HostBuffer, HostTransfer, ImageCodec,
     ImageCodecCaps, ImageDecodeRequest, ImageEncodeRequest, MemoryBudget, PeerCopyOp,
-    PipelineHandle, PipelineStats, QueryPoolHandle, QueueTicket, ReadSubmission, Result,
-    SamplerDesc, SamplerHandle, ShaderDesc, ShaderHandle, Submission, SubmissionStatus,
-    TextureDesc, TextureHandle, TextureRegion, TextureUsage, TextureWrite, UploadStats,
+    PipelineHandle, PipelineStats, QueryPoolHandle, QueueTicket, ReadSubmission, ReadbackStats,
+    Result, SamplerDesc, SamplerHandle, ShaderDesc, ShaderHandle, Submission, SubmissionStatus,
+    TextureDesc, TextureHandle, TextureRead, TextureReadback, TextureRegion, TextureUsage,
+    TextureWrite, TimedBatch, TimingDetail, UploadStats,
 };
 
 impl Debug for Device {
@@ -212,6 +213,26 @@ impl Device {
     /// Submission and staging counters since the device opened.
     pub fn upload_stats(&self) -> UploadStats {
         self.inner.upload_stats()
+    }
+
+    /// Reads many texture regions in one submission; see [`GpuDevice::read_textures`].
+    pub fn read_textures(&self, reads: &[TextureRead]) -> Result<TextureReadback> {
+        self.inner.read_textures(reads)
+    }
+
+    /// `read_textures` counters since the device opened.
+    pub fn readback_stats(&self) -> ReadbackStats {
+        self.inner.readback_stats()
+    }
+
+    /// `submit_batch` with GPU times; see [`TimedBatch`]. Fails as `submit_batch` does.
+    pub fn submit_batch_timed(
+        &self,
+        cycle_id: u64,
+        ops: &[DispatchOp<'_>],
+        detail: TimingDetail,
+    ) -> Result<TimedBatch<'_>> {
+        self.inner.submit_batch_timed(cycle_id, ops, detail)
     }
 
     pub fn copy_buffer_to_texture(
@@ -639,6 +660,14 @@ impl GpuDevice for Device {
         self.inner.destroy_timestamp_pool(pool)
     }
 
+    fn create_batch_timestamps(&self, count: u32) -> Result<QueryPoolHandle> {
+        self.inner.create_batch_timestamps(count)
+    }
+
+    fn timestamp_valid_bits(&self) -> u32 {
+        self.inner.timestamp_valid_bits()
+    }
+
     fn read_timestamp_pool(&self, pool: QueryPoolHandle) -> Result<Option<Vec<u64>>> {
         self.inner.read_timestamp_pool(pool)
     }
@@ -718,6 +747,14 @@ impl GpuDevice for Device {
 
     fn upload_stats(&self) -> UploadStats {
         self.inner.upload_stats()
+    }
+
+    fn read_textures(&self, reads: &[TextureRead]) -> Result<TextureReadback> {
+        self.inner.read_textures(reads)
+    }
+
+    fn readback_stats(&self) -> ReadbackStats {
+        self.inner.readback_stats()
     }
 
     fn copy_buffer_to_texture(

@@ -112,6 +112,10 @@ required-features = ["vulkan"]
 name = "heavy_compute"
 
 [[example]]
+name = "texture_readback"
+required-features = ["vulkan"]
+
+[[example]]
 name = "cube"
 required-features = ["vulkan"]
 
