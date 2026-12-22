@@ -332,6 +332,31 @@ impl VulkanDevice {
     pub fn unregister_render_target(&self, handle: TargetHandle) {
         self.render_targets.lock().unwrap().remove(handle);
     }
+
+    /// A timestamp pool whose queries are not reset yet.
+    pub(super) fn new_query_pool(&self, count: u32) -> Result<QueryPoolHandle> {
+        if count == 0 {
+            return Err(GpuError::Backend(
+                "timestamp query pool count must be non-zero".to_string(),
+            ));
+        }
+        let pool = unsafe {
+            self.inner.device.create_query_pool(
+                &vk::QueryPoolCreateInfo {
+                    query_type: vk::QueryType::TIMESTAMP,
+                    query_count: count,
+                    ..Default::default()
+                },
+                None,
+            )
+        }
+        .map_err(|e| GpuError::Backend(format!("vkCreateQueryPool: {e}")))?;
+        Ok(self
+            .query_pools
+            .lock()
+            .unwrap()
+            .insert(VulkanQueryPool { pool, count }))
+    }
 }
 
 impl GraphicsDevice for VulkanDevice {
@@ -355,34 +380,18 @@ impl GraphicsDevice for VulkanDevice {
     }
 
     fn create_query_pool(&self, count: u32) -> Result<QueryPoolHandle> {
-        if count == 0 {
-            return Err(GpuError::Backend(
-                "timestamp query pool count must be non-zero".to_string(),
-            ));
-        }
-        let pool = unsafe {
-            self.inner.device.create_query_pool(
-                &vk::QueryPoolCreateInfo {
-                    query_type: vk::QueryType::TIMESTAMP,
-                    query_count: count,
-                    ..Default::default()
-                },
-                None,
-            )
-        }
-        .map_err(|e| GpuError::Backend(format!("vkCreateQueryPool: {e}")))?;
-        if let Err(e) = self.one_shot_submit(|device, cmd| {
-            unsafe { device.cmd_reset_query_pool(cmd, pool, 0, count) };
-            Ok(())
-        }) {
-            unsafe { self.inner.device.destroy_query_pool(pool, None) };
+        let handle = self.new_query_pool(count)?;
+        let pool = self.query_pools.lock().unwrap().get(handle).map(|q| q.pool);
+        if let Some(pool) = pool
+            && let Err(e) = self.one_shot_submit(|device, cmd| {
+                unsafe { device.cmd_reset_query_pool(cmd, pool, 0, count) };
+                Ok(())
+            })
+        {
+            self.destroy_query_pool(handle);
             return Err(e);
         }
-        Ok(self
-            .query_pools
-            .lock()
-            .unwrap()
-            .insert(VulkanQueryPool { pool, count }))
+        Ok(handle)
     }
 
     fn destroy_query_pool(&self, pool: QueryPoolHandle) {

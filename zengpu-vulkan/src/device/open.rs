@@ -526,6 +526,7 @@ impl VulkanDevice {
             Err(e) => return Err(GpuError::Backend(format!("vkCreatePipelineCache: {e}"))),
         };
 
+        let read_pool = readback::ReadPool::new(Arc::clone(&inner));
         Ok(Self {
             inner,
             buffers: Arc::new(Mutex::new(SlotMap::new())),
@@ -542,6 +543,7 @@ impl VulkanDevice {
             async_cmd_pool,
             fence_pool,
             lifetime: Arc::new(Mutex::new(VulkanLifetimeState::default())),
+            read_pool,
             staging: Mutex::new(transfer::StagingRing::default()),
             queued: Mutex::new(transfer::QueuedWrites::default()),
             image_memory: Mutex::new(image_memory::ImageMemory::default()),

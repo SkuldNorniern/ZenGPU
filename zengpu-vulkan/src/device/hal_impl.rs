@@ -2,7 +2,8 @@ use super::*;
 use std::ptr::NonNull;
 use zengpu_hal::{
     BackendPreference, BufferCopyOp, ComputeCaps, DType, Format, FormatCaps, MmaShape,
-    PipelineStats, ReadSubmission, Reduction, TextureRegion, TextureWrite, TransferCaps,
+    PipelineStats, ReadSubmission, Reduction, TextureRead, TextureReadback, TextureRegion,
+    TextureWrite, TransferCaps,
 };
 
 impl GpuDevice for VulkanDevice {
@@ -176,7 +177,8 @@ impl GpuDevice for VulkanDevice {
             .image_memory
             .lock()
             .map_or(0, |mut memory| memory.trim(0));
-        self.trim_staging_memory() + self.trim_buffer_staging() + images
+        let reads = self.read_pool.trim(self.inner.serials.completed());
+        self.trim_staging_memory() + self.trim_buffer_staging() + images + reads
     }
 
     fn create_buffer(&self, desc: BufferDesc) -> Result<BufferHandle> {
@@ -640,6 +642,14 @@ impl GpuDevice for VulkanDevice {
 
     fn upload_stats(&self) -> zengpu_hal::UploadStats {
         self.upload_stats_impl()
+    }
+
+    fn read_textures(&self, reads: &[TextureRead]) -> Result<TextureReadback> {
+        self.read_textures_impl(reads)
+    }
+
+    fn readback_stats(&self) -> zengpu_hal::ReadbackStats {
+        self.read_pool.stats()
     }
 
     fn copy_buffer_to_texture(
@@ -1275,6 +1285,23 @@ impl GpuDevice for VulkanDevice {
 
     fn destroy_timestamp_pool(&self, pool: QueryPoolHandle) {
         GraphicsDevice::destroy_query_pool(self, pool)
+    }
+
+    fn create_batch_timestamps(&self, count: u32) -> Result<QueryPoolHandle> {
+        // no reset submit: every batch write resets its query first
+        self.new_query_pool(count)
+    }
+
+    fn timestamp_valid_bits(&self) -> u32 {
+        let families = unsafe {
+            self.inner
+                .shared
+                .instance
+                .get_physical_device_queue_family_properties(self.inner.physical)
+        };
+        families
+            .get(self.inner.queue_family as usize)
+            .map_or(0, |family| family.timestamp_valid_bits)
     }
 
     fn read_timestamp_pool(&self, pool: QueryPoolHandle) -> Result<Option<Vec<u64>>> {

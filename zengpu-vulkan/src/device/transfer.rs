@@ -16,7 +16,7 @@ use zengpu_hal::{
     Submission, TextureHandle, TextureRegion, TextureWrite, UsageError,
 };
 
-use super::VulkanDevice;
+use super::{VulkanDevice, VulkanTexture};
 use crate::barrier;
 
 /// Ring starts at this size and doubles up to `RING_MAX`.
@@ -819,60 +819,7 @@ impl VulkanDevice {
     ) -> Result<()> {
         let textures = self.textures.lock().unwrap();
         let tex = textures.get(texture).ok_or_else(stale_texture)?;
-        if !tex.usage.contains(needed) {
-            return Err(GpuError::InvalidUsage(UsageError::MissingUsage {
-                resource: "texture",
-                needed: if needed == vk::ImageUsageFlags::TRANSFER_DST {
-                    "TRANSFER_DST"
-                } else {
-                    "TRANSFER_SRC"
-                },
-            }));
-        }
-        let mip_w = tex
-            .extent
-            .width
-            .checked_shr(region.mip_level)
-            .unwrap_or(0)
-            .max(1);
-        let mip_h = tex
-            .extent
-            .height
-            .checked_shr(region.mip_level)
-            .unwrap_or(0)
-            .max(1);
-        let (bw, bh) = tex.hal_format.block_size();
-        let aligned = region.x.is_multiple_of(bw)
-            && region.y.is_multiple_of(bh)
-            && (region.width.is_multiple_of(bw) || region.x.saturating_add(region.width) == mip_w)
-            && (region.height.is_multiple_of(bh)
-                || region.y.saturating_add(region.height) == mip_h);
-        let inside = region.mip_level < tex.mip_levels
-            && region.layer < tex.array_layers
-            && region.width > 0
-            && region.height > 0
-            && region
-                .x
-                .checked_add(region.width)
-                .is_some_and(|r| r <= mip_w)
-            && region
-                .y
-                .checked_add(region.height)
-                .is_some_and(|b| b <= mip_h);
-        if inside && !aligned {
-            Err(GpuError::InvalidUsage(UsageError::BindingMismatch(
-                "block formats need block-aligned regions".into(),
-            )))
-        } else if inside {
-            Ok(())
-        } else {
-            Err(GpuError::InvalidUsage(UsageError::BindingMismatch(
-                format!(
-                    "region {region:?} is outside the {mip_w}x{mip_h} mip {} of a texture with {} mips and {} layers",
-                    region.mip_level, tex.mip_levels, tex.array_layers
-                ),
-            )))
-        }
+        region_in(tex, region, needed)
     }
 
     fn check_buffer(
@@ -1048,8 +995,69 @@ impl VulkanDevice {
     }
 }
 
-fn stale_texture() -> GpuError {
+pub(super) fn stale_texture() -> GpuError {
     GpuError::Backend("stale texture handle".into())
+}
+
+/// `region` lies inside `tex`, which has the `needed` usage.
+pub(super) fn region_in(
+    tex: &VulkanTexture,
+    region: TextureRegion,
+    needed: vk::ImageUsageFlags,
+) -> Result<()> {
+    if !tex.usage.contains(needed) {
+        return Err(GpuError::InvalidUsage(UsageError::MissingUsage {
+            resource: "texture",
+            needed: if needed == vk::ImageUsageFlags::TRANSFER_DST {
+                "TRANSFER_DST"
+            } else {
+                "TRANSFER_SRC"
+            },
+        }));
+    }
+    let mip_w = tex
+        .extent
+        .width
+        .checked_shr(region.mip_level)
+        .unwrap_or(0)
+        .max(1);
+    let mip_h = tex
+        .extent
+        .height
+        .checked_shr(region.mip_level)
+        .unwrap_or(0)
+        .max(1);
+    let (bw, bh) = tex.hal_format.block_size();
+    let aligned = region.x.is_multiple_of(bw)
+        && region.y.is_multiple_of(bh)
+        && (region.width.is_multiple_of(bw) || region.x.saturating_add(region.width) == mip_w)
+        && (region.height.is_multiple_of(bh) || region.y.saturating_add(region.height) == mip_h);
+    let inside = region.mip_level < tex.mip_levels
+        && region.layer < tex.array_layers
+        && region.width > 0
+        && region.height > 0
+        && region
+            .x
+            .checked_add(region.width)
+            .is_some_and(|r| r <= mip_w)
+        && region
+            .y
+            .checked_add(region.height)
+            .is_some_and(|b| b <= mip_h);
+    if inside && !aligned {
+        Err(GpuError::InvalidUsage(UsageError::BindingMismatch(
+            "block formats need block-aligned regions".into(),
+        )))
+    } else if inside {
+        Ok(())
+    } else {
+        Err(GpuError::InvalidUsage(UsageError::BindingMismatch(
+            format!(
+                "region {region:?} is outside the {mip_w}x{mip_h} mip {} of a texture with {} mips and {} layers",
+                region.mip_level, tex.mip_levels, tex.array_layers
+            ),
+        )))
+    }
 }
 
 /// Row pitch in texels, for a buffer-image copy. Block formats count whole blocks.
@@ -1076,7 +1084,7 @@ fn span_bytes(format: Format, region: TextureRegion, bytes_per_row: u32) -> u64 
 }
 
 /// Packed depth/stencil can't be copied yet. Same limit as metal.
-fn reject_packed(format: Format) -> Result<()> {
+pub(super) fn reject_packed(format: Format) -> Result<()> {
     if format == Format::Depth24PlusStencil8 {
         return Err(GpuError::Unsupported(
             "vulkan: packed depth/stencil transfers".into(),
@@ -1086,7 +1094,7 @@ fn reject_packed(format: Format) -> Result<()> {
 }
 
 /// Aspect a copy of `format` touches. Packed formats never get here.
-fn copy_aspect(format: Format) -> vk::ImageAspectFlags {
+pub(super) fn copy_aspect(format: Format) -> vk::ImageAspectFlags {
     if format == Format::Depth32Float {
         vk::ImageAspectFlags::DEPTH
     } else {
@@ -1094,7 +1102,7 @@ fn copy_aspect(format: Format) -> vk::ImageAspectFlags {
     }
 }
 
-fn subresource(region: TextureRegion, format: Format) -> vk::ImageSubresourceRange {
+pub(super) fn subresource(region: TextureRegion, format: Format) -> vk::ImageSubresourceRange {
     vk::ImageSubresourceRange {
         aspect_mask: copy_aspect(format),
         base_mip_level: region.mip_level,
@@ -1104,7 +1112,7 @@ fn subresource(region: TextureRegion, format: Format) -> vk::ImageSubresourceRan
     }
 }
 
-fn buffer_image_copy(
+pub(super) fn buffer_image_copy(
     region: TextureRegion,
     format: Format,
     offset: u64,

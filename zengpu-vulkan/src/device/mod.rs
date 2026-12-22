@@ -36,6 +36,7 @@ mod graphics;
 mod hal_impl;
 mod image_memory;
 mod open;
+mod readback;
 mod resources;
 mod submission;
 mod transfer;
@@ -385,6 +386,8 @@ pub struct VulkanDevice {
     pub(crate) async_cmd_pool: Arc<CmdListPool>,
     fence_pool: Arc<FencePool>,
     lifetime: Arc<Mutex<VulkanLifetimeState>>,
+    /// Staging of `read_textures`.
+    read_pool: Arc<readback::ReadPool>,
     /// Reused for host-visible uploads.
     staging: Mutex<transfer::StagingRing>,
     /// Texture writes waiting for `flush_texture_writes`.
@@ -590,7 +593,7 @@ impl Drop for VulkanDevice {
         #[cfg(debug_assertions)]
         {
             let mut outstanding = Vec::new();
-            if Arc::strong_count(&self.inner) > 4 {
+            if Arc::strong_count(&self.inner) > 5 {
                 outstanding.push("inner");
             }
             if Arc::strong_count(&self.buffers) > 1 {
