@@ -154,6 +154,8 @@ pub(crate) struct VulkanDeviceInner {
     pub compute_subgroup_sizes: Option<(u32, u32)>,
     pub compute_full_subgroups: bool,
     pub coop_matrix: bool,
+    /// bfloat16 cooperative matrices are enabled.
+    pub coop_bf16: bool,
     /// `VK_KHR_pipeline_executable_properties` enabled: stats-capture pipelines report
     /// resource use.
     pub pipeline_executable_info: bool,
@@ -8679,6 +8681,130 @@ mod tests {
     }
 
     #[test]
+    fn zsl_bf16_mma_runs_through_vulkan() {
+        use zengpu_shader::{ZslShader, zsl};
+
+        // A from a buffer, B from a `view`ed shared array; then B^T
+        const MMA_ZSL: ZslShader = zsl!(
+            @workgroup_size(32)
+            kernel bf16_mma(a: device buffer<bf16>, b: device buffer<u32x4>, c: device buffer<f32>, out: device mut buffer<f32>, out_t: device mut buffer<f32>) {
+                shared sb: array<bf16, 256>
+                view sb4: array<u32x4> = sb
+                let lane = local_id().x
+                sb4[lane] = b[lane]
+                barrier()
+                let fa: frag<bf16, 16, 16, a> = frag_load_a(a, 0, 16)
+                let fb: frag<bf16, 16, 16, b> = frag_load_b(sb, 0, 16)
+                let acc: frag<f32, 16, 16, acc> = frag_load_acc(c, 0, 16)
+                let done: frag<f32, 16, 16, acc> = mma(fa, fb, acc)
+                frag_store(out, 0, 16, done)
+                let ft: frag<bf16, 16, 16, b> = frag_load_b_t(sb, 0, 16)
+                frag_store(out_t, 0, 16, mma(fa, ft, frag_load_acc(c, 0, 16)))
+            }
+        );
+
+        let Some(dev) = try_device() else { return };
+        if !has_bf16_mma(&*dev) {
+            return;
+        }
+        let fa: Vec<f32> = (0..256).map(|i| bf16_round((i as f32).sin())).collect();
+        let fb: Vec<f32> = (0..256).map(|i| bf16_round((i as f32).cos())).collect();
+        let fc: Vec<f32> = (0..256).map(|i| (i % 11) as f32 - 5.0).collect();
+        let out = run_zsl(
+            &*dev,
+            &MMA_ZSL,
+            [32, 1, 1],
+            [1, 1, 1],
+            &[bf16_bytes(&fa), bf16_bytes(&fb), zsl_f32_bytes(&fc)],
+            &[1024, 1024],
+            &[],
+        );
+        for (trans, got) in [(false, &out[0]), (true, &out[1])] {
+            let got = zsl_bytes_f32(got);
+            for m in 0..16 {
+                for n in 0..16 {
+                    let mut s = fc[m * 16 + n];
+                    for k in 0..16 {
+                        let at = if trans { n * 16 + k } else { k * 16 + n };
+                        s += fa[m * 16 + k] * fb[at];
+                    }
+                    let got = got[m * 16 + n];
+                    assert!(
+                        (got - s).abs() <= 1e-4 * s.abs().max(1.0),
+                        "bf16 mma trans {trans} at ({m}, {n}): got {got} want {s}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn zsl_bf16_frag_elements_run_through_vulkan() {
+        use zengpu_shader::{ZslShader, zsl};
+
+        // loads from a buffer and from shared words (staged), then one add per element
+        const ELEMENTS_ZSL: ZslShader = zsl!(
+            @workgroup_size(32)
+            kernel bf16_elements(a: device buffer<bf16>, out: device mut buffer<f32>, staged: device mut buffer<f32>) {
+                shared tile: array<bf16, 256>
+                let lane = local_id().x
+                for i in 0..8 {
+                    tile[lane + i * 32] = a[lane + i * 32]
+                }
+                barrier()
+                let fa: frag<bf16, 16, 16, a> = frag_load_a(a, 0, 16)
+                let fs: frag<bf16, 16, 16, a> = frag_load_a(tile, 0, 16)
+                for i in 0..8 {
+                    fa = frag_set(fa, i, frag_get(fa, i) + 1.0)
+                }
+                for i in 0..8 {
+                    out[frag_row(fa, i) * 16 + frag_col(fa, i)] = frag_get(fa, i)
+                    staged[frag_row(fs, i) * 16 + frag_col(fs, i)] = frag_get(fs, i)
+                }
+            }
+        );
+
+        let Some(dev) = try_device() else { return };
+        if !has_bf16_mma(&*dev) {
+            return;
+        }
+        // small integers: exact in bf16 before and after the add
+        let a: Vec<f32> = (0..256).map(|i| (i % 100) as f32 - 50.0).collect();
+        let out = run_zsl(
+            &*dev,
+            &ELEMENTS_ZSL,
+            [32, 1, 1],
+            [1, 1, 1],
+            &[bf16_bytes(&a)],
+            &[1024, 1024],
+            &[],
+        );
+        let want: Vec<f32> = a.iter().map(|x| x + 1.0).collect();
+        assert_eq!(zsl_bytes_f32(&out[0]), want);
+        assert_eq!(zsl_bytes_f32(&out[1]), a);
+    }
+
+    fn has_bf16_mma(dev: &dyn GpuDevice) -> bool {
+        dev.compute_caps()
+            .mma
+            .iter()
+            .any(|s| s.a == zengpu_hal::DType::Bf16)
+    }
+
+    /// `x` rounded to bf16, ties to even.
+    fn bf16_round(x: f32) -> f32 {
+        let bits = x.to_bits();
+        f32::from_bits((bits + 0x7fff + ((bits >> 16) & 1)) & 0xffff_0000)
+    }
+
+    /// Bytes of values already exact in bf16.
+    fn bf16_bytes(v: &[f32]) -> Vec<u8> {
+        v.iter()
+            .flat_map(|x| ((x.to_bits() >> 16) as u16).to_le_bytes())
+            .collect()
+    }
+
+    #[test]
     fn compute_caps_match_the_device() {
         let Some(dev) = try_device() else { return };
         let caps = dev.compute_caps();
@@ -8719,6 +8845,10 @@ mod tests {
                 (zengpu_hal::DType::I8, zengpu_hal::DType::I32) => {
                     (vk::ComponentTypeKHR::SINT8, vk::ComponentTypeKHR::SINT32)
                 }
+                (zengpu_hal::DType::Bf16, zengpu_hal::DType::F32) => (
+                    cooperative::COMPONENT_BFLOAT16,
+                    vk::ComponentTypeKHR::FLOAT32,
+                ),
                 other => panic!("unexpected shape types: {other:?}"),
             };
             assert!(
@@ -8741,6 +8871,11 @@ mod tests {
                     vk::ComponentTypeKHR::SINT32,
                     zengpu_hal::DType::I8,
                 ),
+                (
+                    cooperative::COMPONENT_BFLOAT16,
+                    vk::ComponentTypeKHR::FLOAT32,
+                    zengpu_hal::DType::Bf16,
+                ),
             ] {
                 let available = supported.iter().any(|p| {
                     (p.m_size, p.n_size, p.k_size) == (16, 16, 16)
@@ -8748,7 +8883,8 @@ mod tests {
                         && p.saturating_accumulation == vk::FALSE
                         && (p.a_type, p.b_type, p.c_type, p.result_type) == (a, a, c, c)
                 });
-                assert_eq!(caps.mma.iter().any(|s| s.a == dtype), available);
+                let enabled = dtype != zengpu_hal::DType::Bf16 || native.inner.coop_bf16;
+                assert_eq!(caps.mma.iter().any(|s| s.a == dtype), available && enabled);
             }
         }
     }

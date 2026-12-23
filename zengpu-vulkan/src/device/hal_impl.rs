@@ -92,6 +92,12 @@ impl GpuDevice for VulkanDevice {
                         vk::ComponentTypeKHR::SINT32,
                         vk::ComponentTypeKHR::SINT32,
                     ) => (DType::I8, DType::I8, DType::I32),
+                    (
+                        cooperative::COMPONENT_BFLOAT16,
+                        cooperative::COMPONENT_BFLOAT16,
+                        vk::ComponentTypeKHR::FLOAT32,
+                        vk::ComponentTypeKHR::FLOAT32,
+                    ) if inner.coop_bf16 => (DType::Bf16, DType::Bf16, DType::F32),
                     _ => continue,
                 };
                 let shape = MmaShape {
@@ -886,6 +892,10 @@ impl GpuDevice for VulkanDevice {
         const FLOAT64: u32 = 10;
         if declares_capability(words, FLOAT64) && !self.inner.features.contains(Features::FLOAT64) {
             return Err(GpuError::UnsupportedFeatures(Features::FLOAT64));
+        }
+        const BFLOAT16_TYPE_KHR: u32 = 5116;
+        if declares_capability(words, BFLOAT16_TYPE_KHR) && !self.inner.coop_bf16 {
+            return Err(GpuError::Unsupported("bfloat16 is unavailable".into()));
         }
         let coop = uses_cooperative_matrix(words);
         if coop {

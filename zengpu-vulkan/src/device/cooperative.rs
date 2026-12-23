@@ -2,6 +2,33 @@
 
 use super::*;
 
+// `VK_KHR_shader_bfloat16`, newer than ash
+pub(super) const BFLOAT16_EXTENSION: &CStr = c"VK_KHR_shader_bfloat16";
+pub(super) const COMPONENT_BFLOAT16: vk::ComponentTypeKHR =
+    vk::ComponentTypeKHR::from_raw(1_000_141_000);
+
+/// `VkPhysicalDeviceShaderBfloat16FeaturesKHR`
+#[repr(C)]
+pub(super) struct Bfloat16Features {
+    pub s_type: vk::StructureType,
+    pub p_next: *mut c_void,
+    pub shader_bfloat16_type: vk::Bool32,
+    pub shader_bfloat16_dot_product: vk::Bool32,
+    pub shader_bfloat16_cooperative_matrix: vk::Bool32,
+}
+
+impl Default for Bfloat16Features {
+    fn default() -> Self {
+        Self {
+            s_type: vk::StructureType::from_raw(1_000_141_000),
+            p_next: null_mut(),
+            shader_bfloat16_type: vk::FALSE,
+            shader_bfloat16_dot_product: vk::FALSE,
+            shader_bfloat16_cooperative_matrix: vk::FALSE,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct MatrixType {
     component: vk::ComponentTypeKHR,
@@ -54,6 +81,10 @@ pub(super) fn validate(
             }
             (22, Some(id), [16]) => {
                 components.insert(id, vk::ComponentTypeKHR::FLOAT16);
+            }
+            // FPEncoding BFloat16KHR
+            (22, Some(id), [16, 0]) => {
+                components.insert(id, COMPONENT_BFLOAT16);
             }
             (22, Some(id), [32]) => {
                 components.insert(id, vk::ComponentTypeKHR::FLOAT32);

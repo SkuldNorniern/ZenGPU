@@ -72,6 +72,11 @@ impl VulkanDevice {
         supported_coop.p_next = &mut supported_storage16 as *mut _ as *mut c_void;
         supported_storage16.p_next = &mut supported_wg_explicit as *mut _ as *mut c_void;
         supported_wg_explicit.p_next = &mut supported_pipe_exec as *mut _ as *mut c_void;
+        let mut supported_bf16 = cooperative::Bfloat16Features::default();
+        let bf16_extension = supports_extension(cooperative::BFLOAT16_EXTENSION);
+        if bf16_extension {
+            supported_pipe_exec.p_next = &mut supported_bf16 as *mut _ as *mut c_void;
+        }
         let mut supported_features2 = vk::PhysicalDeviceFeatures2 {
             p_next: &mut supported_v12 as *mut _ as *mut c_void,
             ..Default::default()
@@ -228,6 +233,10 @@ impl VulkanDevice {
             && supported_coop.cooperative_matrix == vk::TRUE
             && supported_v12.vulkan_memory_model == vk::TRUE
             && f16i8_supported;
+        let coop_bf16 = coop_supported
+            && bf16_extension
+            && supported_bf16.shader_bfloat16_type == vk::TRUE
+            && supported_bf16.shader_bfloat16_cooperative_matrix == vk::TRUE;
         let timeline_enabled = supported_v12.timeline_semaphore == vk::TRUE;
         #[cfg(test)]
         let shared_only = SHARED_QUEUES_ONLY.load(Ordering::Acquire);
@@ -331,6 +340,8 @@ impl VulkanDevice {
                 fragment_stores_and_atomics: on(graphics_stores),
                 vertex_pipeline_stores_and_atomics: on(graphics_stores),
                 shader_int64: on(atomic_u64),
+                // 2-byte bf16 shared elements
+                shader_int16: supported_features.shader_int16,
                 shader_float64: on(float64),
                 ..Default::default()
             },
@@ -388,6 +399,16 @@ impl VulkanDevice {
             extensions.push(khr::cooperative_matrix::NAME.as_ptr());
             coop_feat.p_next = features2.p_next;
             features2.p_next = &mut coop_feat as *mut _ as *mut c_void;
+        }
+        let mut bf16_feat = cooperative::Bfloat16Features {
+            shader_bfloat16_type: vk::TRUE,
+            shader_bfloat16_cooperative_matrix: vk::TRUE,
+            ..Default::default()
+        };
+        if coop_bf16 {
+            extensions.push(cooperative::BFLOAT16_EXTENSION.as_ptr());
+            bf16_feat.p_next = features2.p_next;
+            features2.p_next = &mut bf16_feat as *mut _ as *mut c_void;
         }
 
         let device_create_info = vk::DeviceCreateInfo {
@@ -488,6 +509,7 @@ impl VulkanDevice {
             compute_full_subgroups: compute_subgroup_sizes.is_some()
                 && supported_subgroup_size.compute_full_subgroups == vk::TRUE,
             coop_matrix: coop_supported,
+            coop_bf16,
             pipeline_executable_info: pipe_exec_supported,
             dynamic_rendering,
             draw_indirect_count,
