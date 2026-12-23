@@ -3003,6 +3003,31 @@ mod tests {
         }
     }
 
+    /// A mapped buffer a pending list still reads takes a queued write, not a refusal.
+    #[test]
+    fn queued_writes_reach_a_busy_mapped_buffer() {
+        let Some(dev) = try_graphics_device() else {
+            return;
+        };
+        let device = vulkan(&dev);
+        let vertex = device
+            .create_buffer(BufferDesc {
+                size: 16,
+                usage: BufferUsage::VERTEX | BufferUsage::READBACK,
+                memory: MemoryUsage::Upload,
+            })
+            .unwrap();
+        let mut list = device.create_command_list().unwrap();
+        list.set_vertex_buffer(0, vertex, 0);
+        let serial = device.submit_list(list).unwrap();
+        let data: Vec<u8> = (1..=16).collect();
+        let write = device.submit_write_buffer(0, vertex, 0, &data).unwrap();
+        write.wait(Duration::from_secs(5)).unwrap();
+        device.wait_serial(serial).unwrap();
+        assert_eq!(device.read_buffer(vertex, 0, 16).unwrap(), data);
+        device.destroy_buffer(vertex);
+    }
+
     /// A list dropped without a submit gives its buffer back, so no new command pool is made.
     #[test]
     fn dropped_lists_reuse_their_command_buffer() {

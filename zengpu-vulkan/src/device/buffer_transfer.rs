@@ -127,7 +127,8 @@ impl VulkanDevice {
                 ),
             )));
         }
-        if mapped || data.is_empty() {
+        // a busy mapped target takes the queued copy, which runs after the work still reading it
+        if data.is_empty() || (mapped && !self.slot_busy(target.index())) {
             self.write_buffer(target, offset, data)?;
             return Ok(Box::new(zengpu_hal::CompletedSubmission::new(cycle)));
         }
