@@ -5,8 +5,8 @@
 
 mod ffi;
 mod h264;
+mod packets;
 mod session;
-mod vp9;
 
 use std::ptr::null;
 use std::sync::{Arc, Mutex};
@@ -28,7 +28,11 @@ use session::{Format, Session, create};
 const MAX_SIZE: (u32, u32) = (4096, 2304);
 
 /// The codecs known here, with Apple's codes.
-const CODECS: [(VideoCodec, u32); 2] = [(VideoCodec::H264, ffi::H264), (VideoCodec::Vp9, ffi::VP9)];
+const CODECS: [(VideoCodec, u32); 3] = [
+    (VideoCodec::H264, ffi::H264),
+    (VideoCodec::Vp9, ffi::VP9),
+    (VideoCodec::Av1, ffi::AV1),
+];
 
 /// Decoders by handle, each with its own lock. `None` once destroyed.
 type Decoders = Mutex<SlotMap<marker::VideoDecoder, Arc<Mutex<Option<Decoder>>>>>;
@@ -113,7 +117,7 @@ impl VideoUnit {
 /// One stream's decoder.
 enum Decoder {
     H264(h264::Decoder),
-    Vp9(Box<vp9::Decoder>),
+    Packets(Box<packets::Decoder>),
 }
 
 // SAFETY: CoreFoundation, VideoToolbox and CoreVideo objects may move between threads.
@@ -121,24 +125,27 @@ unsafe impl Send for Decoder {}
 
 impl Decoder {
     fn new(codec: VideoCodec, units: &[&[u8]]) -> Result<Self> {
-        match codec {
-            VideoCodec::H264 => h264::Decoder::new(units).map(Self::H264),
-            VideoCodec::Vp9 => vp9::Decoder::new(units).map(|decoder| Self::Vp9(Box::new(decoder))),
-            _ => Err(GpuError::Unsupported(format!("decoding {codec:?}"))),
-        }
+        let stream = match codec {
+            VideoCodec::H264 => return h264::Decoder::new(units).map(Self::H264),
+            VideoCodec::Vp9 => packets::Stream::vp9(),
+            VideoCodec::Av1 => packets::Stream::av1(),
+            _ => return Err(GpuError::Unsupported(format!("decoding {codec:?}"))),
+        };
+        let decoder = packets::Decoder::new(stream, units)?;
+        Ok(Self::Packets(Box::new(decoder)))
     }
 
     fn info(&self) -> Result<VideoInfo> {
         match self {
             Self::H264(decoder) => decoder.info(),
-            Self::Vp9(decoder) => Ok(decoder.info()),
+            Self::Packets(decoder) => Ok(decoder.info()),
         }
     }
 
     fn reset(&mut self) {
         match self {
             Self::H264(decoder) => decoder.reset(),
-            Self::Vp9(decoder) => decoder.reset(),
+            Self::Packets(decoder) => decoder.reset(),
         }
     }
 
@@ -151,7 +158,7 @@ impl Decoder {
     ) -> Result<Submission> {
         match self {
             Self::H264(decoder) => decoder.decode(device, unit, units, planes),
-            Self::Vp9(decoder) => decoder.decode(device, unit, units, planes),
+            Self::Packets(decoder) => decoder.decode(device, unit, units, planes),
         }
     }
 }

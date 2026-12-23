@@ -14,6 +14,8 @@ pub(super) type Status = i32;
 pub(super) const H264: u32 = u32::from_be_bytes(*b"avc1");
 /// `kCMVideoCodecType_VP9`.
 pub(super) const VP9: u32 = u32::from_be_bytes(*b"vp09");
+/// `kCMVideoCodecType_AV1`.
+pub(super) const AV1: u32 = u32::from_be_bytes(*b"av01");
 /// Luma, then Cb and Cr together, of 16 to 235 or of the full range.
 pub(super) const NV12_VIDEO_RANGE: u32 = u32::from_be_bytes(*b"420v");
 pub(super) const NV12_FULL_RANGE: u32 = u32::from_be_bytes(*b"420f");
