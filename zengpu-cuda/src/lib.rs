@@ -444,15 +444,6 @@ fn cache_write(base: &Path, key: u64, image: &ModuleImage) {
     }
 }
 
-fn check_buffer_range(offset: u64, bytes: u64, capacity: u64) -> Result<()> {
-    if offset.checked_add(bytes).is_none_or(|end| end > capacity) {
-        return Err(GpuError::InvalidUsage(UsageError::BindingMismatch(
-            format!("cuda: buffer range at {offset} of length {bytes} exceeds {capacity}"),
-        )));
-    }
-    Ok(())
-}
-
 /// Convert a byte count to the driver's `size_t`, failing instead of truncating.
 fn driver_len(n: impl TryInto<usize>) -> Result<usize> {
     n.try_into().map_err(|_| {
@@ -644,7 +635,6 @@ impl CudaAdapter {
                 sm,
                 mem_pool,
                 events: Arc::new(EventPool(Mutex::new(Vec::new()))),
-                staging: Mutex::new(None),
                 pinned: Arc::new(PinnedPool(Mutex::new(Vec::new()))),
                 graphs: Mutex::new(GraphCache::default()),
                 images: Mutex::new(HashMap::new()),
@@ -727,59 +717,6 @@ struct CudaLifetimeState {
     in_flight: usize,
     deferred: Vec<DeferredCudaResource>,
     hazards: HashMap<u64, BufferHazard>,
-}
-
-/// Pinned staging buffer size. 4 MiB measured fastest of 4, 8, and 16 MiB on an RTX 4090 (WSL),
-/// though the gap is within noise.
-const STAGING_CHUNK: usize = 4 << 20;
-
-/// Host transfers this size or larger use the pinned double buffer. Smaller ones are one
-/// synchronous driver copy.
-const STAGING_MIN: usize = 1 << 20;
-
-/// Two pinned host buffers, each with an event on its last DMA. `pending[i]` is set while a DMA
-/// from `bufs[i]` may be in flight.
-struct Staging {
-    bufs: [*mut c_void; 2],
-    events: [sys::CUevent; 2],
-    pending: [bool; 2],
-}
-
-impl Staging {
-    /// Allocate buffers and events. Context must be current.
-    fn new() -> Result<Self> {
-        let mut st = Staging {
-            bufs: [ptr::null_mut(); 2],
-            events: [ptr::null_mut(); 2],
-            pending: [false; 2],
-        };
-        for buf in &mut st.bufs {
-            // SAFETY: writes one pinned allocation pointer into `buf`.
-            cu(unsafe {
-                sys::cuMemHostAlloc(buf as *mut *mut c_void, driver_len(STAGING_CHUNK)?, 0)
-            })?;
-        }
-        for ev in &mut st.events {
-            cu(unsafe { sys::cuEventCreate(ev, sys::CU_EVENT_DISABLE_TIMING) })?;
-        }
-        Ok(st)
-    }
-}
-
-impl Drop for Staging {
-    fn drop(&mut self) {
-        // SAFETY: only called with the context current (see CudaShared); null
-        for &buf in &self.bufs {
-            if !buf.is_null() {
-                unsafe { sys::cuMemFreeHost(buf) };
-            }
-        }
-        for &ev in &self.events {
-            if !ev.is_null() {
-                unsafe { sys::cuEventDestroy_v2(ev) };
-            }
-        }
-    }
 }
 
 /// Host copies this large or larger are split across threads. One core cannot keep up with the copy
@@ -1445,8 +1382,6 @@ struct CudaShared {
     mem_pool: sys::CUmemoryPool,
     /// Timing-disabled events recycled between submissions.
     events: Arc<EventPool>,
-    /// Pinned staging for large host transfers, allocated on first use.
-    staging: Mutex<Option<Staging>>,
     pinned: Arc<PinnedPool>,
     graphs: Mutex<GraphCache>,
     /// Device images compiled by this process, keyed by [`cache_key`]. One source compiles once per
@@ -1894,115 +1829,6 @@ impl CudaShared {
             images.insert(key, Arc::clone(image));
         }
     }
-
-    /// Copies host `src` to device `dst`. The context must be current, and `ctx_lock` must be held.
-    fn htod(&self, dst: u64, src: &[u8]) -> Result<()> {
-        if src.len() < STAGING_MIN {
-            // SAFETY: `src` is valid for `src.len()` bytes. Pageable memory is staged before
-            cu(unsafe {
-                sys::cuMemcpyHtoDAsync_v2(
-                    dst,
-                    src.as_ptr() as *const c_void,
-                    driver_len(src.len())?,
-                    self.stream,
-                )
-            })?;
-            return self.sync_stream();
-        }
-        let mut guard = self.staging.lock().map_err(|_| GpuError::DeviceLost)?;
-        if guard.is_none() {
-            *guard = Some(Staging::new()?);
-        }
-        let st = guard.as_mut().unwrap();
-        for (i, chunk) in src.chunks(STAGING_CHUNK).enumerate() {
-            let b = i % 2;
-            if st.pending[b] {
-                wait_event(st.events[b])?;
-                st.pending[b] = false;
-            }
-            // SAFETY: `bufs[b]` is a live `STAGING_CHUNK`-byte pinned allocation, and `chunk.len()`
-            unsafe { ptr::copy_nonoverlapping(chunk.as_ptr(), st.bufs[b] as *mut u8, chunk.len()) };
-            let off = (i * STAGING_CHUNK) as u64;
-            // SAFETY: the destination range was bounds-checked by the caller.
-            cu(unsafe {
-                sys::cuMemcpyHtoDAsync_v2(
-                    dst + off,
-                    st.bufs[b] as *const c_void,
-                    driver_len(chunk.len())?,
-                    self.stream,
-                )
-            })?;
-            cu(unsafe { sys::cuEventRecord(st.events[b], self.stream) })?;
-            st.pending[b] = true;
-        }
-        for (pending, &ev) in st.pending.iter_mut().zip(&st.events) {
-            if *pending {
-                wait_event(ev)?;
-                *pending = false;
-            }
-        }
-        Ok(())
-    }
-
-    /// Copies device `src` into host `dst`. The context must be current, and `ctx_lock` must
-    /// be held.
-    fn dtoh(&self, src: u64, dst: &mut [u8]) -> Result<()> {
-        if dst.len() < STAGING_MIN {
-            // SAFETY: `dst` is a valid mutable host slice of `dst.len()` bytes, borrowed until the
-            cu(unsafe {
-                sys::cuMemcpyDtoHAsync_v2(
-                    dst.as_mut_ptr() as *mut c_void,
-                    src,
-                    driver_len(dst.len())?,
-                    self.stream,
-                )
-            })?;
-            return self.sync_stream();
-        }
-        let mut guard = self.staging.lock().map_err(|_| GpuError::DeviceLost)?;
-        if guard.is_none() {
-            *guard = Some(Staging::new()?);
-        }
-        let st = guard.as_mut().unwrap();
-        let total = dst.len();
-        let chunk = |j: usize| {
-            let off = j * STAGING_CHUNK;
-            (off, STAGING_CHUNK.min(total - off))
-        };
-        let chunks = total.div_ceil(STAGING_CHUNK);
-        for i in 0..=chunks {
-            if i < chunks {
-                let b = i % 2;
-                let (off, len) = chunk(i);
-                if st.pending[b] {
-                    wait_event(st.events[b])?;
-                    st.pending[b] = false;
-                }
-                // SAFETY: `bufs[b]` is a live `STAGING_CHUNK`-byte pinned allocation, `len` is at
-                cu(unsafe {
-                    sys::cuMemcpyDtoHAsync_v2(
-                        st.bufs[b],
-                        src + off as u64,
-                        driver_len(len)?,
-                        self.stream,
-                    )
-                })?;
-                cu(unsafe { sys::cuEventRecord(st.events[b], self.stream) })?;
-                st.pending[b] = true;
-            }
-            if i > 0 {
-                let j = i - 1;
-                let b = j % 2;
-                let (off, len) = chunk(j);
-                wait_event(st.events[b])?;
-                st.pending[b] = false;
-                // SAFETY: the DMA into bufs[b] completed (waited above), so the first `len` bytes
-                let staged = unsafe { slice::from_raw_parts(st.bufs[b] as *const u8, len) };
-                dst[off..off + len].copy_from_slice(staged);
-            }
-        }
-        Ok(())
-    }
 }
 
 impl Drop for CudaShared {
@@ -2014,9 +1840,6 @@ impl Drop for CudaShared {
             unsafe { sys::cuStreamSynchronize(self.download_stream) };
             if let Ok(graphs) = self.graphs.get_mut() {
                 graphs.clear();
-            }
-            if let Ok(staging) = self.staging.get_mut() {
-                *staging = None;
             }
             if let Ok(mut pinned) = self.pinned.0.lock() {
                 for block in pinned.drain(..) {
@@ -2858,28 +2681,10 @@ impl GpuDevice for CudaDevice {
             .ok_or_else(|| GpuError::Backend("cuda: invalid buffer handle".into()))
     }
 
+    // Like HIP: ordered behind pending work on `buffer` by its hazard events, not refused.
     fn write_buffer(&self, buffer: BufferHandle, offset: u64, data: &[u8]) -> Result<()> {
-        self.shared.with_current(|| {
-            let buffers = self.buffers.lock().map_err(|_| GpuError::DeviceLost)?;
-            let cb = buffers
-                .get(buffer)
-                .copied()
-                .ok_or_else(|| GpuError::Backend("cuda: invalid buffer handle".into()))?;
-            if self
-                .lifetime
-                .lock()
-                .map_err(|_| GpuError::DeviceLost)?
-                .in_flight
-                != 0
-            {
-                return Err(GpuError::InvalidUsage(UsageError::BindingMismatch(
-                    "write_buffer cannot mutate buffers while an asynchronous submission is pending"
-                        .into(),
-                )));
-            }
-            check_buffer_range(offset, data.len() as u64, cb.len)?;
-            self.shared.htod(cb.ptr + offset, data)
-        })
+        self.submit_write_buffer(0, buffer, offset, data)?
+            .wait(Duration::MAX)
     }
 
     fn read_buffer(&self, buffer: BufferHandle, offset: u64, len: u64) -> Result<Vec<u8>> {
@@ -2904,42 +2709,8 @@ impl GpuDevice for CudaDevice {
     }
 
     fn read_buffer_into(&self, buffer: BufferHandle, offset: u64, dst: &mut [u8]) -> Result<()> {
-        self.shared.with_current(|| {
-            let buffers = self.buffers.lock().map_err(|_| GpuError::DeviceLost)?;
-            let cb = buffers
-                .get(buffer)
-                .copied()
-                .ok_or_else(|| GpuError::Backend("cuda: invalid buffer handle".into()))?;
-            if !cb.usage.contains(BufferUsage::READBACK) {
-                return Err(GpuError::InvalidUsage(UsageError::MissingUsage {
-                    resource: "buffer",
-                    needed: "READBACK",
-                }));
-            }
-            if self
-                .lifetime
-                .lock()
-                .map_err(|_| GpuError::DeviceLost)?
-                .in_flight
-                != 0
-            {
-                return Err(GpuError::InvalidUsage(UsageError::BindingMismatch(
-                    "read_buffer cannot observe buffers while an asynchronous submission is pending"
-                        .into(),
-                )));
-            }
-            let end = offset.checked_add(dst.len() as u64).ok_or_else(|| {
-                GpuError::InvalidUsage(UsageError::BindingMismatch(
-                    "cuda: read range overflows u64".into(),
-                ))
-            })?;
-            if end > cb.len {
-                return Err(GpuError::InvalidUsage(UsageError::BindingMismatch(
-                    format!("cuda: read range {offset}..{end} exceeds {}", cb.len),
-                )));
-            }
-            self.shared.dtoh(cb.ptr + offset, dst)
-        })
+        self.submit_read_buffer(0, buffer, offset, dst.len() as u64)?
+            .read_into(dst)
     }
 
     fn copy_buffer(
@@ -2950,74 +2721,17 @@ impl GpuDevice for CudaDevice {
         dst_offset: u64,
         len: u64,
     ) -> Result<()> {
-        self.shared.with_current(|| {
-            let buffers = self.buffers.lock().map_err(|_| GpuError::DeviceLost)?;
-            if self
-                .lifetime
-                .lock()
-                .map_err(|_| GpuError::DeviceLost)?
-                .in_flight
-                != 0
-            {
-                return Err(GpuError::InvalidUsage(UsageError::BindingMismatch(
-                    "copy_buffer cannot run while an asynchronous submission is pending".into(),
-                )));
-            }
-            let src_buf = buffers
-                .get(src)
-                .copied()
-                .ok_or_else(|| GpuError::Backend("cuda: invalid source buffer handle".into()))?;
-            let dst_buf = buffers.get(dst).copied().ok_or_else(|| {
-                GpuError::Backend("cuda: invalid destination buffer handle".into())
-            })?;
-            if !src_buf.usage.contains(BufferUsage::TRANSFER_SRC) {
-                return Err(GpuError::InvalidUsage(UsageError::MissingUsage {
-                    resource: "source buffer",
-                    needed: "TRANSFER_SRC",
-                }));
-            }
-            if !dst_buf.usage.contains(BufferUsage::TRANSFER_DST) {
-                return Err(GpuError::InvalidUsage(UsageError::MissingUsage {
-                    resource: "destination buffer",
-                    needed: "TRANSFER_DST",
-                }));
-            }
-            if src == dst {
-                return Err(GpuError::InvalidUsage(UsageError::BindingMismatch(
-                    "copy_buffer requires distinct source and destination buffers".into(),
-                )));
-            }
-            let src_end = src_offset.checked_add(len).ok_or_else(|| {
-                GpuError::InvalidUsage(UsageError::BindingMismatch(
-                    "source copy range overflows u64".into(),
-                ))
-            })?;
-            let dst_end = dst_offset.checked_add(len).ok_or_else(|| {
-                GpuError::InvalidUsage(UsageError::BindingMismatch(
-                    "destination copy range overflows u64".into(),
-                ))
-            })?;
-            if src_end > src_buf.len || dst_end > dst_buf.len {
-                return Err(GpuError::InvalidUsage(UsageError::BindingMismatch(
-                    format!(
-                        "copy ranges src {src_offset}..{src_end}/{} dst {dst_offset}..{dst_end}/{}",
-                        src_buf.len, dst_buf.len
-                    ),
-                )));
-            }
-            if len == 0 {
-                return Ok(());
-            }
-            cu(unsafe {
-                sys::cuMemcpyDtoDAsync_v2(
-                    dst_buf.ptr + dst_offset,
-                    src_buf.ptr + src_offset,
-                    driver_len(len)?,
-                    self.shared.stream,
-                )
-            })?;
-            self.shared.sync_stream()
-        })
+        self.submit_compute_ops(
+            0,
+            &[ComputeOp::CopyBuffer(BufferCopyOp {
+                src,
+                src_offset,
+                dst,
+                dst_offset,
+                len,
+            })],
+        )?
+        .wait(Duration::MAX)
     }
 
     fn destroy_buffer(&self, buffer: BufferHandle) {
@@ -4491,7 +4205,8 @@ mod tests {
                 grid,
             )
             .unwrap();
-        assert!(device.write_buffer(buf_a, 0, &[0; 4]).is_err());
+        // Waits for the pending reads of `buf_a`, then writes.
+        device.write_buffer(buf_a, 0, &[0; 4]).unwrap();
         let retired_sum_index = buf_sum.index();
         device.destroy_buffer(buf_sum);
         device.destroy_pipeline(pipeline);
@@ -4533,13 +4248,13 @@ mod tests {
         device.destroy_buffer(second_out);
     }
 
-    /// Round trip of a size that is not a multiple of `STAGING_CHUNK`, at an odd offset, through
+    /// Round trip of a size that is not a multiple of `UPLOAD_CHUNK`, at an odd offset, through
     /// the write and read paths.
     #[test]
     fn staged_transfers_round_trip_unaligned_size_and_offset() {
         let Some(device) = cuda_device() else { return };
         const OFFSET: u64 = 7;
-        const LEN: usize = 3 * STAGING_CHUNK + 12345;
+        const LEN: usize = 3 * UPLOAD_CHUNK + 12345;
         let buf = device
             .create_buffer(BufferDesc {
                 size: OFFSET + LEN as u64,
@@ -5939,16 +5654,6 @@ extern "C" __global__ void slow_copy(const float* in, float* out, unsigned int n
         assert_eq!(pinned_class(PINNED_CLASS_STEP), PINNED_CLASS_STEP);
         assert_eq!(pinned_class(PINNED_CLASS_STEP + 1), 2 * PINNED_CLASS_STEP);
         assert_eq!(pinned_class((64 << 20) - 1), 64 << 20);
-    }
-
-    #[test]
-    fn upload_bounds_reject_integer_overflow_and_accept_an_empty_tail() {
-        assert!(check_buffer_range(u64::MAX, 1, 256).is_err());
-        assert!(check_buffer_range(u64::MAX - 3, 8, u64::MAX).is_err());
-        assert!(check_buffer_range(257, 0, 256).is_err());
-        assert!(check_buffer_range(255, 2, 256).is_err());
-        assert!(check_buffer_range(256, 0, 256).is_ok());
-        assert!(check_buffer_range(255, 1, 256).is_ok());
     }
 
     #[test]
