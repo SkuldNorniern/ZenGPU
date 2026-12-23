@@ -117,20 +117,16 @@ fn cuda_include_paths() -> &'static [String] {
             .collect();
         if cfg!(windows) {
             let toolkits = Path::new(r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA");
-            let mut found: Vec<PathBuf> = fs::read_dir(toolkits)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .map(|entry| entry.path())
-                .collect();
-            found.sort();
-            roots.extend(found.into_iter().rev());
+            roots.extend(subdirs(toolkits, "").into_iter().rev());
         } else {
             roots.push(PathBuf::from("/usr/local/cuda"));
             roots.push(PathBuf::from("/usr"));
         }
+        let mut includes: Vec<PathBuf> =
+            roots.into_iter().map(|root| root.join("include")).collect();
+        includes.extend(pip_cuda_includes());
         let mut paths: Vec<String> = Vec::new();
-        for include in roots.into_iter().map(|root| root.join("include")) {
+        for include in includes {
             let shown = include.display().to_string();
             if include.join("cuda_fp16.h").is_file() && !paths.contains(&shown) {
                 paths.push(shown);
@@ -138,6 +134,54 @@ fn cuda_include_paths() -> &'static [String] {
         }
         paths
     })
+}
+
+/// `include` dirs of pip CUDA wheels (`nvidia/<package>/include`) in venv, conda, user and system
+/// site-packages. The NVRTC wheel has no `cuda_fp16.h`; the runtime wheel beside it does.
+fn pip_cuda_includes() -> Vec<PathBuf> {
+    let prefixes: Vec<PathBuf> = ["VIRTUAL_ENV", "CONDA_PREFIX"]
+        .into_iter()
+        .filter_map(env::var_os)
+        .map(PathBuf::from)
+        .collect();
+    let mut sites: Vec<PathBuf> = Vec::new();
+    if cfg!(windows) {
+        sites.extend(prefixes.iter().map(|p| p.join("Lib").join("site-packages")));
+        if let Some(appdata) = env::var_os("APPDATA") {
+            for python in subdirs(&Path::new(&appdata).join("Python"), "Python3") {
+                sites.push(python.join("site-packages"));
+            }
+        }
+    } else {
+        let mut libs: Vec<PathBuf> = prefixes.iter().map(|p| p.join("lib")).collect();
+        if let Some(home) = env::var_os("HOME") {
+            libs.push(Path::new(&home).join(".local").join("lib"));
+        }
+        libs.extend(["/usr/local/lib", "/usr/lib"].map(PathBuf::from));
+        for python in libs.iter().flat_map(|lib| subdirs(lib, "python3")) {
+            sites.push(python.join("site-packages"));
+            sites.push(python.join("dist-packages"));
+        }
+    }
+    sites
+        .iter()
+        .flat_map(|site| subdirs(&site.join("nvidia"), ""))
+        .map(|package| package.join("include"))
+        .collect()
+}
+
+/// Subdirectories of `dir` whose names start with `prefix`, sorted.
+fn subdirs(dir: &Path, prefix: &str) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with(prefix))
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+        .collect();
+    found.sort();
+    found
 }
 
 /// Compile CUDA C++ for the device arch, trying [`nvrtc_attempts`] in order. An older NVRTC that
