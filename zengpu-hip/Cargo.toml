@@ -24,4 +24,5 @@ log.workspace = true
 [dev-dependencies]
 zengpu-shader = { workspace = true, features = ["hip"] }
 zengpu-zslc.workspace = true
-zengpu-compute.workspace = true
+# no version: compute tests with hip, and packages may not need each other
+zengpu-compute = { path = "../zengpu-compute" }
