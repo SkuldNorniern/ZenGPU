@@ -1,8 +1,10 @@
-//! CUDA lowering of `frag<…>` onto `nvcuda::wmma` (16x16x16, compute_70+).
+//! CUDA lowering of `frag<…>`.
 //!
-//! wmma's element mapping is opaque. `frag_row`/`frag_col` find an element by loading a fragment
-//! of the same type from a tile of row (or column) indices; `frag_get` reads `x[i]`; `frag_set`
-//! goes through a per-warp tile so copies of an element held by several lanes stay equal.
+//! f16/bf16 a and b and f32 acc live in registers in the `mma.sync` m16n8k16 layout, a 16x16 tile as
+//! two n halves: loads are `ldmatrix` from shared, element builtins are plain register math.
+//! f32 a and b keep their own fixed layout and multiply as exact f32. i8 a/b and i32 acc stay on
+//! `nvcuda::wmma`, whose element mapping is opaque: `frag_row`/`frag_col` load a tile of indices
+//! and `frag_set` goes through a per-warp tile.
 
 use std::fmt::Write;
 
@@ -14,70 +16,138 @@ use crate::ir::typeck::frag_parts;
 use crate::ir::types::{FloatFormat, FragUse, IntWidth, Type, TypeId};
 
 pub(super) const FRAG_PRELUDE: &str = r#"#include <cuda_fp16.h>
+#include <cuda_bf16.h>
 #include <mma.h>
-template <typename F> struct zsl_frag_col_major { static const bool value = false; };
-template <typename U, int M, int N, int K, typename T>
-struct zsl_frag_col_major<nvcuda::wmma::fragment<U, M, N, K, T, nvcuda::wmma::col_major> > {
-    static const bool value = true;
-};
-template <typename U, int M, int N, int K, typename T, typename L>
-__device__ __forceinline__ void zsl_frag_fill(nvcuda::wmma::fragment<U, M, N, K, T, L>& f, const T* p) {
-    nvcuda::wmma::load_matrix_sync(f, p, 16);
+// f16/bf16 a, b and f32 acc in the mma.sync m16n8k16 register layout, two n halves per tile.
+// g = lane / 4, t = lane % 4. Element i is at
+//   a, acc: row g + 8 * (i / 2 % 2), col 2t + i % 2 + 8 * (i / 4)
+//   b:      k 2t + i % 2 + 8 * (i / 2 % 2), n g + 8 * (i / 4)
+template <typename T, bool kB> struct __align__(16) zsl_mma_frag { T x[8]; static const int num_elements = 8; };
+typedef zsl_mma_frag<float, false> zsl_acc;
+template <bool kB> __device__ __forceinline__ unsigned int zsl_mma_row(unsigned int lane, unsigned int i) {
+    return kB ? 2u * (lane & 3u) + (i & 1u) + 8u * ((i >> 1) & 1u) : (lane >> 2) + 8u * ((i >> 1) & 1u);
 }
-template <int M, int N, int K, typename T>
-__device__ __forceinline__ void zsl_frag_fill(nvcuda::wmma::fragment<nvcuda::wmma::accumulator, M, N, K, T, void>& f, const T* p) {
-    nvcuda::wmma::load_matrix_sync(f, p, 16, nvcuda::wmma::mem_row_major);
+template <bool kB> __device__ __forceinline__ unsigned int zsl_mma_col(unsigned int lane, unsigned int i) {
+    return kB ? (lane >> 2) + 8u * (i >> 2) : 2u * (lane & 3u) + (i & 1u) + 8u * (i >> 2);
 }
-// `d` gets each element's row (or column): it is loaded from a tile of indices. `mem` is the
-// warp's first 1 KiB of scratch.
-template <typename U, int M, int N, int K, typename T, typename L>
-__device__ __forceinline__ void zsl_frag_index(nvcuda::wmma::fragment<U, M, N, K, T, L>& d, bool row, unsigned char* mem, unsigned int lane) {
-    T* tile = reinterpret_cast<T*>(mem);
-    const bool col_major = zsl_frag_col_major<nvcuda::wmma::fragment<U, M, N, K, T, L> >::value;
-    __syncwarp();
-    for (unsigned int e = lane; e < 256u; e += 32u) {
-        unsigned int r = col_major ? (e & 15u) : (e >> 4);
-        unsigned int c = col_major ? (e >> 4) : (e & 15u);
-        tile[e] = (T)(float)(row ? r : c);
-    }
-    __syncwarp();
-    zsl_frag_fill(d, tile);
-    __syncwarp();
-}
-template <typename U, int M, int N, int K, typename T, typename L>
-__device__ __forceinline__ unsigned int zsl_frag_pos(const nvcuda::wmma::fragment<U, M, N, K, T, L>&, unsigned int i, bool row, unsigned char* mem, unsigned int lane) {
-    nvcuda::wmma::fragment<U, M, N, K, T, L> d;
-    zsl_frag_index(d, row, mem, lane);
-    return (unsigned int)(float)d.x[i];
-}
-// Every lane writes its elements to the warp's tile, the caller's element changes, and every lane
-// reloads, so duplicated elements stay equal. `mem` is the warp's 2 KiB of scratch.
-template <typename U, int M, int N, int K, typename T, typename L, typename V>
-__device__ __forceinline__ void zsl_frag_set(nvcuda::wmma::fragment<U, M, N, K, T, L>& f, unsigned int i, V v, unsigned char* mem, unsigned int lane) {
-    nvcuda::wmma::fragment<U, M, N, K, T, L> dr, dc;
-    zsl_frag_index(dr, true, mem, lane);
-    zsl_frag_index(dc, false, mem, lane);
-    T* tile = reinterpret_cast<T*>(mem + 1024);
-    for (int k = 0; k < f.num_elements; ++k) {
-        tile[(unsigned int)(float)dr.x[k] * 16u + (unsigned int)(float)dc.x[k]] = f.x[k];
-    }
-    __syncwarp();
-    tile[(unsigned int)(float)dr.x[i] * 16u + (unsigned int)(float)dc.x[i]] = (T)v;
-    __syncwarp();
-    for (int k = 0; k < f.num_elements; ++k) {
-        f.x[k] = tile[(unsigned int)(float)dr.x[k] * 16u + (unsigned int)(float)dc.x[k]];
-    }
-    __syncwarp();
-}
-// wmma cannot convert on load, so `zsl_load` reads the staged `__half` tile.
-__device__ __forceinline__ void zsl_stage_tile(__half* dst, const float* src, unsigned int off, unsigned int ld, unsigned int lane) {
+template <typename T, bool kB, typename V>
+__device__ __forceinline__ void zsl_frag_put(zsl_mma_frag<T, kB>& f, unsigned int i, V v) { f.x[i] = (T)(float)v; }
+__device__ __forceinline__ float zsl_elem_f32(float v) { return v; }
+__device__ __forceinline__ float zsl_elem_f32(__half v) { return __half2float(v); }
+__device__ __forceinline__ float zsl_elem_f32(__nv_bfloat16 v) { return __bfloat162float(v); }
+// bf16 buffers and shared arrays hold the bits as `unsigned short`.
+__device__ __forceinline__ float zsl_elem_f32(unsigned short v) { return __uint_as_float((unsigned int)v << 16); }
+// Any float source, element by element, converting. `kT`: b from an N x K tile, (k, n) at n * ld + k.
+template <bool kT, typename T, bool kB, typename S>
+__device__ __forceinline__ void zsl_mma_ldcvt(zsl_mma_frag<T, kB>& f, const S* p, unsigned int ld, unsigned int lane) {
     for (unsigned int i = 0; i < 8u; ++i) {
-        unsigned int e = lane + 32u * i;
-        dst[e] = __float2half(src[off + (e >> 4) * ld + (e & 15u)]);
+        const unsigned int r = zsl_mma_row<kB>(lane, i), c = zsl_mma_col<kB>(lane, i);
+        f.x[i] = (T)zsl_elem_f32(p[kT ? c * ld + r : r * ld + c]);
     }
 }
-// f32 a and b: wmma has no exact f32 product (tf32 is not f32), so they hold 8 floats per lane in
-// the fixed layout below. Lane l holds A[l%16][8*(l/16)+i] (kA), B at [8*(l/16)+i][l%16].
+// From device memory. Pairs adjacent in memory (a along its row, transposed b along k) load as one
+// word, so `p` and `ld` must be even.
+template <bool kT, typename T, bool kB>
+__device__ __forceinline__ void zsl_mma_ldg(zsl_mma_frag<T, kB>& f, const T* p, unsigned int ld, unsigned int lane) {
+    if (kB && !kT) {
+        for (unsigned int i = 0; i < 8u; ++i) f.x[i] = p[zsl_mma_row<true>(lane, i) * ld + zsl_mma_col<true>(lane, i)];
+        return;
+    }
+    const unsigned int g = lane >> 2, t = lane & 3u;
+    unsigned int* u = reinterpret_cast<unsigned int*>(f.x);
+    for (unsigned int k = 0; k < 4u; ++k) {
+        const unsigned int major = g + 8u * (kB ? k >> 1 : k & 1u);
+        const unsigned int minor = 2u * t + 8u * (kB ? k & 1u : k >> 1);
+        u[k] = *reinterpret_cast<const unsigned int*>(p + major * ld + minor);
+    }
+}
+// From shared: one ldmatrix.x4 (sm_75+). Row starts must be 16-byte aligned: `p` and `ld` multiples
+// of 8 elements.
+template <bool kT, typename T, bool kB>
+__device__ __forceinline__ void zsl_mma_ldsm(zsl_mma_frag<T, kB>& f, const T* p, unsigned int ld, unsigned int lane) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750
+    zsl_mma_ldcvt<kT>(f, p, ld, lane);
+#else
+    const bool nk = kB && kT;
+    const unsigned int r = nk ? (lane & 7u) + 8u * (lane >> 4) : (lane & 15u);
+    const unsigned int c = nk ? 8u * ((lane >> 3) & 1u) : 8u * (lane >> 4);
+    const unsigned int addr = (unsigned int)__cvta_generic_to_shared(p + r * ld + c);
+    unsigned int* u = reinterpret_cast<unsigned int*>(f.x);
+    if (kB && !kT)
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                     : "=r"(u[0]), "=r"(u[1]), "=r"(u[2]), "=r"(u[3]) : "r"(addr));
+    else
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                     : "=r"(u[0]), "=r"(u[1]), "=r"(u[2]), "=r"(u[3]) : "r"(addr));
+#endif
+}
+// acc pairs are adjacent along the row: 8-byte accesses, so `p` and `ld` must be even.
+__device__ __forceinline__ void zsl_acc_load(zsl_acc& f, const float* p, unsigned int ld, unsigned int lane) {
+    const unsigned int g = lane >> 2, t = lane & 3u;
+    for (unsigned int k = 0; k < 4u; ++k) {
+        const float2 v = *reinterpret_cast<const float2*>(p + (g + 8u * (k & 1u)) * ld + 2u * t + 8u * (k >> 1));
+        f.x[2u * k] = v.x;
+        f.x[2u * k + 1u] = v.y;
+    }
+}
+__device__ __forceinline__ void zsl_acc_store(float* p, const zsl_acc& f, unsigned int ld, unsigned int lane) {
+    const unsigned int g = lane >> 2, t = lane & 3u;
+    for (unsigned int k = 0; k < 4u; ++k) {
+        *reinterpret_cast<float2*>(p + (g + 8u * (k & 1u)) * ld + 2u * t + 8u * (k >> 1)) = make_float2(f.x[2u * k], f.x[2u * k + 1u]);
+    }
+}
+// Before sm_75: each lane sums its own elements, reading a and b from their lanes.
+template <typename T>
+__device__ __forceinline__ void zsl_mma_shfl(zsl_acc& d, const zsl_mma_frag<T, false>& a, const zsl_mma_frag<T, true>& b, const zsl_acc& c, unsigned int lane) {
+    zsl_acc out;
+    for (unsigned int i = 0; i < 8u; ++i) {
+        const unsigned int r = zsl_mma_row<false>(lane, i), n = zsl_mma_col<false>(lane, i);
+        float s = c.x[i];
+        for (unsigned int k = 0; k < 16u; ++k) {
+            const float av = __shfl_sync(0xffffffffu, (float)a.x[(k & 1u) + 2u * (r >> 3) + 4u * (k >> 3)], 4u * (r & 7u) + ((k & 7u) >> 1));
+            const float bv = __shfl_sync(0xffffffffu, (float)b.x[(k & 1u) + 2u * ((k >> 3) & 1u) + 4u * (n >> 3)], 4u * (n & 7u) + ((k & 7u) >> 1));
+            s = fmaf(av, bv, s);
+        }
+        out.x[i] = s;
+    }
+    d = out;
+}
+#define ZSL_MMA_16816(ty)                                                                                   \
+    for (int j = 0; j < 2; ++j)                                                                             \
+        asm("mma.sync.aligned.m16n8k16.row.col.f32." ty "." ty ".f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, "  \
+            "{%8, %9}, {%10, %11, %12, %13};\n"                                                             \
+            : "=f"(d.x[4 * j]), "=f"(d.x[4 * j + 1]), "=f"(d.x[4 * j + 2]), "=f"(d.x[4 * j + 3])            \
+            : "r"(A[0]), "r"(A[1]), "r"(A[2]), "r"(A[3]), "r"(B[2 * j]), "r"(B[2 * j + 1]),                 \
+              "f"(c.x[4 * j]), "f"(c.x[4 * j + 1]), "f"(c.x[4 * j + 2]), "f"(c.x[4 * j + 3]))
+__device__ __forceinline__ void zsl_mma(zsl_acc& d, const zsl_mma_frag<__half, false>& a, const zsl_mma_frag<__half, true>& b, const zsl_acc& c, unsigned int lane) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750
+    zsl_mma_shfl(d, a, b, c, lane);
+#else
+    const unsigned int* A = reinterpret_cast<const unsigned int*>(a.x);
+    const unsigned int* B = reinterpret_cast<const unsigned int*>(b.x);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    // sm_75 has k = 8: the first k half, then the second.
+    zsl_acc e;
+    for (int j = 0; j < 2; ++j)
+        asm("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};\n"
+            : "=f"(e.x[4 * j]), "=f"(e.x[4 * j + 1]), "=f"(e.x[4 * j + 2]), "=f"(e.x[4 * j + 3])
+            : "r"(A[0]), "r"(A[1]), "r"(B[2 * j]), "f"(c.x[4 * j]), "f"(c.x[4 * j + 1]), "f"(c.x[4 * j + 2]), "f"(c.x[4 * j + 3]));
+    for (int j = 0; j < 2; ++j)
+        asm("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};\n"
+            : "=f"(d.x[4 * j]), "=f"(d.x[4 * j + 1]), "=f"(d.x[4 * j + 2]), "=f"(d.x[4 * j + 3])
+            : "r"(A[2]), "r"(A[3]), "r"(B[2 * j + 1]), "f"(e.x[4 * j]), "f"(e.x[4 * j + 1]), "f"(e.x[4 * j + 2]), "f"(e.x[4 * j + 3]));
+#else
+    ZSL_MMA_16816("f16");
+#endif
+#endif
+}
+__device__ __forceinline__ void zsl_mma(zsl_acc& d, const zsl_mma_frag<__nv_bfloat16, false>& a, const zsl_mma_frag<__nv_bfloat16, true>& b, const zsl_acc& c, unsigned int) {
+    const unsigned int* A = reinterpret_cast<const unsigned int*>(a.x);
+    const unsigned int* B = reinterpret_cast<const unsigned int*>(b.x);
+    ZSL_MMA_16816("bf16");
+}
+// f32 a and b: no exact f32 tensor product (tf32 is not f32), so they hold 8 floats per lane in the
+// fixed layout below. Lane l holds A[l%16][8*(l/16)+i] (kA), B at [8*(l/16)+i][l%16].
 template <bool kA> struct zsl_f32_ab { float x[8]; static const int num_elements = 8; };
 typedef zsl_f32_ab<true> zsl_f32_a;
 typedef zsl_f32_ab<false> zsl_f32_b;
@@ -99,27 +169,73 @@ __device__ __forceinline__ zsl_f32_ab<kA> zsl_load_f32_ab(const float* p, unsign
     }
     return v;
 }
-// The products are staged in the warp's 2 KiB scratch (`mem`): a at [row][k], b at [k][col]. Each
-// lane takes its acc elements as f32 FMA chains over k, so the result is exact f32.
+// Each lane takes its acc elements as f32 FMA chains over k, reading a and b from their lanes, so
+// the result is exact f32.
+__device__ __forceinline__ void zsl_mma(zsl_acc& d, const zsl_f32_a& a, const zsl_f32_b& b, const zsl_acc& c, unsigned int lane) {
+    zsl_acc out;
+    for (unsigned int i = 0; i < 8u; ++i) {
+        const unsigned int r = zsl_mma_row<false>(lane, i), n = zsl_mma_col<false>(lane, i);
+        float s = c.x[i];
+        for (unsigned int k = 0; k < 16u; ++k) {
+            const float av = __shfl_sync(0xffffffffu, a.x[k & 7u], r + 16u * (k >> 3));
+            const float bv = __shfl_sync(0xffffffffu, b.x[k & 7u], n + 16u * (k >> 3));
+            s = fmaf(av, bv, s);
+        }
+        out.x[i] = s;
+    }
+    d = out;
+}
+template <typename F> struct zsl_frag_col_major { static const bool value = false; };
+template <typename U, int M, int N, int K, typename T>
+struct zsl_frag_col_major<nvcuda::wmma::fragment<U, M, N, K, T, nvcuda::wmma::col_major> > {
+    static const bool value = true;
+};
 template <typename U, int M, int N, int K, typename T, typename L>
-__device__ __forceinline__ void zsl_mma_f32(nvcuda::wmma::fragment<U, M, N, K, T, L>& d, const zsl_f32_ab<true>& a, const zsl_f32_ab<false>& b, const nvcuda::wmma::fragment<U, M, N, K, T, L>& c, unsigned char* mem, unsigned int lane) {
-    // d's element positions come from the wmma mapping, read before the scratch is reused.
+__device__ __forceinline__ void zsl_frag_fill(nvcuda::wmma::fragment<U, M, N, K, T, L>& f, const T* p) {
+    nvcuda::wmma::load_matrix_sync(f, p, 16);
+}
+template <int M, int N, int K, typename T>
+__device__ __forceinline__ void zsl_frag_fill(nvcuda::wmma::fragment<nvcuda::wmma::accumulator, M, N, K, T, void>& f, const T* p) {
+    nvcuda::wmma::load_matrix_sync(f, p, 16, nvcuda::wmma::mem_row_major);
+}
+// wmma: `d` gets each element's row (or column): it is loaded from a tile of indices. `mem` is the
+// warp's first 1 KiB of scratch.
+template <typename U, int M, int N, int K, typename T, typename L>
+__device__ __forceinline__ void zsl_frag_index(nvcuda::wmma::fragment<U, M, N, K, T, L>& d, bool row, unsigned char* mem, unsigned int lane) {
+    T* tile = reinterpret_cast<T*>(mem);
+    const bool col_major = zsl_frag_col_major<nvcuda::wmma::fragment<U, M, N, K, T, L> >::value;
+    __syncwarp();
+    for (unsigned int e = lane; e < 256u; e += 32u) {
+        unsigned int r = col_major ? (e & 15u) : (e >> 4);
+        unsigned int c = col_major ? (e >> 4) : (e & 15u);
+        tile[e] = (T)(float)(row ? r : c);
+    }
+    __syncwarp();
+    zsl_frag_fill(d, tile);
+    __syncwarp();
+}
+template <typename U, int M, int N, int K, typename T, typename L>
+__device__ __forceinline__ unsigned int zsl_frag_pos(const nvcuda::wmma::fragment<U, M, N, K, T, L>&, unsigned int i, bool row, unsigned char* mem, unsigned int lane) {
+    nvcuda::wmma::fragment<U, M, N, K, T, L> d;
+    zsl_frag_index(d, row, mem, lane);
+    return (unsigned int)(float)d.x[i];
+}
+// wmma: every lane writes its elements to the warp's tile, the caller's element changes, and every
+// lane reloads, so duplicated elements stay equal. `mem` is the warp's 2 KiB of scratch.
+template <typename U, int M, int N, int K, typename T, typename L, typename V>
+__device__ __forceinline__ void zsl_frag_set(nvcuda::wmma::fragment<U, M, N, K, T, L>& f, unsigned int i, V v, unsigned char* mem, unsigned int lane) {
     nvcuda::wmma::fragment<U, M, N, K, T, L> dr, dc;
     zsl_frag_index(dr, true, mem, lane);
     zsl_frag_index(dc, false, mem, lane);
-    float* sa = reinterpret_cast<float*>(mem);
-    float* sb = sa + 256;
-    for (unsigned int i = 0; i < 8u; ++i) {
-        sa[zsl_f32_row<true>(lane, i) * 16u + zsl_f32_col<true>(lane, i)] = a.x[i];
-        sb[zsl_f32_row<false>(lane, i) * 16u + zsl_f32_col<false>(lane, i)] = b.x[i];
+    T* tile = reinterpret_cast<T*>(mem + 1024);
+    for (int k = 0; k < f.num_elements; ++k) {
+        tile[(unsigned int)(float)dr.x[k] * 16u + (unsigned int)(float)dc.x[k]] = f.x[k];
     }
     __syncwarp();
-    for (int k = 0; k < d.num_elements; ++k) {
-        unsigned int r = (unsigned int)(float)dr.x[k];
-        unsigned int col = (unsigned int)(float)dc.x[k];
-        float acc = (float)c.x[k];
-        for (unsigned int kk = 0; kk < 16u; ++kk) acc = fmaf(sa[r * 16u + kk], sb[kk * 16u + col], acc);
-        d.x[k] = (T)acc;
+    tile[(unsigned int)(float)dr.x[i] * 16u + (unsigned int)(float)dc.x[i]] = (T)v;
+    __syncwarp();
+    for (int k = 0; k < f.num_elements; ++k) {
+        f.x[k] = tile[(unsigned int)(float)dr.x[k] * 16u + (unsigned int)(float)dc.x[k]];
     }
     __syncwarp();
 }
@@ -127,54 +243,19 @@ __device__ __forceinline__ void zsl_mma_f32(nvcuda::wmma::fragment<U, M, N, K, T
 
 const LAYOUT_ROW: &str = "nvcuda::wmma::mem_row_major";
 
-/// The `wmma::fragment` C++ type of a fragment local, or `None` for other types.
+/// The C++ type of a fragment local, or `None` for other types.
 pub(super) fn cuda_frag_type(types: &TypeArena, ty: TypeId) -> Option<&'static str> {
     let (elem, usage) = frag_parts(types, ty)?;
     Some(match (types.get(elem), usage) {
-        (
-            Type::Float {
-                format: FloatFormat::F16,
-            },
-            FragUse::A,
-        ) => {
-            "nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, __half, nvcuda::wmma::row_major>"
-        }
-        (
-            Type::Float {
-                format: FloatFormat::F16,
-            },
-            FragUse::B,
-        ) => {
-            "nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, __half, nvcuda::wmma::row_major>"
-        }
-        (
-            Type::Float {
-                format: FloatFormat::Bf16,
-            },
-            FragUse::A,
-        ) => {
-            "nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, __nv_bfloat16, nvcuda::wmma::row_major>"
-        }
-        (
-            Type::Float {
-                format: FloatFormat::Bf16,
-            },
-            FragUse::B,
-        ) => {
-            "nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, __nv_bfloat16, nvcuda::wmma::row_major>"
-        }
-        (
-            Type::Float {
-                format: FloatFormat::F32,
-            },
-            FragUse::A,
-        ) => "zsl_f32_a",
-        (
-            Type::Float {
-                format: FloatFormat::F32,
-            },
-            FragUse::B,
-        ) => "zsl_f32_b",
+        (Type::Float { format }, FragUse::A | FragUse::B) => match (format, usage) {
+            (FloatFormat::F16, FragUse::A) => "zsl_mma_frag<__half, false>",
+            (FloatFormat::F16, _) => "zsl_mma_frag<__half, true>",
+            (FloatFormat::Bf16, FragUse::A) => "zsl_mma_frag<__nv_bfloat16, false>",
+            (FloatFormat::Bf16, _) => "zsl_mma_frag<__nv_bfloat16, true>",
+            (FloatFormat::F32, FragUse::A) => "zsl_f32_a",
+            (FloatFormat::F32, _) => "zsl_f32_b",
+            _ => return None,
+        },
         (
             Type::Int {
                 width: IntWidth::W8,
@@ -198,7 +279,7 @@ pub(super) fn cuda_frag_type(types: &TypeArena, ty: TypeId) -> Option<&'static s
                 format: FloatFormat::F32,
             },
             FragUse::Acc,
-        ) => "nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float>",
+        ) => "zsl_acc",
         (
             Type::Int {
                 width: IntWidth::W32,
@@ -207,6 +288,30 @@ pub(super) fn cuda_frag_type(types: &TypeArena, ty: TypeId) -> Option<&'static s
             FragUse::Acc,
         ) => "nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, int>",
         _ => return None,
+    })
+}
+
+/// How a fragment local is held.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// f16/bf16 a or b, f32 acc: the `mma.sync` register layout.
+    Mma(FragUse),
+    /// f32 a or b: the fixed exact-f32 layout.
+    F32(FragUse),
+    /// i8 a or b, i32 acc: `nvcuda::wmma`.
+    Wmma(FragUse),
+}
+
+fn kind(ctx: &Ctx<'_>, local: &str) -> Option<Kind> {
+    let types = ctx.types.borrow();
+    let ty = *ctx.type_ctx.locals.get(local)?;
+    let (elem, usage) = frag_parts(&types, ty)?;
+    Some(match types.get(elem) {
+        Type::Float {
+            format: FloatFormat::F32,
+        } if usage != FragUse::Acc => Kind::F32(usage),
+        Type::Float { .. } => Kind::Mma(usage),
+        _ => Kind::Wmma(usage),
     })
 }
 
@@ -235,21 +340,26 @@ pub(super) fn is_frag_statement(e: &IrExpr) -> bool {
     )
 }
 
-/// Kernel-scope scratch for the element builtins: 2 KiB per warp, and this thread's lane.
-pub(super) fn element_prologue(local_size: [u32; 3], block_size: u32) -> String {
-    let warps = block_size.div_ceil(32);
+/// This thread's lane, and with `scratch` the wmma element builtins' 2 KiB per warp.
+pub(super) fn element_prologue(local_size: [u32; 3], block_size: u32, scratch: bool) -> String {
     let [lx, ly, _] = local_size;
-    format!(
-        "    __shared__ __align__(16) unsigned char zsl_frag_mem[{warps}][2048];\n\
-         \x20   const unsigned int zsl_frag_lin = threadIdx.x + {lx}u * (threadIdx.y + {ly}u * threadIdx.z);\n\
-         \x20   unsigned char* zsl_frag_scratch = zsl_frag_mem[zsl_frag_lin >> 5];\n\
+    let mut s = format!(
+        "    const unsigned int zsl_frag_lin = threadIdx.x + {lx}u * (threadIdx.y + {ly}u * threadIdx.z);\n\
          \x20   const unsigned int zsl_frag_lane = zsl_frag_lin & 31u;\n"
-    )
+    );
+    if scratch {
+        let warps = block_size.div_ceil(32);
+        let _ = write!(
+            s,
+            "    __shared__ __align__(16) unsigned char zsl_frag_mem[{warps}][2048];\n\
+             \x20   unsigned char* zsl_frag_scratch = zsl_frag_mem[zsl_frag_lin >> 5];\n"
+        );
+    }
+    s
 }
 
-/// Each accumulator type's element positions, `row << 16 | col`, found once with every lane
-/// converged. Per-element lookups through the scratch tile cost more than the kernel's math on
-/// small GEMMs.
+/// Each wmma accumulator type's element positions, `row << 16 | col`, found once with every lane
+/// converged.
 pub(super) fn acc_position_prologue(types: &[&'static str]) -> String {
     let mut s = String::new();
     for (slot, ty) in types.iter().enumerate() {
@@ -267,17 +377,6 @@ pub(super) fn acc_position_prologue(types: &[&'static str]) -> String {
     s
 }
 
-/// The C++ type of an accumulator fragment local, or `None` for other locals.
-fn acc_frag_type(ctx: &Ctx<'_>, local: &str) -> Option<&'static str> {
-    let types = ctx.types.borrow();
-    let ty = *ctx.type_ctx.locals.get(local)?;
-    let (_, usage) = frag_parts(&types, ty)?;
-    if usage != FragUse::Acc {
-        return None;
-    }
-    cuda_frag_type(&types, ty)
-}
-
 /// `frag_len`, `frag_row`, `frag_col` and `frag_get` as expressions.
 pub(super) fn element_expr(
     ctx: &Ctx<'_>,
@@ -290,101 +389,134 @@ pub(super) fn element_expr(
             func.name()
         )));
     };
-    ctx.frag_elements.set(true);
+    ctx.frag_lane.set(true);
     if func == BuiltinFn::FragLen {
         return Ok(format!("((unsigned int){f}.num_elements)"));
     }
     let i = emit_expr(ctx, &args[1])?;
-    let position = matches!(func, BuiltinFn::FragRow | BuiltinFn::FragCol);
-    if position && let Some(ty) = acc_frag_type(ctx, f) {
-        let mut seen = ctx.acc_positions.borrow_mut();
-        let slot = seen.iter().position(|&t| t == ty).unwrap_or_else(|| {
-            seen.push(ty);
-            seen.len() - 1
-        });
-        return Ok(if func == BuiltinFn::FragRow {
-            format!("(zsl_acc_pos{slot}[{i}] >> 16)")
-        } else {
-            format!("(zsl_acc_pos{slot}[{i}] & 65535u)")
-        });
-    }
-    let f32_ab = f32_ab_usage(ctx, f);
-    Ok(match func {
-        BuiltinFn::FragRow | BuiltinFn::FragCol if f32_ab.is_some() => {
-            let k_a = f32_ab == Some(FragUse::A);
-            let axis = if func == BuiltinFn::FragRow {
-                "row"
-            } else {
-                "col"
-            };
-            format!("zsl_f32_{axis}<{k_a}>(zsl_frag_lane, {i})")
+    let kind = kind(ctx, f).ok_or_else(|| unsupported(format!("`{f}` is not a frag local")))?;
+    let axis = if func == BuiltinFn::FragRow {
+        "row"
+    } else {
+        "col"
+    };
+    Ok(match (func, kind) {
+        (BuiltinFn::FragRow | BuiltinFn::FragCol, Kind::Mma(usage)) => {
+            format!(
+                "zsl_mma_{axis}<{}>(zsl_frag_lane, {i})",
+                usage == FragUse::B
+            )
         }
-        BuiltinFn::FragRow | BuiltinFn::FragCol => format!(
-            "zsl_frag_pos({f}, {i}, {}, zsl_frag_scratch, zsl_frag_lane)",
-            func == BuiltinFn::FragRow
-        ),
-        _ if frag_is_int(ctx, f) => format!("((int)({f}.x[{i}]))"),
+        (BuiltinFn::FragRow | BuiltinFn::FragCol, Kind::F32(usage)) => {
+            format!(
+                "zsl_f32_{axis}<{}>(zsl_frag_lane, {i})",
+                usage == FragUse::A
+            )
+        }
+        (BuiltinFn::FragRow | BuiltinFn::FragCol, Kind::Wmma(FragUse::Acc)) => {
+            ctx.frag_scratch.set(true);
+            let ty = ctx.locals.get(f.as_str()).copied().unwrap_or_default();
+            let mut seen = ctx.acc_positions.borrow_mut();
+            let slot = seen.iter().position(|&t| t == ty).unwrap_or_else(|| {
+                seen.push(ty);
+                seen.len() - 1
+            });
+            if func == BuiltinFn::FragRow {
+                format!("(zsl_acc_pos{slot}[{i}] >> 16)")
+            } else {
+                format!("(zsl_acc_pos{slot}[{i}] & 65535u)")
+            }
+        }
+        (BuiltinFn::FragRow | BuiltinFn::FragCol, Kind::Wmma(_)) => {
+            ctx.frag_scratch.set(true);
+            format!(
+                "zsl_frag_pos({f}, {i}, {}, zsl_frag_scratch, zsl_frag_lane)",
+                func == BuiltinFn::FragRow
+            )
+        }
+        (_, Kind::Wmma(_)) => format!("((int)({f}.x[{i}]))"),
         _ => format!("((float)({f}.x[{i}]))"),
     })
 }
 
-/// The usage of a fragment local that is an f32 a or b, which has the fixed lane layout.
-fn f32_ab_usage(ctx: &Ctx<'_>, local: &str) -> Option<FragUse> {
-    let types = ctx.types.borrow();
-    let (elem, usage) = ctx
-        .type_ctx
-        .locals
-        .get(local)
-        .and_then(|t| frag_parts(&types, *t))?;
+/// The element type of a load or store's buffer or shared array.
+fn src_elem(ctx: &Ctx<'_>, src: &FragSrc) -> Option<Type> {
+    let elem = match src {
+        FragSrc::Buffer(n) => ctx.type_ctx.buffers.get(n),
+        FragSrc::Shared(n) => ctx.type_ctx.shared.get(n),
+    }?;
+    Some(ctx.types.borrow().get(*elem).clone())
+}
+
+fn src_name(src: &FragSrc) -> &str {
+    match src {
+        FragSrc::Buffer(n) | FragSrc::Shared(n) => n,
+    }
+}
+
+/// A load into a `mma.sync` layout fragment.
+fn mma_load(
+    ctx: &Ctx<'_>,
+    name: &str,
+    usage: FragUse,
+    src: &FragSrc,
+    off: &str,
+    ld: &str,
+    trans: bool,
+) -> Result<String, Diagnostic> {
+    ctx.frag_lane.set(true);
+    let src_n = src_name(src);
+    let elem = src_elem(ctx, src);
     let f32 = Type::Float {
         format: FloatFormat::F32,
     };
-    (types.get(elem) == &f32 && usage != FragUse::Acc).then_some(usage)
+    if usage == FragUse::Acc {
+        if elem.as_ref() != Some(&f32) {
+            return Err(unsupported(format!(
+                "frag load from `{src_n}`: CUDA loads an f32 acc from f32 buffers or shared arrays"
+            )));
+        }
+        return Ok(format!(
+            "zsl_acc_load({name}, (const float*){src_n} + ({off}), {ld}, zsl_frag_lane);"
+        ));
+    }
+    let ty = ctx.locals.get(name).copied().unwrap_or_default();
+    let own = match elem {
+        Some(Type::Float {
+            format: FloatFormat::F16,
+        }) if ty.contains("__half") => Some("__half"),
+        Some(Type::Float {
+            format: FloatFormat::Bf16,
+        }) if ty.contains("__nv_bfloat16") => Some("__nv_bfloat16"),
+        Some(Type::Float { .. }) => None,
+        _ => {
+            return Err(unsupported(format!(
+                "frag load from `{src_n}`: CUDA loads f16/bf16 a and b from f16, bf16 or f32 buffers or shared arrays"
+            )));
+        }
+    };
+    Ok(match (own, src) {
+        (Some(t), FragSrc::Shared(_)) => format!(
+            "zsl_mma_ldsm<{trans}>({name}, (const {t}*){src_n} + ({off}), {ld}, zsl_frag_lane);"
+        ),
+        (Some(t), FragSrc::Buffer(_)) => format!(
+            "zsl_mma_ldg<{trans}>({name}, (const {t}*){src_n} + ({off}), {ld}, zsl_frag_lane);"
+        ),
+        (None, _) => {
+            format!("zsl_mma_ldcvt<{trans}>({name}, {src_n} + ({off}), {ld}, zsl_frag_lane);")
+        }
+    })
 }
 
-fn frag_is_int(ctx: &Ctx<'_>, local: &str) -> bool {
-    let types = ctx.types.borrow();
-    ctx.type_ctx
-        .locals
-        .get(local)
-        .and_then(|t| frag_parts(&types, *t))
-        .is_some_and(|(e, _)| matches!(types.get(e), Type::Int { .. }))
-}
-
-fn load_args(
+fn wmma_load_args(
     ctx: &Ctx<'_>,
     src: &FragSrc,
     usage: FragUse,
     offset: &str,
     ld: &str,
 ) -> Result<String, Diagnostic> {
-    let name = match src {
-        FragSrc::Buffer(n) | FragSrc::Shared(n) => n,
-    };
-    let elem = match src {
-        FragSrc::Buffer(n) => ctx.type_ctx.buffers.get(n).copied(),
-        FragSrc::Shared(n) => ctx.type_ctx.shared.get(n).copied(),
-    };
-    let elem_ty = elem.map(|t| ctx.types.borrow().get(t).clone());
-    let ptr = match (usage, src, elem_ty) {
-        (
-            FragUse::A | FragUse::B,
-            _,
-            Some(Type::Float {
-                format: FloatFormat::F16,
-            }),
-        ) => {
-            format!("(const __half*){name}")
-        }
-        (
-            FragUse::A | FragUse::B,
-            _,
-            Some(Type::Float {
-                format: FloatFormat::Bf16,
-            }),
-        ) => {
-            format!("(const __nv_bfloat16*){name}")
-        }
+    let name = src_name(src);
+    let ptr = match (usage, src, src_elem(ctx, src)) {
         (
             FragUse::A | FragUse::B,
             FragSrc::Shared(_),
@@ -408,15 +540,6 @@ fn load_args(
         (
             FragUse::Acc,
             FragSrc::Buffer(_),
-            Some(Type::Float {
-                format: FloatFormat::F32,
-            }),
-        ) => {
-            format!("(const float*){name}")
-        }
-        (
-            FragUse::Acc,
-            FragSrc::Buffer(_),
             Some(Type::Int {
                 width: IntWidth::W32,
                 ..
@@ -427,7 +550,7 @@ fn load_args(
         (FragUse::Acc, FragSrc::Shared(_), _) => name.to_string(),
         _ => {
             return Err(unsupported(format!(
-                "frag load from `{name}`: CUDA loads f16/bf16 shared or buffers and packed-i8 buffers into a/b, i8 shared into a/b, and f32 or i32 buffers or shared arrays into acc"
+                "frag load from `{name}`: CUDA loads i8 a/b from packed-i8 buffers or i8 shared, and an i32 acc from i32 buffers or shared arrays"
             )));
         }
     };
@@ -439,53 +562,30 @@ fn load_args(
     Ok(format!("({ptr} + ({offset})), {ld}{layout}"))
 }
 
-fn is_shared_f32(ctx: &Ctx<'_>, name: &str) -> bool {
-    ctx.type_ctx.shared.get(name).is_some_and(|elem| {
-        ctx.types.borrow().get(*elem)
-            == &Type::Float {
-                format: FloatFormat::F32,
-            }
-    })
-}
-
-/// A/B from f32 shared go through a per-warp `__half` tile: `load_matrix_sync` reads the fragment's
-/// element type. f16 and i8 load directly.
 fn load_stmt(
     ctx: &Ctx<'_>,
     name: &str,
-    usage: FragUse,
     src: &FragSrc,
     off: &str,
     ldv: &str,
     trans: bool,
 ) -> Result<String, Diagnostic> {
-    if f32_ab_usage(ctx, name).is_some() {
-        ctx.frag_elements.set(true);
-        let src_name = match src {
-            FragSrc::Buffer(n) | FragSrc::Shared(n) => n,
-        };
-        let k_a = usage == FragUse::A;
-        return Ok(format!(
-            "{name} = zsl_load_f32_ab<{k_a}, {trans}>((const float*){src_name}, {off}, {ldv}, zsl_frag_lane);"
-        ));
+    match kind(ctx, name) {
+        Some(Kind::Mma(usage)) => mma_load(ctx, name, usage, src, off, ldv, trans),
+        Some(Kind::F32(usage)) => {
+            ctx.frag_lane.set(true);
+            let k_a = usage == FragUse::A;
+            Ok(format!(
+                "{name} = zsl_load_f32_ab<{k_a}, {trans}>((const float*){}, {off}, {ldv}, zsl_frag_lane);",
+                src_name(src)
+            ))
+        }
+        Some(Kind::Wmma(usage)) => {
+            let args = wmma_load_args(ctx, src, usage, off, ldv)?;
+            Ok(format!("nvcuda::wmma::load_matrix_sync({name}, {args});"))
+        }
+        None => Err(unsupported("frag load must produce a frag type")),
     }
-    if let FragSrc::Shared(tile) = src
-        && matches!(usage, FragUse::A | FragUse::B)
-        && is_shared_f32(ctx, tile)
-    {
-        let warps = ctx.block_size.div_ceil(32);
-        let [lx, ly, _] = ctx.local_size;
-        return Ok(format!(
-            "{{ __shared__ __half zsl_stage[{warps}][256]; \
-             const unsigned int zsl_lin = threadIdx.x + {lx}u * (threadIdx.y + {ly}u * threadIdx.z); \
-             zsl_stage_tile(zsl_stage[zsl_lin >> 5], {tile}, {off}, {ldv}, zsl_lin & 31u); \
-             __syncwarp(); \
-             nvcuda::wmma::load_matrix_sync({name}, zsl_stage[zsl_lin >> 5], 16); \
-             __syncwarp(); }}"
-        ));
-    }
-    let args = load_args(ctx, src, usage, off, ldv)?;
-    Ok(format!("nvcuda::wmma::load_matrix_sync({name}, {args});"))
 }
 
 pub(super) fn let_stmt(
@@ -497,24 +597,19 @@ pub(super) fn let_stmt(
     let mut out = format!("{ty} {name};");
     match init {
         IrExpr::FragLoad {
-            ty: fty,
             src,
             offset,
             ld,
             trans,
+            ..
         } => {
-            let usage = usage_from(ctx, *fty)?;
             let off = emit_expr(ctx, offset)?;
             let ldv = emit_expr(ctx, ld)?;
-            if *trans {
-                // A col_major fragment reads the (staged or direct) row-major block transposed.
+            if *trans && matches!(kind(ctx, name), Some(Kind::Wmma(_))) {
+                // A col_major fragment reads the row-major block transposed.
                 out = format!("{} {name};", ty.replace("row_major>", "col_major>"));
             }
-            let _ = write!(
-                out,
-                " {}",
-                load_stmt(ctx, name, usage, src, &off, &ldv, *trans)?
-            );
+            let _ = write!(out, " {}", load_stmt(ctx, name, src, &off, &ldv, *trans)?);
         }
         _ => out.push_str(&mma_or_zero(ctx, name, init)?),
     }
@@ -523,26 +618,33 @@ pub(super) fn let_stmt(
 
 pub(super) fn assign_stmt(ctx: &Ctx<'_>, name: &str, value: &IrExpr) -> Result<String, Diagnostic> {
     match value {
-        IrExpr::FragLoad { trans: true, .. } => Err(unsupported(
-            "frag_load_b_t must initialize a let local on CUDA (its wmma layout is part of the declaration)",
-        )),
         IrExpr::FragLoad {
-            ty: fty,
             src,
             offset,
             ld,
-            trans: false,
+            trans,
+            ..
         } => {
-            let usage = usage_from(ctx, *fty)?;
+            if *trans && matches!(kind(ctx, name), Some(Kind::Wmma(_))) {
+                return Err(unsupported(
+                    "an i8 frag_load_b_t must initialize a let local on CUDA (its wmma layout is part of the declaration)",
+                ));
+            }
             let off = emit_expr(ctx, offset)?;
             let ldv = emit_expr(ctx, ld)?;
-            load_stmt(ctx, name, usage, src, &off, &ldv, false)
+            load_stmt(ctx, name, src, &off, &ldv, *trans)
         }
         _ => mma_or_zero(ctx, name, value),
     }
 }
 
 fn mma_or_zero(ctx: &Ctx<'_>, name: &str, value: &IrExpr) -> Result<String, Diagnostic> {
+    let wmma = matches!(kind(ctx, name), Some(Kind::Wmma(_)));
+    let zero = if wmma {
+        format!("nvcuda::wmma::fill_fragment({name}, 0);")
+    } else {
+        format!("{name} = zsl_acc();")
+    };
     match value {
         IrExpr::Builtin {
             func: BuiltinFn::FragSet,
@@ -553,7 +655,7 @@ fn mma_or_zero(ctx: &Ctx<'_>, name: &str, value: &IrExpr) -> Result<String, Diag
                     "frag_set: the first argument must be a frag local",
                 ));
             };
-            ctx.frag_elements.set(true);
+            ctx.frag_lane.set(true);
             let copy = if src == name {
                 String::new()
             } else {
@@ -561,18 +663,22 @@ fn mma_or_zero(ctx: &Ctx<'_>, name: &str, value: &IrExpr) -> Result<String, Diag
             };
             let i = emit_expr(ctx, &args[1])?;
             let x = emit_expr(ctx, &args[2])?;
-            if f32_ab_usage(ctx, name).is_some() {
-                // Each element is held by one lane, so the lane's own element is the write.
-                return Ok(format!("{copy}{name}.x[{i}] = (float)({x});"));
-            }
-            Ok(format!(
-                "{copy}zsl_frag_set({name}, {i}, {x}, zsl_frag_scratch, zsl_frag_lane);"
-            ))
+            // Outside wmma each element is held by one lane, so the write is the lane's own.
+            Ok(match kind(ctx, name) {
+                Some(Kind::Mma(_)) => format!("{copy}zsl_frag_put({name}, {i}, {x});"),
+                Some(Kind::F32(_)) => format!("{copy}{name}.x[{i}] = (float)({x});"),
+                _ => {
+                    ctx.frag_scratch.set(true);
+                    format!(
+                        "{copy}zsl_frag_set({name}, {i}, {x}, zsl_frag_scratch, zsl_frag_lane);"
+                    )
+                }
+            })
         }
         IrExpr::Builtin {
             func: BuiltinFn::FragZeroAcc,
             ..
-        } => Ok(format!("nvcuda::wmma::fill_fragment({name}, 0);")),
+        } => Ok(zero),
         IrExpr::Builtin {
             func: BuiltinFn::Mma,
             args,
@@ -586,29 +692,20 @@ fn mma_or_zero(ctx: &Ctx<'_>, name: &str, value: &IrExpr) -> Result<String, Diag
                     ..
                 }
             );
-            let f32_ab = matches!(&args[0], IrExpr::Local(an) if f32_ab_usage(ctx, an).is_some());
-            if f32_ab {
-                ctx.frag_elements.set(true);
-                let (zero, c) = if zero_acc {
-                    (
-                        format!("nvcuda::wmma::fill_fragment({name}, 0); "),
-                        name.to_string(),
-                    )
-                } else {
-                    (String::new(), emit_expr(ctx, &args[2])?)
-                };
+            let (zero, c) = if zero_acc {
+                (format!("{zero} "), name.to_string())
+            } else {
+                (String::new(), emit_expr(ctx, &args[2])?)
+            };
+            if wmma {
                 return Ok(format!(
-                    "{zero}zsl_mma_f32({name}, {a}, {b}, {c}, zsl_frag_scratch, zsl_frag_lane);"
+                    "{zero}nvcuda::wmma::mma_sync({name}, {a}, {b}, {c});"
                 ));
             }
-            if zero_acc {
-                Ok(format!(
-                    "nvcuda::wmma::fill_fragment({name}, 0); nvcuda::wmma::mma_sync({name}, {a}, {b}, {name});"
-                ))
-            } else {
-                let c = emit_expr(ctx, &args[2])?;
-                Ok(format!("nvcuda::wmma::mma_sync({name}, {a}, {b}, {c});"))
-            }
+            ctx.frag_lane.set(true);
+            Ok(format!(
+                "{zero}zsl_mma({name}, {a}, {b}, {c}, zsl_frag_lane);"
+            ))
         }
         other => Err(unsupported(format!(
             "frag local `{name}` must be set by frag_load, mma or frag_zero_acc, not {other:?}"
@@ -623,34 +720,18 @@ pub(super) fn store_stmt(
     ld: &IrExpr,
     value: &IrExpr,
 ) -> Result<String, Diagnostic> {
-    let name = match src {
-        FragSrc::Buffer(n) | FragSrc::Shared(n) => n,
-    };
+    let name = src_name(src);
     let off = emit_expr(ctx, offset)?;
     let ldv = emit_expr(ctx, ld)?;
     let val = emit_expr(ctx, value)?;
-    let elem = match src {
-        FragSrc::Buffer(n) => ctx.type_ctx.buffers.get(n),
-        FragSrc::Shared(n) => ctx.type_ctx.shared.get(n),
-    };
-    let int_acc = elem.is_some_and(|t| {
-        matches!(
-            ctx.types.borrow().get(*t),
-            Type::Int {
-                width: IntWidth::W32,
-                ..
-            }
-        )
-    });
-    let ptr_ty = if int_acc { "int" } else { "float" };
+    let wmma = matches!(value, IrExpr::Local(v) if matches!(kind(ctx, v), Some(Kind::Wmma(_))));
+    if !wmma {
+        ctx.frag_lane.set(true);
+        return Ok(format!(
+            "zsl_acc_store((float*){name} + ({off}), {val}, {ldv}, zsl_frag_lane);"
+        ));
+    }
     Ok(format!(
-        "nvcuda::wmma::store_matrix_sync(({ptr_ty}*){name} + ({off}), {val}, {ldv}, {LAYOUT_ROW});"
+        "nvcuda::wmma::store_matrix_sync((int*){name} + ({off}), {val}, {ldv}, {LAYOUT_ROW});"
     ))
-}
-
-fn usage_from(ctx: &Ctx<'_>, ty: TypeId) -> Result<FragUse, Diagnostic> {
-    let types = ctx.types.borrow();
-    frag_parts(&types, ty)
-        .map(|(_, usage)| usage)
-        .ok_or_else(|| unsupported("frag load must produce a frag type"))
 }

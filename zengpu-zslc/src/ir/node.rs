@@ -341,8 +341,14 @@ pub enum BuiltinFn {
     FragZeroAcc,
     Mma,
     /// `frag_len(f) -> u32` gives the number of elements each lane holds of `f`.
+    ///
+    /// Which elements a lane holds, and in what order, is backend-defined: each backend keeps its
+    /// matrix unit's native layout (CUDA the `mma.sync` order, HIP gfx12 the WMMA order). Find an
+    /// element's place with `frag_row`/`frag_col`, never from the lane and index.
     FragLen,
+    /// `frag_row(f, i) -> u32`: the row of this lane's element `i`.
     FragRow,
+    /// `frag_col(f, i) -> u32`: the column of this lane's element `i`.
     FragCol,
     FragGet,
     FragSet,

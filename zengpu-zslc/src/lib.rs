@@ -152,32 +152,28 @@ mod bf16_frag_tests {
         let source = cuda::lower_compute(&module).expect("CUDA bf16 mma").source;
         assert!(source.contains("#include <cuda_bf16.h>"));
         assert!(source.contains("__CUDA_ARCH__ < 800"));
-        assert!(
-            source.contains("matrix_a, 16, 16, 16, __nv_bfloat16, nvcuda::wmma::row_major> fa")
-        );
-        assert!(
-            source.contains("matrix_b, 16, 16, 16, __nv_bfloat16, nvcuda::wmma::row_major> fb")
-        );
+        assert!(source.contains("zsl_mma_frag<__nv_bfloat16, false> fa"));
+        assert!(source.contains("zsl_mma_frag<__nv_bfloat16, true> fb"));
         assert!(
             source.contains(
-                "nvcuda::wmma::load_matrix_sync(fa, ((const __nv_bfloat16*)a + (0u)), 16u)"
+                "zsl_mma_ldg<false>(fa, (const __nv_bfloat16*)a + (0u), 16u, zsl_frag_lane)"
             ),
             "{source}"
         );
-        assert!(source.contains("nvcuda::wmma::mma_sync(d, fa, fb, acc)"));
-        assert!(source.contains("nvcuda::wmma::store_matrix_sync("));
+        assert!(source.contains("zsl_mma(d, fa, fb, acc, zsl_frag_lane)"));
+        assert!(source.contains("zsl_acc_store("));
+        assert!(!source.contains("zsl_frag_mem"));
         assert!(!source.contains("bf16_to_f32(a["));
 
         let module = parse_compute(BF16_ELEMENTS).expect("parse elements");
         let source = cuda::lower_compute(&module)
             .expect("CUDA bf16 elements")
             .source;
-        assert!(
-            source.contains("matrix_b, 16, 16, 16, __nv_bfloat16, nvcuda::wmma::col_major> fb")
-        );
-        assert!(source.contains("(const __nv_bfloat16*)tile"));
-        assert!(source.contains("zsl_frag_set(fa,"));
-        assert!(source.contains("zsl_frag_pos(fb,"));
+        assert!(source.contains("zsl_mma_ldsm<false>(fa, (const __nv_bfloat16*)tile"));
+        assert!(source.contains("zsl_mma_ldg<true>(fb,"));
+        assert!(source.contains("zsl_frag_put(fa,"));
+        assert!(source.contains("zsl_mma_row<true>(zsl_frag_lane, 0u)"));
+        assert!(!source.contains("zsl_frag_mem"));
     }
 
     #[cfg(feature = "spirv")]
@@ -1715,7 +1711,10 @@ int main() {{
         let cuda_source = cuda::lower_compute(&module)
             .expect("lower frag mma to CUDA")
             .source;
-        assert!(cuda_source.contains("nvcuda::wmma::mma_sync("));
+        assert!(
+            cuda_source.contains("zsl_mma(d, fa, fb, acc, zsl_frag_lane)"),
+            "{cuda_source}"
+        );
         spirv::lower_compute(&module).expect("lower frag mma to SPIR-V");
         let msl_source = msl::lower_compute(&module)
             .expect("lower frag mma to MSL")
@@ -1926,8 +1925,7 @@ int main() {{
         let cuda_source = cuda::lower_compute(&module)
             .expect("lower shared frag to CUDA")
             .source;
-        assert!(cuda_source.contains("zsl_stage_tile(zsl_stage["));
-        assert!(cuda_source.contains("nvcuda::wmma::load_matrix_sync(fa"));
+        assert!(cuda_source.contains("zsl_mma_ldcvt<false>(fa, sa + (0u), 16u"));
         let msl_source = msl::lower_compute(&module)
             .expect("lower shared frag to MSL")
             .source;
@@ -1979,7 +1977,7 @@ int main() {{
         let cuda_source = cuda::lower_compute(&module)
             .expect("lower typed shared to CUDA")
             .source;
-        assert!(cuda_source.contains("__shared__ __half sh[256];"));
+        assert!(cuda_source.contains("__shared__ __align__(16) __half sh[256];"));
         assert!(cuda_source.contains("__float2half("));
         let msl_source = msl::lower_compute(&module)
             .expect("lower typed shared to MSL")
@@ -2009,7 +2007,10 @@ int main() {{
         let hip_source = hip::lower_compute(&module).expect("lower to HIP").source;
         assert!(hip_source.contains("zsl_load_h8<false, true>("));
         let cuda_source = cuda::lower_compute(&module).expect("lower to CUDA").source;
-        assert!(cuda_source.contains("matrix_b, 16, 16, 16, __half, nvcuda::wmma::col_major>"));
+        assert!(
+            cuda_source.contains("zsl_mma_ldg<true>(fb,"),
+            "{cuda_source}"
+        );
         let msl_source = msl::lower_compute(&module).expect("lower to MSL").source;
         assert!(msl_source.contains("ulong2(0, 0), true);"));
         let words = spirv::lower_compute(&module).expect("lower to SPIR-V");
@@ -2988,7 +2989,7 @@ int main() {{
         let msl_source = msl::lower_compute(&module)
             .expect("lower tiled GEMM to MSL")
             .source;
-        assert!(cuda_source.contains("__shared__ float as_tile[256]"));
+        assert!(cuda_source.contains("__shared__ __align__(16) float as_tile[256]"));
         assert!(cuda_source.contains("threadIdx.x") && cuda_source.contains("blockIdx.y"));
         assert!(cuda_source.contains("__syncthreads()"));
         assert!(msl_source.contains("threadgroup float as_tile[256]"));

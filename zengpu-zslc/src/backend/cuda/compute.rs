@@ -318,15 +318,14 @@ template <typename T, typename Op> __device__ __forceinline__ T zsl_wg_reduce(fl
 
     s.push_str(") {\n");
 
-    let aligned = e.shared.iter().any(|d| d.view_of.is_some());
+    // 16-byte aligned for vector views and `ldmatrix` rows.
     for shared in &e.shared {
         let cty = shared_c_type(&module.types, shared.elem)?;
         match &shared.view_of {
             None => {
-                let align = if aligned { "__align__(16) " } else { "" };
                 let _ = writeln!(
                     s,
-                    "    __shared__ {align}{cty} {}[{}];",
+                    "    __shared__ __align__(16) {cty} {}[{}];",
                     shared.name, shared.len
                 );
             }
@@ -376,21 +375,26 @@ template <typename T, typename Op> __device__ __forceinline__ T zsl_wg_reduce(fl
         types: RefCell::new(module.types.clone()),
         block_size,
         local_size,
-        frag_elements: Cell::new(false),
+        frag_lane: Cell::new(false),
+        frag_scratch: Cell::new(false),
         acc_positions: RefCell::new(Vec::new()),
     };
     let body_start = s.len();
     for st in &e.body {
         emit_stmt(&mut s, &ctx, st, 1)?;
     }
-    if ctx.frag_elements.get() {
-        let mut prologue = frag::element_prologue(local_size, block_size);
+    if ctx.frag_lane.get() || ctx.frag_scratch.get() {
+        let mut prologue = frag::element_prologue(local_size, block_size, ctx.frag_scratch.get());
         prologue.push_str(&frag::acc_position_prologue(&ctx.acc_positions.borrow()));
         s.insert_str(body_start, &prologue);
     }
 
     s.push_str("}\n");
-    if ctx.locals.values().any(|t| t.starts_with("nvcuda::")) {
+    if ctx
+        .locals
+        .values()
+        .any(|t| t.starts_with("nvcuda::") || t.starts_with("zsl_"))
+    {
         s.insert_str(kernel_start, frag::FRAG_PRELUDE);
     }
 
@@ -415,10 +419,12 @@ struct Ctx<'a> {
     block_size: u32,
     /// Workgroup dimensions, to linearize `threadIdx` for fragment staging.
     local_size: [u32; 3],
-    /// A fragment element builtin was emitted: the kernel needs their scratch.
-    frag_elements: Cell<bool>,
-    /// Accumulator fragment types read by `frag_row`/`frag_col`. Their positions are found once,
-    /// at kernel start.
+    /// A fragment op reads this thread's lane.
+    frag_lane: Cell<bool>,
+    /// A wmma element builtin was emitted: the kernel needs its per-warp scratch.
+    frag_scratch: Cell<bool>,
+    /// wmma accumulator types read by `frag_row`/`frag_col`. Their positions are found once, at
+    /// kernel start.
     acc_positions: RefCell<Vec<&'static str>>,
 }
 
