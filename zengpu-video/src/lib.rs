@@ -4,3 +4,4 @@
 //! For the backends. Apps decode through [`GpuDevice::decode_video`](zengpu_hal::GpuDevice).
 
 pub mod h264;
+pub mod vp9;
