@@ -772,6 +772,19 @@ impl MetalDevice {
         Ok(in_flight.iter().any(|(_, slots)| slots.contains(&index)))
     }
 
+    /// Blocks until the work that uses the buffer is done.
+    fn wait_for_slot(&self, index: u32) -> Result<()> {
+        let pending: Vec<CommandBuffer> = lock(&self.inner.in_flight)?
+            .iter()
+            .filter(|(_, slots)| slots.contains(&index))
+            .map(|(cmd, _)| cmd.clone())
+            .collect();
+        for cmd in pending {
+            cmd.wait_until_completed();
+        }
+        Ok(())
+    }
+
     /// Fails while async work uses the buffer. Its contents belong to the GPU until done.
     fn ensure_not_busy(&self, index: u32, op: &str) -> Result<()> {
         if self.is_busy(index)? {
@@ -1419,6 +1432,18 @@ impl GpuDevice for MetalDevice {
 
     fn buffer_busy(&self, buffer: BufferHandle) -> bool {
         self.is_busy(buffer.index()).unwrap_or(false)
+    }
+
+    fn submit_write_buffer(
+        &self,
+        cycle_id: u64,
+        buffer: BufferHandle,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<Submission> {
+        self.wait_for_slot(buffer.index())?;
+        self.write_buffer(buffer, offset, data)?;
+        Ok(Box::new(zengpu_hal::CompletedSubmission::new(cycle_id)))
     }
 
     fn write_buffer(&self, buffer: BufferHandle, offset: u64, data: &[u8]) -> Result<()> {
