@@ -21,7 +21,7 @@ workspace = true
 
 [workspace]
 resolver = "3"
-members = ["zengpu-hal", "zengpu-cpu", "zengpu-vulkan", "zengpu-compute", "zengpu-conformance", "zengpu-shader", "zengpu-spv", "zengpu-zsl", "zengpu-zslc", "zengpu-tile", "zengpu-cuda", "zengpu-metal", "zengpu-hip", "zengpu-dx12", "zengpu-opengl", "zen-window-handle"]
+members = ["zengpu-hal", "zengpu-video", "zengpu-cpu", "zengpu-vulkan", "zengpu-compute", "zengpu-conformance", "zengpu-shader", "zengpu-spv", "zengpu-zsl", "zengpu-zslc", "zengpu-tile", "zengpu-cuda", "zengpu-metal", "zengpu-hip", "zengpu-dx12", "zengpu-opengl", "zen-window-handle"]
 
 [workspace.package]
 version = "0.2.0"
@@ -46,6 +46,7 @@ expect_used = "warn"
 
 [workspace.dependencies]
 zengpu-hal = { path = "zengpu-hal", version = "0.2.0" }
+zengpu-video = { path = "zengpu-video", version = "0.2.0" }
 zengpu-cpu = { path = "zengpu-cpu", version = "0.2.0" }
 zengpu-vulkan = { path = "zengpu-vulkan", version = "0.2.0" }
 zengpu-compute = { path = "zengpu-compute", version = "0.2.0" }

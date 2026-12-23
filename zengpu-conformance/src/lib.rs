@@ -6,6 +6,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod video;
+
 use std::mem;
 use std::slice;
 
@@ -13,6 +15,8 @@ use zengpu_hal::{
     Bindings, BufferDesc, BufferUsage, GpuDevice, GpuError, MemoryUsage, PipelineHandle, Scalar,
     UsageError,
 };
+
+pub use video::run_video_suite;
 
 fn rw_desc(size: u64) -> BufferDesc {
     BufferDesc {

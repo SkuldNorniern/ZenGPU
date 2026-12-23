@@ -18,7 +18,7 @@ enum Kind {
 
 /// One change to the pictures kept for reference.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Mark {
+pub enum Mark {
     /// Drops the picture this far back, less one, in decoding order.
     Drop(u32),
     /// Drops the long-term picture of this number.
@@ -35,7 +35,7 @@ pub(crate) enum Mark {
 
 /// What happens to the reference pictures after a picture.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Marking {
+pub enum Marking {
     /// Not a reference itself, and it changes none.
     None,
     /// An instant refresh, itself long-term or not.
@@ -49,30 +49,30 @@ pub(crate) enum Marking {
 
 /// The header of a slice.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct SliceHeader {
-    pub(crate) intra: bool,
-    pub(crate) pps: u8,
-    pub(crate) frame_num: u32,
-    pub(crate) idr_id: u16,
+pub struct SliceHeader {
+    pub intra: bool,
+    pub pps: u8,
+    pub frame_num: u32,
+    pub idr_id: u16,
     /// The low bits of the picture order, or 0.
-    pub(crate) order_lsb: u32,
+    pub order_lsb: u32,
     /// The picture order of the bottom field from the top one's, or the two deltas of a cycle.
-    pub(crate) order_deltas: [i32; 2],
+    pub order_deltas: [i32; 2],
     /// Not zero for a copy of a slice sent before.
-    pub(crate) redundant: u32,
-    pub(crate) marking: Marking,
+    pub redundant: u32,
+    pub marking: Marking,
 }
 
 impl SliceHeader {
-    pub(crate) fn is_idr(&self) -> bool {
+    pub fn is_idr(&self) -> bool {
         matches!(self.marking, Marking::Refresh { .. })
     }
 
-    pub(crate) fn is_reference(&self) -> bool {
+    pub fn is_reference(&self) -> bool {
         self.marking != Marking::None
     }
 
-    pub(crate) fn read(unit: &[u8], sets: &ParameterSets) -> Result<Self> {
+    pub fn read(unit: &[u8], sets: &ParameterSets) -> Result<Self> {
         let mut bits = Bits::first(unit, HEADER_BYTES, "slice header");
         let idr = unit_type(unit) == nal::IDR_SLICE;
         let reference = unit.first().is_some_and(|byte| byte >> 5 & 3 != 0);

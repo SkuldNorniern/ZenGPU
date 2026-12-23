@@ -17,6 +17,7 @@ workspace = true
 
 [dependencies]
 zengpu-hal.workspace = true
+zengpu-video.workspace = true
 zengpu-spv.workspace = true
 ash = "0.38"
 zen-window-handle.workspace = true

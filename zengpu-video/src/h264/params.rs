@@ -12,11 +12,11 @@ const WITH_CHROMA_FORMAT: [u8; 13] = [100, 110, 122, 244, 44, 83, 86, 118, 128, 
 
 /// Scaling lists as written. A list neither present nor default falls back, which the driver does.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ScalingLists {
-    pub(crate) present: u16,
-    pub(crate) default: u16,
-    pub(crate) small: [[u8; 16]; 6],
-    pub(crate) large: [[u8; 64]; 6],
+pub struct ScalingLists {
+    pub present: u16,
+    pub default: u16,
+    pub small: [[u8; 16]; 6],
+    pub large: [[u8; 64]; 6],
 }
 
 impl ScalingLists {
@@ -65,7 +65,7 @@ fn read_list(bits: &mut Bits, list: &mut [u8]) -> Result<bool> {
 
 /// How a picture's place in output order is coded.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum PicOrder {
+pub enum PicOrder {
     Lsb {
         log2_max: u32,
     },
@@ -80,23 +80,23 @@ pub(crate) enum PicOrder {
 
 /// A sequence parameter set.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Sps {
-    pub(crate) id: u8,
-    pub(crate) profile: u8,
+pub struct Sps {
+    pub id: u8,
+    pub profile: u8,
     /// `constraint_set0_flag` in bit 0, up to `constraint_set5_flag`.
-    pub(crate) constraints: u8,
-    pub(crate) level: u8,
-    pub(crate) lossless: bool,
-    pub(crate) scaling: Option<ScalingLists>,
-    pub(crate) log2_max_frame_num: u32,
-    pub(crate) pic_order: PicOrder,
-    pub(crate) max_refs: u8,
-    pub(crate) gaps_allowed: bool,
-    pub(crate) width_mbs: u32,
-    pub(crate) height_mbs: u32,
-    pub(crate) direct_8x8: bool,
+    pub constraints: u8,
+    pub level: u8,
+    pub lossless: bool,
+    pub scaling: Option<ScalingLists>,
+    pub log2_max_frame_num: u32,
+    pub pic_order: PicOrder,
+    pub max_refs: u8,
+    pub gaps_allowed: bool,
+    pub width_mbs: u32,
+    pub height_mbs: u32,
+    pub direct_8x8: bool,
     /// Left, right, top and bottom, in chroma samples.
-    pub(crate) crop: Option<[u32; 4]>,
+    pub crop: Option<[u32; 4]>,
     full_range: bool,
     matrix: VideoMatrix,
 }
@@ -165,7 +165,7 @@ impl Sps {
     }
 
     /// Width and height of the coded picture.
-    pub(crate) fn coded(&self) -> (u32, u32) {
+    pub fn coded(&self) -> (u32, u32) {
         (self.width_mbs * 16, self.height_mbs * 16)
     }
 
@@ -181,12 +181,12 @@ impl Sps {
     }
 
     /// Left and top of the visible part.
-    pub(crate) fn origin(&self) -> (u32, u32) {
+    pub fn origin(&self) -> (u32, u32) {
         let [left, top, ..] = self.visible().unwrap_or_default();
         (left, top)
     }
 
-    pub(crate) fn info(&self) -> VideoInfo {
+    pub fn info(&self) -> VideoInfo {
         let [.., width, height] = self.visible().unwrap_or_default();
         VideoInfo::new((width, height), self.matrix, self.full_range)
     }
@@ -246,24 +246,24 @@ fn read_color(bits: &mut Bits) -> Result<(bool, VideoMatrix)> {
 
 /// A picture parameter set.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Pps {
-    pub(crate) id: u8,
-    pub(crate) sps: u8,
-    pub(crate) cabac: bool,
+pub struct Pps {
+    pub id: u8,
+    pub sps: u8,
+    pub cabac: bool,
     /// Whether slices carry the picture order of the bottom field.
-    pub(crate) bottom_order: bool,
+    pub bottom_order: bool,
     /// Entries of the two reference lists when a slice does not tell, less one.
-    pub(crate) list_sizes: [u8; 2],
-    pub(crate) weighted: bool,
-    pub(crate) weighted_bi: u8,
-    pub(crate) init_qp: i8,
-    pub(crate) init_qs: i8,
-    pub(crate) chroma_qp: [i8; 2],
-    pub(crate) deblocking_control: bool,
-    pub(crate) constrained_intra: bool,
-    pub(crate) redundant: bool,
-    pub(crate) transform_8x8: bool,
-    pub(crate) scaling: Option<ScalingLists>,
+    pub list_sizes: [u8; 2],
+    pub weighted: bool,
+    pub weighted_bi: u8,
+    pub init_qp: i8,
+    pub init_qs: i8,
+    pub chroma_qp: [i8; 2],
+    pub deblocking_control: bool,
+    pub constrained_intra: bool,
+    pub redundant: bool,
+    pub transform_8x8: bool,
+    pub scaling: Option<ScalingLists>,
 }
 
 impl Pps {
@@ -307,14 +307,14 @@ impl Pps {
 
 /// The parameter sets a stream has sent so far, by id.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct ParameterSets {
-    pub(crate) sequences: BTreeMap<u8, Sps>,
-    pub(crate) pictures: BTreeMap<u8, Pps>,
+pub struct ParameterSets {
+    pub sequences: BTreeMap<u8, Sps>,
+    pub pictures: BTreeMap<u8, Pps>,
 }
 
 impl ParameterSets {
     /// Takes the sets among `units` in, and tells whether that changed anything.
-    pub(crate) fn update(&mut self, units: &[&[u8]]) -> Result<bool> {
+    pub fn update(&mut self, units: &[&[u8]]) -> Result<bool> {
         let mut changed = false;
         for unit in units {
             match unit_type(unit) {
@@ -335,7 +335,7 @@ impl ParameterSets {
     }
 
     /// The picture set `id` and its sequence set.
-    pub(crate) fn of(&self, id: u8) -> Result<(&Sps, &Pps)> {
+    pub fn of(&self, id: u8) -> Result<(&Sps, &Pps)> {
         let pps = self.pictures.get(&id);
         let pps = pps.ok_or_else(|| damaged("stream: no such picture parameter set"))?;
         let sps = self.sequences.get(&pps.sps);

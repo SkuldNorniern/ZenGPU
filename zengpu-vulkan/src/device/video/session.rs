@@ -3,7 +3,7 @@
 use super::headers::{StdPps, StdSps};
 use super::profile::{Caps, FORMAT, usage};
 use super::*;
-use crate::h264::Sps;
+use zengpu_video::h264::Sps;
 
 /// An image with its own memory, viewed as an array.
 pub(super) struct Pictures {

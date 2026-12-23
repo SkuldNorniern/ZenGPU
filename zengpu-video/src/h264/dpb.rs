@@ -8,14 +8,14 @@ use super::slice::{Mark, Marking, SliceHeader};
 
 /// A picture kept for reference.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Reference {
+pub struct Reference {
     /// Where its samples are, `None` for one the stream skipped.
-    pub(crate) slot: Option<usize>,
-    pub(crate) frame_num: u32,
+    pub slot: Option<usize>,
+    pub frame_num: u32,
     /// The index of a long-term one.
-    pub(crate) long: Option<u32>,
+    pub long: Option<u32>,
     /// Picture order of the top and bottom field.
-    pub(crate) order: [i32; 2],
+    pub order: [i32; 2],
 }
 
 /// Where the last picture and the last reference left off.
@@ -30,7 +30,7 @@ struct Last {
 
 /// The decoded picture buffer.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct Dpb {
+pub struct Dpb {
     refs: Vec<Reference>,
     last: Last,
     /// Whether a key frame came yet.
@@ -39,17 +39,17 @@ pub(crate) struct Dpb {
 
 impl Dpb {
     /// The pictures the next one may be predicted from.
-    pub(crate) fn references(&self) -> &[Reference] {
+    pub fn references(&self) -> &[Reference] {
         &self.refs
     }
 
     /// The first of the `count` slots no reference is in.
-    pub(crate) fn free_slot(&self, count: usize) -> Option<usize> {
+    pub fn free_slot(&self, count: usize) -> Option<usize> {
         (0..count).find(|&slot| self.refs.iter().all(|r| r.slot != Some(slot)))
     }
 
     /// Prepares for the picture of `header` and gives its picture order.
-    pub(crate) fn begin(&mut self, sps: &Sps, header: &SliceHeader) -> Result<[i32; 2]> {
+    pub fn begin(&mut self, sps: &Sps, header: &SliceHeader) -> Result<[i32; 2]> {
         if header.is_idr() {
             *self = Self {
                 started: true,
@@ -147,7 +147,7 @@ impl Dpb {
     }
 
     /// Takes the picture in as the stream marks it. `slot` is where it was decoded to.
-    pub(crate) fn end(&mut self, sps: &Sps, header: &SliceHeader, order: [i32; 2], slot: usize) {
+    pub fn end(&mut self, sps: &Sps, header: &SliceHeader, order: [i32; 2], slot: usize) {
         let mut picture = Reference {
             slot: Some(slot),
             frame_num: header.frame_num,

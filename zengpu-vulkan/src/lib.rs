@@ -10,7 +10,6 @@ pub(crate) mod command_list;
 pub mod depth_target;
 pub mod device;
 pub mod frame_graph;
-mod h264;
 pub mod instance;
 #[cfg(target_os = "macos")]
 mod metal_layer;

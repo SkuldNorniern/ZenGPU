@@ -1832,6 +1832,7 @@ name = "zengpu-metal"
 version = "0.2.0"
 dependencies = [
  "block",
+ "core-foundation",
  "core-graphics-types",
  "log",
  "metal",
@@ -1839,6 +1840,7 @@ dependencies = [
  "zen-window-handle",
  "zengpu-hal",
  "zengpu-shader",
+ "zengpu-video",
 ]
 
 [[package]]
@@ -1875,6 +1877,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "zengpu-video"
+version = "0.2.0"
+dependencies = [
+ "zengpu-hal",
+]
+
+[[package]]
 name = "zengpu-vulkan"
 version = "0.2.0"
 dependencies = [
@@ -1885,6 +1894,7 @@ dependencies = [
  "zengpu-hal",
  "zengpu-shader",
  "zengpu-spv",
+ "zengpu-video",
 ]
 
 [[package]]

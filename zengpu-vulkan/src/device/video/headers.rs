@@ -10,7 +10,7 @@ use native::{
     StdVideoH264SequenceParameterSet, StdVideoH264SpsFlags,
 };
 
-use crate::h264::{PicOrder, Pps, Reference, ScalingLists, SliceHeader, Sps};
+use zengpu_video::h264::{PicOrder, Pps, Reference, ScalingLists, SliceHeader, Sps};
 
 /// Levels in the order of `StdVideoH264LevelIdc`.
 const LEVELS: [u8; 19] = [

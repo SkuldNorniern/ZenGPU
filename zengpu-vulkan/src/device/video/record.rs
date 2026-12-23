@@ -3,7 +3,7 @@
 use super::session::Pictures;
 use super::upload::Upload;
 use super::*;
-use crate::h264::{Reference, Sps};
+use zengpu_video::h264::{Reference, Sps};
 
 const ANY: vk::PipelineStageFlags = vk::PipelineStageFlags::ALL_COMMANDS;
 const ALL_ACCESS: vk::AccessFlags = vk::AccessFlags::from_raw(
