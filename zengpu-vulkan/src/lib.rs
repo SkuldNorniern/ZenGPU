@@ -50,6 +50,7 @@ pub(crate) fn from_vk_format(f: vk::Format) -> Option<zengpu_hal::Format> {
         vk::Format::R32G32B32A32_SFLOAT => Format::Rgba32Float,
         vk::Format::R16G16B16A16_UNORM => Format::Rgba16Unorm,
         vk::Format::R8_UNORM => Format::R8Unorm,
+        vk::Format::R8G8_UNORM => Format::Rg8Unorm,
         vk::Format::R16_SFLOAT => Format::R16Float,
         vk::Format::R16_UNORM => Format::R16Unorm,
         vk::Format::B10G11R11_UFLOAT_PACK32 => Format::R11G11B10Float,

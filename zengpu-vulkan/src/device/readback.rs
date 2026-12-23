@@ -547,6 +547,7 @@ mod tests {
         let dev = dev.as_ref();
         let formats = [
             Format::R8Unorm,
+            Format::Rg8Unorm,
             Format::Rgba8Unorm,
             Format::R32Float,
             Format::Rgba32Float,

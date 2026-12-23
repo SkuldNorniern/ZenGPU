@@ -269,6 +269,7 @@ pub enum Format {
     Rgba32Float,
     Rgba16Unorm,
     R8Unorm,
+    Rg8Unorm,
     R16Float,
     R16Unorm,
     R32Float,
@@ -326,7 +327,7 @@ impl Format {
     pub const fn block_bytes(self) -> u32 {
         match self {
             Format::R8Unorm => 1,
-            Format::R16Float | Format::R16Unorm => 2,
+            Format::R16Float | Format::R16Unorm | Format::Rg8Unorm => 2,
             Format::Rgba8Unorm
             | Format::Rgba8UnormSrgb
             | Format::Bgra8Unorm
@@ -380,6 +381,7 @@ impl Format {
         Format::Rgba32Float,
         Format::Rgba16Unorm,
         Format::R8Unorm,
+        Format::Rg8Unorm,
         Format::R16Float,
         Format::R16Unorm,
         Format::R32Float,
@@ -452,7 +454,7 @@ mod format_tests {
         let count = names.len();
         names.dedup();
         assert_eq!(names.len(), count);
-        assert_eq!(count, 26);
+        assert_eq!(count, 27);
     }
 }
 

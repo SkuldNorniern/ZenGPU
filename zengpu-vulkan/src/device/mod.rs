@@ -1583,7 +1583,8 @@ mod tests {
             | Format::Rgba8UnormSrgb
             | Format::Bgra8Unorm
             | Format::Bgra8UnormSrgb
-            | Format::R8Unorm => Lane::Unorm8,
+            | Format::R8Unorm
+            | Format::Rg8Unorm => Lane::Unorm8,
             Format::Rgba16Unorm | Format::R16Unorm => Lane::Unorm16,
             Format::Rgba16Float | Format::R16Float | Format::Rg16Float => Lane::Half,
             _ => Lane::Float,

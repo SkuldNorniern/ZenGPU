@@ -41,6 +41,7 @@ pub(crate) fn hal_format_to_vk(format: Format) -> vk::Format {
         Format::Rgba32Float => vk::Format::R32G32B32A32_SFLOAT,
         Format::Rgba16Unorm => vk::Format::R16G16B16A16_UNORM,
         Format::R8Unorm => vk::Format::R8_UNORM,
+        Format::Rg8Unorm => vk::Format::R8G8_UNORM,
         Format::R16Float => vk::Format::R16_SFLOAT,
         Format::R16Unorm => vk::Format::R16_UNORM,
         Format::R32Float => vk::Format::R32_SFLOAT,

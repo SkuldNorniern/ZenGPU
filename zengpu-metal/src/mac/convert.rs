@@ -34,6 +34,7 @@ pub(crate) fn pixel_format(format: Format) -> MTLPixelFormat {
         Format::Rgba32Float => MTLPixelFormat::RGBA32Float,
         Format::Rgba16Unorm => MTLPixelFormat::RGBA16Unorm,
         Format::R8Unorm => MTLPixelFormat::R8Unorm,
+        Format::Rg8Unorm => MTLPixelFormat::RG8Unorm,
         Format::R16Float => MTLPixelFormat::R16Float,
         Format::R16Unorm => MTLPixelFormat::R16Unorm,
         Format::R32Float => MTLPixelFormat::R32Float,
@@ -67,6 +68,7 @@ pub(crate) fn format_caps(format: Format, float32_filtering: bool) -> FormatCaps
         | Format::Rg16Float
         | Format::Rgba16Unorm
         | Format::R8Unorm
+        | Format::Rg8Unorm
         | Format::R16Float
         | Format::R16Unorm => all,
         Format::Rgba8UnormSrgb | Format::Bgra8Unorm | Format::Bgra8UnormSrgb => FormatCaps {
