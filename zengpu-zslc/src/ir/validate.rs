@@ -177,7 +177,24 @@ fn check_stmt(
             check_expr(ld, ctx, types, bool_id)?;
             check_expr(value, ctx, types, bool_id)
         }
-        IrStmt::Barrier | IrStmt::SharedBarrier | IrStmt::Discard => Ok(()),
+        IrStmt::CopyAsync {
+            dst_index,
+            src_index,
+            keep,
+            ..
+        } => {
+            check_expr(dst_index, ctx, types, bool_id)?;
+            check_expr(src_index, ctx, types, bool_id)?;
+            match keep {
+                Some(keep) => check_expr(keep, ctx, types, bool_id),
+                None => Ok(()),
+            }
+        }
+        IrStmt::Barrier
+        | IrStmt::SharedBarrier
+        | IrStmt::CopyAsyncCommit
+        | IrStmt::CopyAsyncWait(_)
+        | IrStmt::Discard => Ok(()),
         IrStmt::If { cond, then, else_ } => {
             check_expr(cond, ctx, types, bool_id)?;
             for stmt in then {

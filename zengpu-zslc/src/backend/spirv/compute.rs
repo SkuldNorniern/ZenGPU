@@ -893,6 +893,54 @@ fn lower_stmts(ctx: &mut LowerCtx<'_>, stmts: &[IrStmt]) -> Result<(), String> {
     Ok(())
 }
 
+/// Stores `src[src_index]`, or zero without reading when `keep` is false, to shared memory.
+fn lower_copy(
+    ctx: &mut LowerCtx<'_>,
+    dst: &str,
+    dst_index: &IrExpr,
+    src: &str,
+    src_index: &IrExpr,
+    keep: Option<&IrExpr>,
+) -> Result<(), String> {
+    let sv = *ctx
+        .shared
+        .get(dst)
+        .ok_or_else(|| format!("ZSL: `{dst}` is not a shared array"))?;
+    let idx = lower_expr(ctx, dst_index)?;
+    let idx = coerce(ctx, idx, ctx.u32_id);
+    let chain = sv.chain(ctx.const_0_u32, idx);
+    let ptr = ctx.spv.op_access_chain(sv.elem_ptr, sv.var, &chain);
+    let load = IrExpr::BufferLoad {
+        buf: src.to_string(),
+        index: Box::new(src_index.clone()),
+    };
+    let Some(keep) = keep else {
+        let value = lower_expr(ctx, &load)?;
+        let value = store_shared_value(ctx, sv, value)?;
+        ctx.spv.op_store(ptr, value);
+        return Ok(());
+    };
+    // A branch, not `OpSelect`: the load must not run when `keep` is false.
+    let cond = lower_expr(ctx, keep)?;
+    let cond = coerce(ctx, cond, ctx.bool_id);
+    let copy_label = ctx.spv.fresh_id();
+    let zero_label = ctx.spv.fresh_id();
+    let merge_label = ctx.spv.fresh_id();
+    ctx.spv.op_selection_merge(merge_label);
+    ctx.spv.op_branch_conditional(cond, copy_label, zero_label);
+    ctx.spv.label_with_id(copy_label);
+    let value = lower_expr(ctx, &load)?;
+    let value = store_shared_value(ctx, sv, value)?;
+    ctx.spv.op_store(ptr, value);
+    ctx.spv.op_branch(merge_label);
+    ctx.spv.label_with_id(zero_label);
+    let zero = ctx.spv.constant_null(sv.elem_spv);
+    ctx.spv.op_store(ptr, zero);
+    ctx.spv.op_branch(merge_label);
+    ctx.spv.label_with_id(merge_label);
+    Ok(())
+}
+
 pub(super) fn atomic_opcode(op: AtomicOp, signed: bool) -> u32 {
     match (op, signed) {
         (AtomicOp::Add, _) => op::ATOMIC_I_ADD,
@@ -1160,6 +1208,15 @@ fn lower_stmt(ctx: &mut LowerCtx<'_>, stmt: &IrStmt) -> Result<(), String> {
             Ok(())
         }
 
+        // Plain copy: nothing to commit or wait for.
+        IrStmt::CopyAsync {
+            dst,
+            dst_index,
+            src,
+            src_index,
+            keep,
+        } => lower_copy(ctx, dst, dst_index, src, src_index, keep.as_ref()),
+        IrStmt::CopyAsyncCommit | IrStmt::CopyAsyncWait(_) => Ok(()),
         IrStmt::Discard => Err("ZSL: discard is only available in fragment shaders".into()),
         IrStmt::Barrier => {
             let scope = ctx.spv.constant_u32(ctx.t_u32, 2);

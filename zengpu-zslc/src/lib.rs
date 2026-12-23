@@ -1938,6 +1938,54 @@ int main() {{
         assert!(ops.contains(&4457) && ops.contains(&224) && ops.contains(&115));
     }
 
+    const COPY_ASYNC: &str = r#"
+        @workgroup_size(64)
+        kernel copy_async_tile(src: device buffer<u32x4>, out: device mut buffer<u32x4>) {
+            shared tile: array<u32, 512>
+            view t4: array<u32x4> = tile
+            let lane = local_id().x
+            copy_async(t4, lane, src, lane)
+            copy_async(t4, lane + 64, src, lane + 64, lane % 2 == 0)
+            copy_async_commit()
+            copy_async_wait(1)
+            copy_async_wait(0)
+            barrier()
+            out[lane] = t4[lane]
+            out[lane + 64] = t4[lane + 64]
+        }
+    "#;
+
+    #[test]
+    fn copy_async_lowers_per_backend() {
+        let module = parse_compute(COPY_ASYNC).expect("parse copy_async");
+        let cuda_source = cuda::lower_compute(&module).expect("lower to CUDA").source;
+        for call in [
+            "zsl_copy_async(",
+            "zsl_copy_async_commit()",
+            "zsl_copy_async_wait<1>()",
+        ] {
+            assert!(cuda_source.contains(call), "{cuda_source}");
+        }
+        hip::lower_compute(&module).expect("lower to HIP");
+        msl::lower_compute(&module).expect("lower to MSL");
+        spirv::lower_compute(&module).expect("lower to SPIR-V");
+    }
+
+    #[test]
+    fn copy_async_rejects_mismatched_element_types() {
+        let err = parse_compute(
+            r#"
+            @workgroup_size(64)
+            kernel bad(src: device buffer<f32>) {
+                shared tile: array<u32, 64>
+                copy_async(tile, 0, src, 0)
+            }
+        "#,
+        )
+        .expect_err("f32 into u32 shared is rejected");
+        assert!(err.msg.contains("same element type"), "{}", err.msg);
+    }
+
     const TYPED_SHARED: &str = r#"
         @workgroup_size(32)
         kernel typed_shared(a: device buffer<f32>, ci: device buffer<i32>, ui: device buffer<u8>, out: device mut buffer<f32>, oi: device mut buffer<i32>, ou: device mut buffer<u32>) {
@@ -3376,7 +3424,7 @@ int main() {{
             return;
         };
         let nvrtc = nvrtc::Nvrtc::open(&lib).expect("load ZENGPU_NVRTC");
-        let kernels: [(&str, &str); 36] = [
+        let kernels: [(&str, &str); 37] = [
             ("tiled_gemm", TILED_GEMM),
             ("vec_copy", VEC_COPY),
             ("typed_shared", TYPED_SHARED),
@@ -3413,6 +3461,7 @@ int main() {{
             ("packed", PACKED),
             ("texel_kernel", TEXEL_KERNEL),
             ("occupancy", OCCUPANCY_KERNEL),
+            ("copy_async", COPY_ASYNC),
         ];
         let mut failures = Vec::new();
         let mut checked = 0;

@@ -174,6 +174,21 @@ pub(super) fn rename_stmt(stmt: &IrStmt, map: &HashMap<String, String>) -> IrStm
             ld: rename_expr(ld, map),
             value: rename_expr(value, map),
         },
+        IrStmt::CopyAsync {
+            dst,
+            dst_index,
+            src,
+            src_index,
+            keep,
+        } => IrStmt::CopyAsync {
+            dst: dst.clone(),
+            dst_index: rename_expr(dst_index, map),
+            src: src.clone(),
+            src_index: rename_expr(src_index, map),
+            keep: keep.as_ref().map(|k| rename_expr(k, map)),
+        },
+        IrStmt::CopyAsyncCommit => IrStmt::CopyAsyncCommit,
+        IrStmt::CopyAsyncWait(n) => IrStmt::CopyAsyncWait(*n),
         IrStmt::ImageStore { image, args } => IrStmt::ImageStore {
             image: image.clone(),
             args: args.iter().map(|a| rename_expr(a, map)).collect(),
@@ -364,6 +379,23 @@ pub(super) fn resolve_construct_types_stmt(stmt: &IrStmt, types: &mut TypeArena)
             ld: resolve_construct_types_expr(ld, types),
             value: resolve_construct_types_expr(value, types),
         },
+        IrStmt::CopyAsync {
+            dst,
+            dst_index,
+            src,
+            src_index,
+            keep,
+        } => IrStmt::CopyAsync {
+            dst: dst.clone(),
+            dst_index: resolve_construct_types_expr(dst_index, types),
+            src: src.clone(),
+            src_index: resolve_construct_types_expr(src_index, types),
+            keep: keep
+                .as_ref()
+                .map(|k| resolve_construct_types_expr(k, types)),
+        },
+        IrStmt::CopyAsyncCommit => IrStmt::CopyAsyncCommit,
+        IrStmt::CopyAsyncWait(n) => IrStmt::CopyAsyncWait(*n),
         IrStmt::ImageStore { image, args } => IrStmt::ImageStore {
             image: image.clone(),
             args: args

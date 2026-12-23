@@ -7,7 +7,9 @@ use crate::backend::cuda::CudaShader;
 use crate::backend::{ENTRY_SLOT, name_kernel};
 use crate::frontend::diagnostic::{Diagnostic, DiagnosticCode};
 use crate::ir::arena::TypeArena;
-use crate::ir::node::{AtomicOp, BuiltinFn, IrBinOp, IrExpr, IrStmt, stmts_use_workgroup_reduce};
+use crate::ir::node::{
+    AtomicOp, BuiltinFn, IrBinOp, IrExpr, IrStmt, stmts_use_copy_async, stmts_use_workgroup_reduce,
+};
 use crate::ir::typeck::{
     ComputeTypeCtx, StorageElem, private_array, storage_elem, type_of_compute_expr, u32_vec_lanes,
 };
@@ -16,6 +18,31 @@ use crate::ir::validate::check_uniformity;
 use crate::ir::{EntryKind, Module, Mutability, ParamKind};
 
 mod frag;
+
+/// `cp.async` needs sm_80; older targets copy synchronously.
+const COPY_ASYNC_PRELUDE: &str = r#"
+template <typename T> __device__ __forceinline__ void zsl_copy_async(T* dst, const T* src, bool keep) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    *dst = keep ? *src : T{};
+#else
+    const unsigned int s = (unsigned int)__cvta_generic_to_shared(dst);
+    if (sizeof(T) == 16)
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(s), "l"(src), "r"(keep ? 16 : 0) : "memory");
+    else
+        asm volatile("cp.async.ca.shared.global [%0], [%1], %2, %3;\n" :: "r"(s), "l"(src), "n"((int)sizeof(T)), "r"(keep ? (int)sizeof(T) : 0) : "memory");
+#endif
+}
+__device__ __forceinline__ void zsl_copy_async_commit() {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
+}
+template <int N> __device__ __forceinline__ void zsl_copy_async_wait() {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.wait_group %0;\n" :: "n"(N) : "memory");
+#endif
+}
+"#;
 
 pub fn lower_compute(module: &Module) -> Result<CudaShader, Diagnostic> {
     let module = &*escape::compute(module);
@@ -396,6 +423,9 @@ template <typename T, typename Op> __device__ __forceinline__ T zsl_wg_reduce(fl
         .any(|t| t.starts_with("nvcuda::") || t.starts_with("zsl_"))
     {
         s.insert_str(kernel_start, frag::FRAG_PRELUDE);
+    }
+    if stmts_use_copy_async(&e.body) {
+        s.insert_str(kernel_start, COPY_ASYNC_PRELUDE);
     }
 
     let (source, entry) = name_kernel(s, &e.name);
@@ -782,6 +812,36 @@ fn emit_stmt(s: &mut String, ctx: &Ctx<'_>, stmt: &IrStmt, depth: usize) -> Resu
         IrStmt::Barrier | IrStmt::SharedBarrier => {
             indent(s, depth);
             s.push_str("__syncthreads();\n");
+        }
+        IrStmt::CopyAsync {
+            dst,
+            dst_index,
+            src,
+            src_index,
+            keep,
+        } => {
+            let di = emit_expr(ctx, dst_index)?;
+            let si = emit_buffer_index(ctx, src_index)?;
+            let (si, keep) = match keep {
+                Some(keep) => {
+                    let keep = emit_expr(ctx, keep)?;
+                    (format!("({keep}) ? ({si}) : 0u"), keep)
+                }
+                None => (si, "true".to_string()),
+            };
+            indent(s, depth);
+            let _ = writeln!(
+                s,
+                "zsl_copy_async(&{dst}[({di})], &{src}[({si})], ({keep}));"
+            );
+        }
+        IrStmt::CopyAsyncCommit => {
+            indent(s, depth);
+            s.push_str("zsl_copy_async_commit();\n");
+        }
+        IrStmt::CopyAsyncWait(groups) => {
+            indent(s, depth);
+            let _ = writeln!(s, "zsl_copy_async_wait<{groups}>();");
         }
         IrStmt::If { cond, then, else_ } => {
             indent(s, depth);

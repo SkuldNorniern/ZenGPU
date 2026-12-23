@@ -429,8 +429,27 @@ fn stmts(list: &mut [IrStmt], map: &HashMap<String, String>) {
                 expr(ld, map);
                 expr(value, map);
             }
+            IrStmt::CopyAsync {
+                dst,
+                dst_index,
+                src,
+                src_index,
+                keep,
+            } => {
+                rename(dst, map);
+                expr(dst_index, map);
+                rename(src, map);
+                expr(src_index, map);
+                if let Some(k) = keep {
+                    expr(k, map);
+                }
+            }
             IrStmt::Eval(e) => expr(e, map),
-            IrStmt::Barrier | IrStmt::SharedBarrier | IrStmt::Discard => {}
+            IrStmt::Barrier
+            | IrStmt::SharedBarrier
+            | IrStmt::CopyAsyncCommit
+            | IrStmt::CopyAsyncWait(_)
+            | IrStmt::Discard => {}
         }
     }
 }

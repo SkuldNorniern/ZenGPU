@@ -8,7 +8,8 @@ use crate::backend::{ENTRY_SLOT, name_kernel};
 use crate::frontend::diagnostic::{Diagnostic, DiagnosticCode};
 use crate::ir::arena::TypeArena;
 use crate::ir::node::{
-    AtomicOp, BuiltinFn, IrBinOp, IrExpr, IrStmt, stmts_any_expr, stmts_use_workgroup_reduce,
+    AtomicOp, BuiltinFn, IrBinOp, IrExpr, IrStmt, stmts_any_expr, stmts_use_copy_async,
+    stmts_use_workgroup_reduce,
 };
 use crate::ir::typeck::{
     ComputeTypeCtx, StorageElem, frag_parts, private_array, storage_elem, type_of_compute_expr,
@@ -19,6 +20,12 @@ use crate::ir::validate::check_uniformity;
 use crate::ir::{EntryKind, Module, Mutability, ParamKind};
 
 mod frag;
+
+const COPY_ASYNC_PRELUDE: &str = r#"
+template <typename T> __device__ __forceinline__ void zsl_copy_async(T* dst, const T* src, bool keep) {
+    *dst = keep ? *src : T{};
+}
+"#;
 
 pub fn lower_compute(module: &Module) -> Result<HipShader, Diagnostic> {
     let module = &*escape::compute(module);
@@ -413,6 +420,9 @@ __device__ __forceinline__ unsigned int zsl_byte_perm(unsigned int a, unsigned i
             s.insert_str(kernel_start, frag::BF16_PRELUDE);
         }
         s.insert_str(kernel_start, frag::FRAG_PRELUDE);
+    }
+    if stmts_use_copy_async(&e.body) {
+        s.insert_str(kernel_start, COPY_ASYNC_PRELUDE);
     }
 
     let (source, entry) = name_kernel(s, &e.name);
@@ -811,6 +821,27 @@ fn emit_stmt(s: &mut String, ctx: &Ctx<'_>, stmt: &IrStmt, depth: usize) -> Resu
             indent(s, depth);
             s.push_str("__syncthreads();\n");
         }
+        // Plain copy: nothing to commit or wait for.
+        IrStmt::CopyAsync {
+            dst,
+            dst_index,
+            src,
+            src_index,
+            keep,
+        } => {
+            let di = emit_expr(ctx, dst_index)?;
+            let si = emit_buffer_index(ctx, src_index)?;
+            let keep = match keep {
+                Some(keep) => emit_expr(ctx, keep)?,
+                None => "true".to_string(),
+            };
+            indent(s, depth);
+            let _ = writeln!(
+                s,
+                "zsl_copy_async(&{dst}[({di})], &{src}[({si})], ({keep}));"
+            );
+        }
+        IrStmt::CopyAsyncCommit | IrStmt::CopyAsyncWait(_) => {}
         IrStmt::If { cond, then, else_ } => {
             indent(s, depth);
             let _ = writeln!(s, "if ({}) {{", emit_expr(ctx, cond)?);

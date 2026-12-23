@@ -687,6 +687,28 @@ fn emit_stmt(s: &mut String, ctx: &Ctx<'_>, stmt: &IrStmt, depth: usize) -> Resu
                 "discard is fragment-only and never reaches a compute backend",
             ));
         }
+        // Plain copy: nothing to commit or wait for.
+        IrStmt::CopyAsync {
+            dst,
+            dst_index,
+            src,
+            src_index,
+            keep,
+        } => {
+            let di = emit_expr(ctx, dst_index)?;
+            let mut value = format!("{src}[{}]", emit_expr(ctx, src_index)?);
+            if let Some(keep) = keep {
+                let ty = ctx
+                    .shared_elems
+                    .get(dst.as_str())
+                    .copied()
+                    .unwrap_or("uint");
+                value = format!("({}) ? {value} : {ty}(0)", emit_expr(ctx, keep)?);
+            }
+            indent(s, depth);
+            let _ = writeln!(s, "{dst}[{di}] = {value};");
+        }
+        IrStmt::CopyAsyncCommit | IrStmt::CopyAsyncWait(_) => {}
         IrStmt::SharedBarrier => {
             indent(s, depth);
             s.push_str("threadgroup_barrier(mem_flags::mem_threadgroup);\n");

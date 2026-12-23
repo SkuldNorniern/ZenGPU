@@ -3452,6 +3452,20 @@ mod tests {
         }
     );
 
+    const COPY_ASYNC_ZSL: ZslShader = zsl!(
+        @workgroup_size(64)
+        kernel copy_async_lanes(src: device buffer<u32x4>, out: device mut buffer<u32x4>) {
+            shared tile: array<u32, 256>
+            view t4: array<u32x4> = tile
+            let lane = local_id().x
+            copy_async(t4, lane, src, lane, lane % 2 == 0)
+            copy_async_commit()
+            copy_async_wait(0)
+            barrier()
+            out[lane] = t4[lane]
+        }
+    );
+
     const FINITE_ZSL: ZslShader = zsl!(
         push P { len: u32 }
         @workgroup_size(64)
@@ -3894,6 +3908,63 @@ mod tests {
         device.destroy_buffer(src_i);
         device.destroy_buffer(out_u);
         device.destroy_buffer(out_i);
+    }
+
+    #[test]
+    fn zsl_copy_async_zeroes_skipped_elements_through_cuda() {
+        let Some(device) = cuda_device() else { return };
+        const N: usize = 64;
+        let input: Vec<u32> = (1..=N as u32 * 4).collect();
+        let size = size_of_val(input.as_slice()) as u64;
+        let desc = BufferDesc {
+            size,
+            usage: zengpu_hal::BufferUsage::STORAGE | zengpu_hal::BufferUsage::READBACK,
+            memory: zengpu_hal::MemoryUsage::GpuOnly,
+        };
+        let src = device.create_buffer(desc).expect("create source");
+        let out = device.create_buffer(desc).expect("create output");
+        let bytes: Vec<u8> = input.iter().flat_map(|value| value.to_le_bytes()).collect();
+        device.write_buffer(src, 0, &bytes).expect("upload values");
+
+        let (shader_desc, entry) = COPY_ASYNC_ZSL
+            .for_backend(BackendPreference::Cuda)
+            .expect("zsl cuda source");
+        let shader = device
+            .create_shader(shader_desc)
+            .expect("compile copy_async ZSL CUDA");
+        let pipeline = device
+            .create_compute_pipeline(ComputePipelineDesc {
+                shader,
+                entry,
+                block: [N as u32, 1, 1],
+            })
+            .expect("create copy_async pipeline");
+        device
+            .dispatch(
+                pipeline,
+                Bindings {
+                    buffers: &[src.index(), out.index()],
+                    scalars: &[],
+                    textures: &[],
+                    images: &[],
+                },
+                [1, 1, 1],
+            )
+            .expect("dispatch copy_async kernel");
+
+        let expected: Vec<u8> = input
+            .iter()
+            .enumerate()
+            .flat_map(|(i, &value)| {
+                let kept = (i / 4) % 2 == 0;
+                (if kept { value } else { 0 }).to_le_bytes()
+            })
+            .collect();
+        assert_eq!(device.read_buffer(out, 0, size).unwrap(), expected);
+        device.destroy_pipeline(pipeline);
+        device.destroy_shader(shader);
+        device.destroy_buffer(src);
+        device.destroy_buffer(out);
     }
 
     #[test]

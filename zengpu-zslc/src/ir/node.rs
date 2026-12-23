@@ -162,6 +162,19 @@ pub enum IrStmt {
         ld: IrExpr,
         value: IrExpr,
     },
+    /// Async copy of one buffer element to shared memory, or zero when `keep` is false. `dst`
+    /// is a shared array or view, `src` a buffer param of the same element type. Compute only.
+    CopyAsync {
+        dst: String,
+        dst_index: IrExpr,
+        src: String,
+        src_index: IrExpr,
+        keep: Option<IrExpr>,
+    },
+    /// Closes the current group of async copies.
+    CopyAsyncCommit,
+    /// Waits until at most this many committed groups are pending.
+    CopyAsyncWait(u32),
     Eval(IrExpr),
     Discard,
 }
@@ -490,7 +503,21 @@ fn stmt_uses_subgroup_query(stmt: &IrStmt) -> bool {
                 || expr_uses_subgroup_query(ld)
                 || expr_uses_subgroup_query(value)
         }
-        IrStmt::Barrier | IrStmt::SharedBarrier | IrStmt::Discard => false,
+        IrStmt::CopyAsync {
+            dst_index,
+            src_index,
+            keep,
+            ..
+        } => {
+            expr_uses_subgroup_query(dst_index)
+                || expr_uses_subgroup_query(src_index)
+                || keep.as_ref().is_some_and(expr_uses_subgroup_query)
+        }
+        IrStmt::Barrier
+        | IrStmt::SharedBarrier
+        | IrStmt::CopyAsyncCommit
+        | IrStmt::CopyAsyncWait(_)
+        | IrStmt::Discard => false,
         IrStmt::If { cond, then, else_ } => {
             expr_uses_subgroup_query(cond)
                 || stmts_use_subgroup_query(then)
@@ -597,7 +624,21 @@ fn stmt_uses_workgroup_reduce(stmt: &IrStmt) -> bool {
                 || expr_uses_workgroup_reduce(ld)
                 || expr_uses_workgroup_reduce(value)
         }
-        IrStmt::Barrier | IrStmt::SharedBarrier | IrStmt::Discard => false,
+        IrStmt::CopyAsync {
+            dst_index,
+            src_index,
+            keep,
+            ..
+        } => {
+            expr_uses_workgroup_reduce(dst_index)
+                || expr_uses_workgroup_reduce(src_index)
+                || keep.as_ref().is_some_and(expr_uses_workgroup_reduce)
+        }
+        IrStmt::Barrier
+        | IrStmt::SharedBarrier
+        | IrStmt::CopyAsyncCommit
+        | IrStmt::CopyAsyncWait(_)
+        | IrStmt::Discard => false,
         IrStmt::If { cond, then, else_ } => {
             expr_uses_workgroup_reduce(cond)
                 || stmts_use_workgroup_reduce(then)
@@ -721,9 +762,26 @@ fn stmt_uses_subgroup_collectives(stmt: &IrStmt) -> (bool, bool, bool, bool, boo
             ),
             expr_uses_subgroup_collectives(value),
         ),
-        IrStmt::Barrier | IrStmt::SharedBarrier | IrStmt::Discard => {
-            (false, false, false, false, false)
-        }
+        IrStmt::CopyAsync {
+            dst_index,
+            src_index,
+            keep,
+            ..
+        } => merge_subgroup_collective_uses(
+            merge_subgroup_collective_uses(
+                expr_uses_subgroup_collectives(dst_index),
+                expr_uses_subgroup_collectives(src_index),
+            ),
+            keep.as_ref().map_or(
+                (false, false, false, false, false),
+                expr_uses_subgroup_collectives,
+            ),
+        ),
+        IrStmt::Barrier
+        | IrStmt::SharedBarrier
+        | IrStmt::CopyAsyncCommit
+        | IrStmt::CopyAsyncWait(_)
+        | IrStmt::Discard => (false, false, false, false, false),
         IrStmt::If { cond, then, else_ } => {
             let mut uses = merge_subgroup_collective_uses(
                 expr_uses_subgroup_collectives(cond),
@@ -886,6 +944,18 @@ pub fn stmts_load_image(stmts: &[IrStmt], image: &str) -> bool {
     )
 }
 
+/// True if any `copy_async*` statement is used, nested ones included.
+pub fn stmts_use_copy_async(stmts: &[IrStmt]) -> bool {
+    stmts.iter().any(|stmt| match stmt {
+        IrStmt::CopyAsync { .. } | IrStmt::CopyAsyncCommit | IrStmt::CopyAsyncWait(_) => true,
+        IrStmt::If { then, else_, .. } => {
+            stmts_use_copy_async(then) || else_.as_deref().is_some_and(stmts_use_copy_async)
+        }
+        IrStmt::For { body, .. } => stmts_use_copy_async(body),
+        _ => false,
+    })
+}
+
 /// True if `pred` holds for any expression in `stmts`, nested ones included.
 pub fn stmts_any_expr(stmts: &[IrStmt], pred: &impl Fn(&IrExpr) -> bool) -> bool {
     stmts.iter().any(|stmt| stmt_any_expr(stmt, pred))
@@ -915,7 +985,21 @@ fn stmt_any_expr(stmt: &IrStmt, pred: &impl Fn(&IrExpr) -> bool) -> bool {
         IrStmt::FragStore {
             offset, ld, value, ..
         } => expr_any(offset, pred) || expr_any(ld, pred) || expr_any(value, pred),
-        IrStmt::Barrier | IrStmt::SharedBarrier | IrStmt::Discard => false,
+        IrStmt::CopyAsync {
+            dst_index,
+            src_index,
+            keep,
+            ..
+        } => {
+            expr_any(dst_index, pred)
+                || expr_any(src_index, pred)
+                || keep.as_ref().is_some_and(|k| expr_any(k, pred))
+        }
+        IrStmt::Barrier
+        | IrStmt::SharedBarrier
+        | IrStmt::CopyAsyncCommit
+        | IrStmt::CopyAsyncWait(_)
+        | IrStmt::Discard => false,
         IrStmt::If { cond, then, else_ } => {
             expr_any(cond, pred)
                 || stmts_any_expr(then, pred)

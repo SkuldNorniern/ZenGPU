@@ -198,6 +198,19 @@ fn check_stmt(stmt: &IrStmt, scope: &mut Scope<'_>, divergent: bool) -> Result<(
             scope.locals.insert(name.clone(), uniform);
             Ok(())
         }
+        // Per-thread, so allowed in divergent flow.
+        IrStmt::CopyAsync {
+            dst_index,
+            src_index,
+            keep,
+            ..
+        } => {
+            reject_if_divergent(dst_index, divergent)?;
+            reject_if_divergent(src_index, divergent)?;
+            keep.as_ref()
+                .map_or(Ok(()), |k| reject_if_divergent(k, divergent))
+        }
+        IrStmt::CopyAsyncCommit | IrStmt::CopyAsyncWait(_) => Ok(()),
         IrStmt::FragStore {
             offset, ld, value, ..
         } => {

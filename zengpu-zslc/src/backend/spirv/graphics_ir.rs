@@ -801,7 +801,12 @@ fn lower_stmt(ctx: &mut Ctx<'_>, stmt: &IrStmt) -> R<()> {
             ctx.spv.label_with_id(merge);
             Ok(())
         }
-        IrStmt::AssignShared { .. } | IrStmt::Barrier | IrStmt::SharedBarrier => {
+        IrStmt::AssignShared { .. }
+        | IrStmt::Barrier
+        | IrStmt::SharedBarrier
+        | IrStmt::CopyAsync { .. }
+        | IrStmt::CopyAsyncCommit
+        | IrStmt::CopyAsyncWait(_) => {
             Err("workgroup operations are only available in compute shaders".into())
         }
         IrStmt::AssignIndex { .. } => Err("array element stores are compute-only".into()),

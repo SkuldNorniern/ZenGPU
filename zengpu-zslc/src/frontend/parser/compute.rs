@@ -461,6 +461,24 @@ impl<'a> Parser<'a> {
         if self.eat_kw("frag_store") {
             return Ok(vec![self.parse_frag_store(ctx)?]);
         }
+        if self.eat_kw("copy_async") {
+            return Ok(vec![self.parse_copy_async(ctx)?]);
+        }
+        if self.eat_kw("copy_async_commit") {
+            self.expect(&Tok::LParen, "`(` after copy_async_commit")?;
+            self.expect(&Tok::RParen, "`)` after copy_async_commit(")?;
+            return Ok(vec![IrStmt::CopyAsyncCommit]);
+        }
+        if self.eat_kw("copy_async_wait") {
+            self.expect(&Tok::LParen, "`(` after copy_async_wait")?;
+            let groups = match self.peek() {
+                Some(Tok::Int(v)) if *v <= u32::MAX as u64 => *v as u32,
+                _ => return self.err("copy_async_wait takes a u32 literal"),
+            };
+            self.pos += 1;
+            self.expect(&Tok::RParen, "`)` after copy_async_wait(N")?;
+            return Ok(vec![IrStmt::CopyAsyncWait(groups)]);
+        }
         if let Some((kw, op)) = self.eat_atomic_kw() {
             let (buf, index, value, compare, _) = self.parse_atomic(ctx, kw, op)?;
             return Ok(vec![IrStmt::Atomic {
@@ -692,6 +710,57 @@ impl<'a> Parser<'a> {
             .collect();
         prelude.extend(inlined);
         Ok(prelude)
+    }
+
+    /// `copy_async(shared, dst_index, buffer, src_index[, keep])` after its keyword.
+    fn parse_copy_async(&mut self, ctx: &mut Ctx) -> Result<IrStmt, ParseError> {
+        self.expect(&Tok::LParen, "`(` after copy_async")?;
+        let dst = self.ident()?;
+        let Some(dst_elem) = ctx.shared.get(&dst).map(|s| s.elem) else {
+            return self.err(format!("copy_async: `{dst}` is not a shared array or view"));
+        };
+        self.expect(&Tok::Comma, "`,` after copy_async destination")?;
+        let dst_index = self.parse_copy_index(ctx)?;
+        self.expect(&Tok::Comma, "`,` before copy_async source")?;
+        let src = self.ident()?;
+        let Some(src_elem) = ctx.buffers.get(&src).map(|b| b.elem) else {
+            return self.err(format!("copy_async: `{src}` is not a buffer param"));
+        };
+        self.expect(&Tok::Comma, "`,` after copy_async source")?;
+        let src_index = self.parse_copy_index(ctx)?;
+        let keep = if self.eat(&Tok::Comma) {
+            let keep = self.parse_expr(ctx)?;
+            let bool_id = self.types.bool_id();
+            if type_of_compute_expr(&keep, &ctx.type_ctx(), &mut self.types) != bool_id {
+                return self.err("copy_async: keep must be a bool expression");
+            }
+            Some(keep)
+        } else {
+            None
+        };
+        self.expect(&Tok::RParen, "`)` after copy_async arguments")?;
+        let sized = matches!(storage_byte_size(&self.types, src_elem), Some(4 | 8 | 16));
+        if dst_elem != src_elem || !sized {
+            return self.err(format!(
+                "copy_async: `{dst}` and `{src}` need the same element type of 4, 8 or 16 bytes"
+            ));
+        }
+        Ok(IrStmt::CopyAsync {
+            dst,
+            dst_index,
+            src,
+            src_index,
+            keep,
+        })
+    }
+
+    fn parse_copy_index(&mut self, ctx: &mut Ctx) -> Result<IrExpr, ParseError> {
+        let index = self.parse_expr(ctx)?;
+        let ty = type_of_compute_expr(&index, &ctx.type_ctx(), &mut self.types);
+        if ty != self.types.u32_id() && ty != self.types.i32_id() {
+            return self.err("copy_async: index must be a u32 or i32 expression");
+        }
+        Ok(index)
     }
 
     pub(super) fn eat_atomic_kw(&mut self) -> Option<(&'static str, AtomicOp)> {
