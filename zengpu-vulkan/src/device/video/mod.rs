@@ -1,4 +1,4 @@
-//! H.264 decoding on the video queue (`VK_KHR_video_decode_h264`).
+//! Decoding on the video queue (`VK_KHR_video_decode_queue`).
 //!
 //! A picture is decoded on the video queue into an image only that queue writes, then copied into
 //! the caller's textures on the main one. A timeline semaphore keeps the two in turn.
@@ -6,36 +6,28 @@
 use super::*;
 use crate::barrier;
 use zengpu_hal::{VideoCodec, VideoDecodeCaps, VideoDecoderHandle, VideoInfo, VideoPlanes};
-use zengpu_video::h264::{Dpb, ParameterSets, SliceHeader, slices};
 
-mod headers;
+mod engine;
+mod h264;
 mod lane;
 mod profile;
 mod record;
 mod session;
 mod upload;
+mod vp9;
 
+use engine::Engine;
+pub(super) use lane::Support;
 pub(crate) use lane::VideoLane;
-pub(super) use lane::{EXTENSIONS, decode_family};
-use profile::{Caps, HIGH, with_profile};
-use record::Picture;
-use session::Session;
-use upload::Uploads;
+use profile::{Caps, Profile, with_profile};
+use record::Target;
+use session::{Session, Shape};
+pub(super) use vp9::ffi::Features as Vp9Features;
 
 /// Decoders by handle, each with its own lock.
 ///
 /// `None` once destroyed.
 pub(super) type Decoders = Mutex<SlotMap<marker::VideoDecoder, Arc<Mutex<Option<Decoder>>>>>;
-
-/// Waits for `value` on `timeline`.
-fn wait(device: &VulkanDevice, timeline: vk::Semaphore, value: u64) -> Result<()> {
-    let (semaphores, values) = ([timeline], [value]);
-    let info = vk::SemaphoreWaitInfo::default()
-        .semaphores(&semaphores)
-        .values(&values);
-    unsafe { device.inner.device.wait_semaphores(&info, u64::MAX) }
-        .map_err(|e| map_vk_err("vkWaitSemaphores", e))
-}
 
 /// The value of another timeline that a submission waits for, and the one it reaches.
 #[derive(Clone, Copy)]
@@ -46,94 +38,33 @@ pub(super) struct Link {
 }
 
 /// One stream's decoder.
-pub(super) struct Decoder {
-    sets: ParameterSets,
-    /// The sequence set in use.
-    active: u8,
-    session: Session,
-    dpb: Dpb,
-    uploads: Uploads,
-    timeline: vk::Semaphore,
-    /// The last value the timeline is to reach.
-    submitted: u64,
+pub(super) enum Decoder {
+    H264(h264::Decoder),
+    Vp9(vp9::Decoder),
 }
 
 impl Decoder {
-    fn new(device: &VulkanDevice, lane: &VideoLane, units: &[&[u8]]) -> Result<Self> {
-        let mut sets = ParameterSets::default();
-        sets.update(units)?;
-        let sps = sets.sequences.values().next();
-        let sps = sps.ok_or_else(|| GpuError::Video("no H.264 sequence parameter set".into()))?;
-        let active = sps.id;
-        let session = Session::new(device, lane, sps, &sets)?;
-        let uploads = match Uploads::new(device, lane) {
-            Ok(uploads) => uploads,
-            Err(error) => {
-                session.destroy(device, lane);
-                return Err(error);
-            }
-        };
-        let mut kind = vk::SemaphoreTypeCreateInfo::default()
-            .semaphore_type(vk::SemaphoreType::TIMELINE)
-            .initial_value(0);
-        let info = vk::SemaphoreCreateInfo::default().push_next(&mut kind);
-        match unsafe { device.inner.device.create_semaphore(&info, None) } {
-            Ok(timeline) => Ok(Self {
-                sets,
-                active,
-                session,
-                dpb: Dpb::default(),
-                uploads,
-                timeline,
-                submitted: 0,
-            }),
-            Err(error) => {
-                uploads.destroy(device);
-                session.destroy(device, lane);
-                Err(map_vk_err("vkCreateSemaphore", error))
-            }
+    fn new(
+        device: &VulkanDevice,
+        lane: &VideoLane,
+        codec: VideoCodec,
+        units: &[&[u8]],
+    ) -> Result<Self> {
+        if !lane.decodes(codec) {
+            return Err(GpuError::Unsupported(format!("decoding {codec:?}")));
+        }
+        match codec {
+            VideoCodec::H264 => h264::Decoder::new(device, lane, units).map(Self::H264),
+            VideoCodec::Vp9 => vp9::Decoder::new(device, lane, units).map(Self::Vp9),
+            _ => Err(GpuError::Unsupported(format!("decoding {codec:?}"))),
         }
     }
 
     fn info(&self) -> Result<VideoInfo> {
-        let sps = self.sets.sequences.get(&self.active);
-        let sps = sps.ok_or_else(|| GpuError::Video("no H.264 sequence parameter set".into()))?;
-        Ok(sps.info())
-    }
-
-    /// Waits until the GPU is done with all that was asked so far.
-    fn wait(&self, device: &VulkanDevice) -> Result<()> {
-        wait(device, self.timeline, self.submitted)
-    }
-
-    /// Takes the parameter sets among `units` in, and those of the picture set `slice` names.
-    fn prepare(
-        &mut self,
-        device: &VulkanDevice,
-        lane: &VideoLane,
-        units: &[&[u8]],
-        slice: &[u8],
-    ) -> Result<SliceHeader> {
-        self.session.outdated |= self.sets.update(units)?;
-        let header = SliceHeader::read(slice, &self.sets)?;
-        let (sps, _) = self.sets.of(header.pps)?;
-        if !self.session.fits(sps) {
-            // a new size or profile, which only a key frame can start
-            if !header.is_idr() {
-                return Err(GpuError::Video(
-                    "H.264 format change off a key frame".into(),
-                ));
-            }
-            self.wait(device)?;
-            let session = Session::new(device, lane, sps, &self.sets)?;
-            mem::replace(&mut self.session, session).destroy(device, lane);
-            self.dpb = Dpb::default();
-        } else if self.session.outdated {
-            self.wait(device)?;
-            self.session.set_parameters(device, lane, &self.sets)?;
+        match self {
+            Self::H264(decoder) => decoder.info(),
+            Self::Vp9(decoder) => Ok(decoder.info()),
         }
-        self.active = sps.id;
-        Ok(header)
     }
 
     fn decode(
@@ -143,67 +74,34 @@ impl Decoder {
         units: &[&[u8]],
         planes: VideoPlanes,
     ) -> Result<Submission> {
-        let all = slices(units)?;
-        let mut header = self.prepare(device, lane, units, all[0])?;
-        let (sps, _) = self.sets.of(header.pps)?;
-        let targets = device.video_targets(planes, sps)?;
-
-        let mut primary = Vec::with_capacity(all.len());
-        for unit in all {
-            let slice = SliceHeader::read(unit, &self.sets)?;
-            if slice.redundant == 0 {
-                header.intra &= slice.intra;
-                primary.push(unit);
-            }
+        match self {
+            Self::H264(decoder) => decoder.decode(device, lane, units, planes),
+            Self::Vp9(decoder) => decoder.decode(device, lane, units, planes),
         }
-        // a picture that fails leaves the references as they were
-        let mut dpb = self.dpb.clone();
-        let order = dpb.begin(sps, &header)?;
-        let slot = dpb.free_slot(self.session.slots());
-        let slot = slot.ok_or_else(|| GpuError::Video("no free H.264 reference".into()))?;
-        if !header.intra && dpb.references().iter().all(|r| r.slot.is_none()) {
-            return Err(GpuError::Video("no H.264 reference to predict from".into()));
-        }
-        let picture = Picture {
-            header: &header,
-            sps: sps.id,
-            order,
-            slot,
-            references: dpb.references(),
-        };
-        let upload = self.uploads.next();
-        wait(device, self.timeline, upload.done)?;
-        upload.fill(device, &self.session, &primary)?;
-        let dev = &device.inner.device;
-        self.session.record(dev, lane, upload, &picture)?;
-        let decoded = Link {
-            timeline: self.timeline,
-            wait: self.submitted,
-            signal: self.submitted + 1,
-        };
-        lane.submit(dev, upload.cmd, decoded)?;
-        upload.done = decoded.signal;
-        self.submitted = decoded.signal;
-        self.session.fresh = false;
-        let origin = sps.origin();
-        dpb.end(sps, &header, order, slot);
-        self.dpb = dpb;
+    }
 
-        let copied = Link {
-            wait: self.submitted,
-            signal: self.submitted + 1,
-            ..decoded
-        };
-        let submission = device.copy_picture(&self.session, slot, origin, &targets, copied)?;
-        self.submitted = copied.signal;
-        Ok(submission)
+    fn reset(&mut self) {
+        match self {
+            Self::H264(decoder) => decoder.reset(),
+            Self::Vp9(decoder) => decoder.reset(),
+        }
+    }
+
+    /// Waits until the GPU is done with all that was asked so far.
+    fn wait(&self, device: &VulkanDevice) -> Result<()> {
+        match self {
+            Self::H264(decoder) => decoder.engine().wait(device),
+            Self::Vp9(decoder) => decoder.engine().wait(device),
+        }
     }
 
     /// Frees everything. The GPU must be done with it.
     fn destroy(self, device: &VulkanDevice, lane: &VideoLane) {
-        self.uploads.destroy(device);
-        self.session.destroy(device, lane);
-        unsafe { device.inner.device.destroy_semaphore(self.timeline, None) };
+        match self {
+            Self::H264(decoder) => decoder.into_engine(),
+            Self::Vp9(decoder) => decoder.into_engine(),
+        }
+        .destroy(device, lane);
     }
 }
 
@@ -221,10 +119,10 @@ impl VulkanDevice {
 
     pub(super) fn video_decode_caps_impl(&self, codec: VideoCodec) -> Option<VideoDecodeCaps> {
         let lane = self.inner.video_lane.as_ref()?;
-        let caps = match codec {
-            VideoCodec::H264 => Caps::query(self, lane, HIGH)?,
-            _ => return None,
-        };
+        if !lane.decodes(codec) {
+            return None;
+        }
+        let caps = Caps::query(self, lane, Profile::widest(codec)?)?;
         Some(VideoDecodeCaps::new(caps.max.width, caps.max.height))
     }
 
@@ -234,10 +132,8 @@ impl VulkanDevice {
         units: &[&[u8]],
     ) -> Result<VideoDecoderHandle> {
         let lane = self.video_lane()?;
-        if codec != VideoCodec::H264 {
-            return Err(GpuError::Unsupported(format!("decoding {codec:?}")));
-        }
-        let decoder = Arc::new(Mutex::new(Some(Decoder::new(self, lane, units)?)));
+        let decoder = Decoder::new(self, lane, codec, units)?;
+        let decoder = Arc::new(Mutex::new(Some(decoder)));
         Ok(self.video_decoders.lock().unwrap().insert(decoder))
     }
 
@@ -263,7 +159,7 @@ impl VulkanDevice {
     pub(super) fn reset_video_decoder_impl(&self, handle: VideoDecoderHandle) -> Result<()> {
         let decoder = self.video_decoder(handle)?;
         let mut decoder = decoder.lock().unwrap();
-        decoder.as_mut().ok_or_else(destroyed)?.dpb = Dpb::default();
+        decoder.as_mut().ok_or_else(destroyed)?.reset();
         Ok(())
     }
 

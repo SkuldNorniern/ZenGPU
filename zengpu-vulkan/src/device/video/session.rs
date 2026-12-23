@@ -1,9 +1,7 @@
-//! A video session: the driver's decoder state, the parameter sets and the reference pictures.
+//! A video session: the driver's decoder state and the reference pictures.
 
-use super::headers::{StdPps, StdSps};
-use super::profile::{Caps, FORMAT, usage};
+use super::profile::{FORMAT, usage};
 use super::*;
-use zengpu_video::h264::Sps;
 
 /// An image with its own memory, viewed as an array.
 pub(super) struct Pictures {
@@ -14,78 +12,96 @@ pub(super) struct Pictures {
     pub(super) layers: u32,
 }
 
-/// The driver's state for one stream, for one size and profile.
+/// What a session is made for.
+#[derive(Clone, Copy)]
+pub(super) struct Shape {
+    pub(super) profile: Profile,
+    /// The largest picture.
+    pub(super) extent: vk::Extent2D,
+    /// Pictures held, with the one being decoded.
+    pub(super) slots: u32,
+    /// Pictures one is predicted from, at most.
+    pub(super) references: u32,
+    /// Whether a picture may be shown again later.
+    pub(super) keeps_output: bool,
+}
+
+impl Shape {
+    /// Whether a session of this shape decodes pictures of exactly `other`'s size.
+    pub(super) fn holds(&self, other: &Self) -> bool {
+        self.profile == other.profile && self.extent == other.extent && other.slots <= self.slots
+    }
+}
+
+/// The driver's state for one stream.
 pub(super) struct Session {
     pub(super) handle: vk::VideoSessionKHR,
+    /// Null for a codec without.
     pub(super) parameters: vk::VideoSessionParametersKHR,
     memory: Vec<vk::DeviceMemory>,
-    profile: u8,
-    pub(super) extent: vk::Extent2D,
+    pub(super) shape: Shape,
     pub(super) caps: Caps,
     pub(super) references: Pictures,
     /// Where pictures are decoded to when that is not a reference.
-    pub(super) output: Option<Pictures>,
+    output: Option<Pictures>,
     /// Whether nothing was decoded yet.
     pub(super) fresh: bool,
-    /// Whether the parameter sets changed since.
-    pub(super) outdated: bool,
 }
 
-/// How many pictures a stream of `sps` needs: its references and the one being decoded.
-fn slots(sps: &Sps) -> u32 {
-    u32::from(sps.max_refs.max(1)) + 1
-}
-
-fn coded(sps: &Sps) -> vk::Extent2D {
-    let (width, height) = sps.coded();
-    vk::Extent2D { width, height }
+pub(super) fn too_small(size: vk::Extent2D) -> GpuError {
+    let vk::Extent2D { width, height } = size;
+    GpuError::Unsupported(format!("decoding video of {width}x{height}"))
 }
 
 impl Session {
-    /// Whether it decodes pictures of `sps`.
-    pub(super) fn fits(&self, sps: &Sps) -> bool {
-        self.profile == sps.profile
-            && self.extent == coded(sps)
-            && slots(sps) <= self.references.layers
+    /// Whether pictures of `size`, no larger than its shape's, are decoded.
+    pub(super) fn takes(&self, size: vk::Extent2D) -> bool {
+        size.width >= self.caps.min.width && size.height >= self.caps.min.height
     }
 
-    pub(super) fn profile(&self) -> u8 {
-        self.profile
+    /// Where the picture in `slot` is put out, and the layer.
+    pub(super) fn output(&self, slot: usize) -> (&Pictures, u32) {
+        match &self.output {
+            // one for all, when none is shown twice
+            Some(output) => (output, (slot as u32).min(output.layers - 1)),
+            None => (&self.references, slot as u32),
+        }
     }
 
-    /// How many pictures it holds.
-    pub(super) fn slots(&self) -> usize {
-        self.references.layers as usize
+    /// All its images.
+    pub(super) fn pictures(&self) -> impl Iterator<Item = &Pictures> {
+        [Some(&self.references), self.output.as_ref()]
+            .into_iter()
+            .flatten()
     }
 
-    pub(super) fn new(
-        device: &VulkanDevice,
-        lane: &VideoLane,
-        sps: &Sps,
-        sets: &ParameterSets,
-    ) -> Result<Self> {
-        let refuse = |what: String| Err(GpuError::Unsupported(format!("decoding H.264 {what}")));
-        let Some(caps) = Caps::query(device, lane, sps.profile) else {
-            return refuse(format!("profile {}", sps.profile));
+    pub(super) fn new(device: &VulkanDevice, lane: &VideoLane, shape: Shape) -> Result<Self> {
+        let refuse = |what: String| Err(GpuError::Unsupported(format!("decoding {what}")));
+        let profile = shape.profile;
+        let Some(caps) = Caps::query(device, lane, profile) else {
+            return refuse(profile.to_string());
         };
-        let (extent, slots) = (coded(sps), slots(sps));
+        let extent = shape.extent;
         let fits = (caps.min.width..=caps.max.width).contains(&extent.width)
             && (caps.min.height..=caps.max.height).contains(&extent.height);
         if !fits {
-            return refuse(format!("of {}x{}", extent.width, extent.height));
+            return refuse(format!("{profile} of {}x{}", extent.width, extent.height));
         }
-        if slots > caps.max_slots || slots - 1 > caps.max_references {
-            return refuse(format!("with {} reference pictures", slots - 1));
+        if shape.slots > caps.max_slots || shape.references > caps.max_references {
+            return refuse(format!(
+                "{profile} with {} reference pictures",
+                shape.slots - 1
+            ));
         }
-        let handle = with_profile(sps.profile, |profile| {
+        let handle = with_profile(profile, |profile| {
             let info = vk::VideoSessionCreateInfoKHR::default()
                 .queue_family_index(lane.family)
                 .video_profile(profile)
                 .picture_format(FORMAT)
                 .reference_picture_format(FORMAT)
                 .max_coded_extent(extent)
-                .max_dpb_slots(slots)
-                .max_active_reference_pictures(slots - 1)
+                .max_dpb_slots(shape.slots)
+                .max_active_reference_pictures(shape.references)
                 .std_header_version(&caps.header);
             let mut handle = vk::VideoSessionKHR::null();
             let create = lane.coding.fp().create_video_session_khr;
@@ -93,27 +109,18 @@ impl Session {
                 .result_with_success(handle)
         })
         .map_err(|e| map_vk_err("vkCreateVideoSessionKHR", e))?;
-        let none = |layout| Pictures {
-            image: vk::Image::null(),
-            view: vk::ImageView::null(),
-            memory: vk::DeviceMemory::null(),
-            layout,
-            layers: slots,
-        };
         // whole from here on, so a step that fails frees what the ones before made
         let mut session = Self {
             handle,
             parameters: vk::VideoSessionParametersKHR::null(),
             memory: Vec::new(),
-            profile: sps.profile,
-            extent,
+            shape,
             caps,
-            references: none(vk::ImageLayout::VIDEO_DECODE_DPB_KHR),
+            references: Pictures::none(vk::ImageLayout::VIDEO_DECODE_DPB_KHR, shape.slots),
             output: None,
             fresh: true,
-            outdated: true,
         };
-        match session.fill(device, lane, sets) {
+        match session.fill(device, lane) {
             Ok(()) => Ok(session),
             Err(error) => {
                 session.destroy(device, lane);
@@ -122,29 +129,30 @@ impl Session {
         }
     }
 
-    fn fill(
-        &mut self,
-        device: &VulkanDevice,
-        lane: &VideoLane,
-        sets: &ParameterSets,
-    ) -> Result<()> {
+    fn fill(&mut self, device: &VulkanDevice, lane: &VideoLane) -> Result<()> {
         self.bind_memory(device, lane)?;
-        if self.caps.coincide {
-            self.make_references(device, lane, usage::REFERENCE | usage::OUTPUT)?;
+        let both = self.caps.coincide;
+        let usage = if both {
+            usage::REFERENCE | usage::OUTPUT
         } else {
-            self.make_references(device, lane, usage::REFERENCE)?;
-            let mut output = Pictures {
-                image: vk::Image::null(),
-                view: vk::ImageView::null(),
-                memory: vk::DeviceMemory::null(),
-                layout: vk::ImageLayout::VIDEO_DECODE_DST_KHR,
-                layers: 1,
-            };
-            let made = self.make_pictures(device, lane, usage::OUTPUT, &mut output);
-            self.output = Some(output);
-            made?;
+            usage::REFERENCE
+        };
+        let mut references = Pictures::none(self.references.layout, self.references.layers);
+        let made = self.make_pictures(device, lane, usage, &mut references);
+        self.references = references;
+        made?;
+        if both {
+            return Ok(());
         }
-        self.set_parameters(device, lane, sets)
+        let layers = if self.shape.keeps_output {
+            self.shape.slots
+        } else {
+            1
+        };
+        let mut output = Pictures::none(vk::ImageLayout::VIDEO_DECODE_DST_KHR, layers);
+        let made = self.make_pictures(device, lane, usage::OUTPUT, &mut output);
+        self.output = Some(output);
+        made
     }
 
     fn bind_memory(&mut self, device: &VulkanDevice, lane: &VideoLane) -> Result<()> {
@@ -176,23 +184,6 @@ impl Session {
             .map_err(|e| map_vk_err("vkBindVideoSessionMemoryKHR", e))
     }
 
-    fn make_references(
-        &mut self,
-        device: &VulkanDevice,
-        lane: &VideoLane,
-        usage: vk::ImageUsageFlags,
-    ) -> Result<()> {
-        let mut references = Pictures {
-            image: vk::Image::null(),
-            view: vk::ImageView::null(),
-            memory: vk::DeviceMemory::null(),
-            ..self.references
-        };
-        let made = self.make_pictures(device, lane, usage, &mut references);
-        self.references = references;
-        made
-    }
-
     /// Fills `pictures` in. What was made before a failure stays in it, to be freed.
     fn make_pictures(
         &self,
@@ -205,11 +196,16 @@ impl Session {
         let block = self.caps.granularity;
         let families = [lane.family, device.inner.queue_family];
         let extent = vk::Extent3D {
-            width: self.extent.width.next_multiple_of(block.width.max(1)),
-            height: self.extent.height.next_multiple_of(block.height.max(1)),
+            // even at least, for the chroma
+            width: self.shape.extent.width.next_multiple_of(block.width.max(2)),
+            height: self
+                .shape
+                .extent
+                .height
+                .next_multiple_of(block.height.max(2)),
             depth: 1,
         };
-        pictures.image = with_profile(self.profile, |profile| {
+        pictures.image = with_profile(self.shape.profile, |profile| {
             let mut profiles = vk::VideoProfileListInfoKHR {
                 profile_count: 1,
                 p_profiles: profile,
@@ -248,42 +244,7 @@ impl Session {
         Ok(())
     }
 
-    /// Hands the driver all of `sets`. The GPU must be done with the ones before.
-    pub(super) fn set_parameters(
-        &mut self,
-        device: &VulkanDevice,
-        lane: &VideoLane,
-        sets: &ParameterSets,
-    ) -> Result<()> {
-        let sequences: Vec<StdSps> = sets.sequences.values().map(StdSps::new).collect();
-        // one that names a sequence set not sent yet has to wait
-        let known = sets.pictures.values();
-        let known = known.filter(|pps| sets.sequences.contains_key(&pps.sps));
-        let pictures: Vec<StdPps> = known.map(StdPps::new).collect();
-        let sps: Vec<_> = sequences.iter().map(|sps| sps.set).collect();
-        let pps: Vec<_> = pictures.iter().map(|pps| pps.set).collect();
-        let add = vk::VideoDecodeH264SessionParametersAddInfoKHR::default()
-            .std_sp_ss(&sps)
-            .std_pp_ss(&pps);
-        let mut h264 = vk::VideoDecodeH264SessionParametersCreateInfoKHR::default()
-            .max_std_sps_count(sps.len() as u32)
-            .max_std_pps_count(pps.len() as u32)
-            .parameters_add_info(&add);
-        let info = vk::VideoSessionParametersCreateInfoKHR::default()
-            .video_session(self.handle)
-            .push_next(&mut h264);
-        let mut made = vk::VideoSessionParametersKHR::null();
-        let create = lane.coding.fp().create_video_session_parameters_khr;
-        unsafe { create(device.inner.device.handle(), &info, null(), &mut made) }
-            .result()
-            .map_err(|e| map_vk_err("vkCreateVideoSessionParametersKHR", e))?;
-        self.drop_parameters(device, lane);
-        self.parameters = made;
-        self.outdated = false;
-        Ok(())
-    }
-
-    fn drop_parameters(&mut self, device: &VulkanDevice, lane: &VideoLane) {
+    pub(super) fn drop_parameters(&mut self, device: &VulkanDevice, lane: &VideoLane) {
         let destroy = lane.coding.fp().destroy_video_session_parameters_khr;
         let old = mem::replace(&mut self.parameters, vk::VideoSessionParametersKHR::null());
         unsafe { destroy(device.inner.device.handle(), old, null()) };
@@ -306,6 +267,16 @@ impl Session {
 }
 
 impl Pictures {
+    fn none(layout: vk::ImageLayout, layers: u32) -> Self {
+        Self {
+            image: vk::Image::null(),
+            view: vk::ImageView::null(),
+            memory: vk::DeviceMemory::null(),
+            layout,
+            layers,
+        }
+    }
+
     /// `count` layers from `first`, both planes of each.
     pub(super) fn layers(&self, first: u32, count: u32) -> vk::ImageSubresourceRange {
         vk::ImageSubresourceRange {

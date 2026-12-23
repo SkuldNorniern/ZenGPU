@@ -4,7 +4,6 @@ use super::*;
 
 /// Pictures that may wait for the queue at a time.
 const COUNT: usize = 3;
-const START_CODE: [u8; 3] = [0, 0, 1];
 const MIN_BYTES: u64 = 64 << 10;
 
 /// One compressed picture.
@@ -15,11 +14,9 @@ pub(super) struct Upload {
     mapped: *mut u8,
     capacity: u64,
     /// The profile the buffer is for.
-    profile: u8,
+    profile: Option<Profile>,
     /// The bytes to read, padded as the driver wants.
     pub(super) range: u64,
-    /// Where each slice starts.
-    pub(super) offsets: Vec<u32>,
     /// The timeline value after which it is free again.
     pub(super) done: u64,
 }
@@ -81,9 +78,8 @@ impl Upload {
             memory: vk::DeviceMemory::null(),
             mapped: null_mut(),
             capacity: 0,
-            profile: 0,
+            profile: None,
             range: 0,
-            offsets: Vec::new(),
             done: 0,
         }
     }
@@ -97,33 +93,29 @@ impl Upload {
         *self = Self::new(self.cmd);
     }
 
-    /// Puts `slices` in, each after a start code.
+    /// Puts `parts` in, one after the other.
     pub(super) fn fill(
         &mut self,
         device: &VulkanDevice,
         session: &Session,
-        slices: &[&[u8]],
+        parts: &[&[u8]],
     ) -> Result<()> {
-        let len: usize = slices.iter().map(|s| s.len() + START_CODE.len()).sum();
+        let len: usize = parts.iter().map(|part| part.len()).sum();
         let range = (len as u64).next_multiple_of(session.caps.size_alignment);
         if u32::try_from(range).is_err() {
-            return Err(GpuError::Video("H.264 picture too large".into()));
+            return Err(GpuError::Video("compressed picture too large".into()));
         }
-        if range > self.capacity || self.profile != session.profile() {
+        if range > self.capacity || self.profile != Some(session.shape.profile) {
             self.release(device);
             self.allocate(device, session, range.next_power_of_two().max(MIN_BYTES))?;
         }
         self.range = range;
-        self.offsets.clear();
         // SAFETY: mapped for `capacity` bytes, of which `range` are used, and the GPU is done.
         let room = unsafe { from_raw_parts_mut(self.mapped, range as usize) };
         let mut at = 0;
-        for slice in slices {
-            self.offsets.push(at as u32);
-            for part in [&START_CODE[..], slice] {
-                room[at..at + part.len()].copy_from_slice(part);
-                at += part.len();
-            }
+        for part in parts {
+            room[at..at + part.len()].copy_from_slice(part);
+            at += part.len();
         }
         room[at..].fill(0);
         Ok(())
@@ -131,7 +123,7 @@ impl Upload {
 
     fn allocate(&mut self, device: &VulkanDevice, session: &Session, size: u64) -> Result<()> {
         let dev = &device.inner.device;
-        self.buffer = with_profile(session.profile(), |profile| {
+        self.buffer = with_profile(session.shape.profile, |profile| {
             let mut profiles = vk::VideoProfileListInfoKHR {
                 profile_count: 1,
                 p_profiles: profile,
@@ -164,7 +156,7 @@ impl Upload {
                 .cast();
         }
         self.capacity = size;
-        self.profile = session.profile();
+        self.profile = Some(session.shape.profile);
         Ok(())
     }
 }

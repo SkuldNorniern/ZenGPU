@@ -87,8 +87,10 @@ pub trait GpuDevice: Send + Sync {
         None
     }
 
-    /// A decoder for one stream. `units` holds its parameter sets, as NAL units without start codes
-    /// or lengths. A decoder keeps the pictures later ones are predicted from.
+    /// A decoder for one stream. It keeps the pictures later ones are predicted from.
+    ///
+    /// `units` tells the format of the stream, and decodes nothing yet: for H.264 its parameter
+    /// sets, as NAL units without start codes or lengths, for VP9 its first packet.
     fn create_video_decoder(
         &self,
         _codec: VideoCodec,
@@ -102,10 +104,10 @@ pub trait GpuDevice: Send + Sync {
         Err(GpuError::UnsupportedFeatures(Features::VIDEO_DECODE))
     }
 
-    /// Decodes one picture into `planes`. `units` are all of its NAL units, in decoding order,
-    /// pictures too. Later work on this device sees the picture.
+    /// Decodes one picture into `planes`. Later work on this device sees it. `units` are all of its
+    /// NAL units for H.264, in decoding order, pictures too, and one packet for VP9.
     ///
-    /// Units may bring new parameter sets. When those change the size, this fails with
+    /// Units may bring a new size. This then fails with
     /// `GpuError::InvalidUsage` for textures of another size: read [`video_info`](Self::video_info)
     /// again and decode the same units into new ones.
     ///

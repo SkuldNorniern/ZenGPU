@@ -3,22 +3,49 @@
 use super::session::Pictures;
 use super::upload::Upload;
 use super::*;
-use zengpu_video::h264::{Reference, Sps};
+use std::marker::PhantomData;
 
 const ANY: vk::PipelineStageFlags = vk::PipelineStageFlags::ALL_COMMANDS;
 const ALL_ACCESS: vk::AccessFlags = vk::AccessFlags::from_raw(
     vk::AccessFlags::MEMORY_READ.as_raw() | vk::AccessFlags::MEMORY_WRITE.as_raw(),
 );
 
+/// A picture in a slot, with what the codec tells of it.
+#[derive(Clone, Copy)]
+pub(super) struct Slot<'a> {
+    pub(super) index: usize,
+    extent: vk::Extent2D,
+    info: *const c_void,
+    kept: PhantomData<&'a ()>,
+}
+
+impl<'a> Slot<'a> {
+    pub(super) fn new(index: usize, extent: vk::Extent2D) -> Self {
+        Self {
+            index,
+            extent,
+            info: null(),
+            kept: PhantomData,
+        }
+    }
+
+    /// Adds the codec's structure.
+    pub(super) fn with<T: vk::ExtendsVideoReferenceSlotInfoKHR>(self, info: &'a T) -> Self {
+        Self {
+            info: (&raw const *info).cast(),
+            ..self
+        }
+    }
+}
+
 /// A picture to decode.
 pub(super) struct Picture<'a> {
-    pub(super) header: &'a SliceHeader,
-    pub(super) sps: u8,
-    pub(super) order: [i32; 2],
     /// Where it goes.
-    pub(super) slot: usize,
-    /// What it is predicted from.
-    pub(super) references: &'a [Reference],
+    pub(super) setup: Slot<'a>,
+    /// What it is predicted from, each slot once.
+    pub(super) references: &'a [Slot<'a>],
+    /// The codec's picture info, alive while this is.
+    pub(super) info: *const c_void,
 }
 
 /// A texture a picture is copied to.
@@ -30,9 +57,14 @@ pub(super) struct Target {
 }
 
 impl Session {
-    fn resource(&self, pictures: &Pictures, layer: u32) -> vk::VideoPictureResourceInfoKHR<'_> {
+    fn resource(
+        &self,
+        pictures: &Pictures,
+        layer: u32,
+        extent: vk::Extent2D,
+    ) -> vk::VideoPictureResourceInfoKHR<'_> {
         vk::VideoPictureResourceInfoKHR::default()
-            .coded_extent(self.extent)
+            .coded_extent(extent)
             .base_array_layer(layer)
             .image_view_binding(pictures.view)
     }
@@ -58,10 +90,8 @@ impl Session {
 
     /// Puts new pictures into the layout they keep.
     fn record_layouts(&self, dev: &Device, cmd: vk::CommandBuffer) {
-        let all = [Some(&self.references), self.output.as_ref()];
-        let barriers: Vec<_> = all
-            .into_iter()
-            .flatten()
+        let barriers: Vec<_> = self
+            .pictures()
             .map(|pictures| {
                 barrier::image(
                     pictures.image,
@@ -76,35 +106,20 @@ impl Session {
     }
 
     fn record_decode(&self, lane: &VideoLane, upload: &Upload, picture: &Picture<'_>) {
-        let own = Reference {
-            slot: Some(picture.slot),
-            frame_num: picture.header.frame_num,
-            long: None,
-            order: picture.order,
-        };
         // its own slot last
-        let held = picture.references.iter().chain([&own]);
-        let held: Vec<(usize, &Reference)> = held.filter_map(|r| Some((r.slot?, r))).collect();
-        let infos: Vec<_> = held.iter().map(|(_, r)| headers::reference(r)).collect();
-        let h264: Vec<_> = infos
-            .iter()
-            .map(|info| vk::VideoDecodeH264DpbSlotInfoKHR::default().std_reference_info(info))
-            .collect();
+        let held = picture.references.iter().chain([&picture.setup]);
         let resources: Vec<_> = held
-            .iter()
-            .map(|(slot, _)| self.resource(&self.references, *slot as u32))
+            .clone()
+            .map(|slot| self.resource(&self.references, slot.index as u32, slot.extent))
             .collect();
         let mut slots: Vec<_> = held
-            .iter()
-            .zip(resources.iter().zip(&h264))
-            .map(
-                |((slot, _), (resource, h264))| vk::VideoReferenceSlotInfoKHR {
-                    p_next: (&raw const *h264).cast(),
-                    slot_index: *slot as i32,
-                    p_picture_resource: resource,
-                    ..Default::default()
-                },
-            )
+            .zip(&resources)
+            .map(|(slot, resource)| vk::VideoReferenceSlotInfoKHR {
+                p_next: slot.info,
+                slot_index: slot.index as i32,
+                p_picture_resource: resource,
+                ..Default::default()
+            })
             .collect();
         let setup = slots[slots.len() - 1];
         // -1: the slot takes a new picture in this scope
@@ -115,21 +130,17 @@ impl Session {
             .video_session(self.handle)
             .video_session_parameters(self.parameters)
             .reference_slots(&slots);
-        let info = headers::picture(picture.header, picture.sps, picture.order);
-        let mut h264 = vk::VideoDecodeH264PictureInfoKHR::default()
-            .std_picture_info(&info)
-            .slice_offsets(&upload.offsets);
-        let target = match &self.output {
-            Some(output) => self.resource(output, 0),
-            None => self.resource(&self.references, picture.slot as u32),
+        let (output, layer) = self.output(picture.setup.index);
+        let target = self.resource(output, layer, picture.setup.extent);
+        let decode = vk::VideoDecodeInfoKHR {
+            p_next: picture.info,
+            ..vk::VideoDecodeInfoKHR::default()
+                .src_buffer(upload.buffer)
+                .src_buffer_range(upload.range)
+                .dst_picture_resource(target)
+                .setup_reference_slot(&setup)
+                .reference_slots(&slots[..slots.len() - 1])
         };
-        let decode = vk::VideoDecodeInfoKHR::default()
-            .src_buffer(upload.buffer)
-            .src_buffer_range(upload.range)
-            .dst_picture_resource(target)
-            .setup_reference_slot(&setup)
-            .reference_slots(&slots[..slots.len() - 1])
-            .push_next(&mut h264);
         let reset =
             vk::VideoCodingControlInfoKHR::default().flags(vk::VideoCodingControlFlagsKHR::RESET);
         let coding = lane.coding.fp();
@@ -146,9 +157,12 @@ impl Session {
 }
 
 impl VulkanDevice {
-    /// The textures of `planes`, once they are right for pictures of `sps`.
-    pub(super) fn video_targets(&self, planes: VideoPlanes, sps: &Sps) -> Result<[Target; 2]> {
-        let info = sps.info();
+    /// The textures of `planes`, once they are right for pictures of `info`.
+    pub(super) fn video_targets(
+        &self,
+        planes: VideoPlanes,
+        info: VideoInfo,
+    ) -> Result<[Target; 2]> {
         let textures = self.textures.lock().unwrap();
         let target = |handle, format, (width, height)| {
             let texture = textures.get(handle).ok_or_else(transfer::stale_texture)?;
@@ -188,10 +202,7 @@ impl VulkanDevice {
     ) -> Result<Submission> {
         self.flush_queued_writes()?;
         self.reap_orphans();
-        let (source, layer) = match &session.output {
-            Some(output) => (output, 0),
-            None => (&session.references, slot as u32),
-        };
+        let (source, layer) = session.output(slot);
         let range = source.layers(layer, 1);
         let (users, access) = barrier::image_users(self.inner.graphics);
         let after = After {

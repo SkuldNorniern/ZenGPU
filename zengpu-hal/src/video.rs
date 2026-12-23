@@ -11,6 +11,8 @@ use crate::TextureHandle;
 pub enum VideoCodec {
     /// Progressive, 8-bit, 4:2:0: Baseline without slice groups, Main and High.
     H264,
+    /// Profile 0: 8-bit, 4:2:0.
+    Vp9,
 }
 
 /// What a device decodes of one codec.

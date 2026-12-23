@@ -1,26 +1,71 @@
 //! Video profiles and what a device decodes of them.
 
+use std::fmt;
+
+use super::vp9::ffi;
 use super::*;
 
 /// Samples of every picture: 8-bit luma, then Cb and Cr side by side.
 pub(super) const FORMAT: vk::Format = vk::Format::G8_B8R8_2PLANE_420_UNORM;
 
-/// The H.264 profile that covers the most.
-pub(super) const HIGH: u8 = 100;
+/// A codec's profile.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Profile {
+    /// By the number in the stream.
+    H264(u8),
+    /// Profile 0.
+    Vp9,
+}
 
-/// Runs `f` with the description of an H.264 profile, whose parts point at each other.
-pub(super) fn with_profile<T>(profile: u8, f: impl FnOnce(&vk::VideoProfileInfoKHR<'_>) -> T) -> T {
-    let mut h264 = vk::VideoDecodeH264ProfileInfoKHR::default()
-        .std_profile_idc(u32::from(profile))
-        .picture_layout(vk::VideoDecodeH264PictureLayoutFlagsKHR::PROGRESSIVE);
+impl Profile {
+    /// The one that covers the most of `codec`.
+    pub(super) fn widest(codec: VideoCodec) -> Option<Self> {
+        const HIGH: u8 = 100;
+        match codec {
+            VideoCodec::H264 => Some(Self::H264(HIGH)),
+            VideoCodec::Vp9 => Some(Self::Vp9),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for Profile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::H264(profile) => write!(f, "H.264 profile {profile}"),
+            Self::Vp9 => f.write_str("VP9 profile 0"),
+        }
+    }
+}
+
+/// Runs `f` with the description of a profile, whose parts point at each other.
+pub(super) fn with_profile<T>(
+    profile: Profile,
+    f: impl FnOnce(&vk::VideoProfileInfoKHR<'_>) -> T,
+) -> T {
     let eight = vk::VideoComponentBitDepthFlagsKHR::TYPE_8;
     let info = vk::VideoProfileInfoKHR::default()
-        .video_codec_operation(vk::VideoCodecOperationFlagsKHR::DECODE_H264)
         .chroma_subsampling(vk::VideoChromaSubsamplingFlagsKHR::TYPE_420)
         .luma_bit_depth(eight)
-        .chroma_bit_depth(eight)
-        .push_next(&mut h264);
-    f(&info)
+        .chroma_bit_depth(eight);
+    match profile {
+        Profile::H264(profile) => {
+            let mut h264 = vk::VideoDecodeH264ProfileInfoKHR::default()
+                .std_profile_idc(u32::from(profile))
+                .picture_layout(vk::VideoDecodeH264PictureLayoutFlagsKHR::PROGRESSIVE);
+            f(&info
+                .video_codec_operation(vk::VideoCodecOperationFlagsKHR::DECODE_H264)
+                .push_next(&mut h264))
+        }
+        Profile::Vp9 => {
+            let vp9 = ffi::ProfileInfo::default();
+            f(&vk::VideoProfileInfoKHR {
+                p_next: (&raw const vp9).cast(),
+                video_codec_operation: ffi::OPERATION,
+                ..info
+            })
+        }
+    }
 }
 
 /// What a device decodes of a profile, and how.
@@ -39,10 +84,14 @@ pub(super) struct Caps {
 
 impl Caps {
     /// `None` when `profile` is not decoded.
-    pub(super) fn query(device: &VulkanDevice, lane: &VideoLane, profile: u8) -> Option<Self> {
+    pub(super) fn query(device: &VulkanDevice, lane: &VideoLane, profile: Profile) -> Option<Self> {
         let mut h264 = vk::VideoDecodeH264CapabilitiesKHR::default();
+        let mut vp9 = ffi::Capabilities::default();
         let mut decode = vk::VideoDecodeCapabilitiesKHR {
-            p_next: (&raw mut h264).cast(),
+            p_next: match profile {
+                Profile::H264(_) => (&raw mut h264).cast(),
+                Profile::Vp9 => (&raw mut vp9).cast(),
+            },
             ..Default::default()
         };
         let mut caps = vk::VideoCapabilitiesKHR {
@@ -83,7 +132,7 @@ impl Caps {
         &self,
         device: &VulkanDevice,
         lane: &VideoLane,
-        profile: u8,
+        profile: Profile,
         usage: vk::ImageUsageFlags,
     ) -> bool {
         let query = lane

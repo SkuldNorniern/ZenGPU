@@ -146,17 +146,16 @@ impl VulkanDevice {
         if float64 {
             available_features |= Features::FLOAT64;
         }
-        let video_family = (req.required | req.optional)
+        let video = (req.required | req.optional)
             .contains(Features::VIDEO_DECODE)
-            .then(|| video::decode_family(&shared.instance, physical))
+            .then(|| video::Support::query(&shared.instance, physical, supports_extension))
             .flatten()
             // a queue of its own, with its own lock
-            .filter(|&family| family != queue_family)
-            .filter(|_| supported_v12.timeline_semaphore == vk::TRUE)
-            .filter(|_| video::EXTENSIONS.into_iter().all(supports_extension));
-        if video_family.is_some() {
+            .filter(|video| video.family != queue_family)
+            .filter(|_| supported_v12.timeline_semaphore == vk::TRUE);
+        if let Some(video) = video {
             available_features |= Features::VIDEO_DECODE;
-            extensions.extend(video::EXTENSIONS.map(CStr::as_ptr));
+            extensions.extend(video.extensions().map(CStr::as_ptr));
         }
         let missing_required = req.required.difference(available_features);
         if !missing_required.is_empty() {
@@ -254,10 +253,11 @@ impl VulkanDevice {
         };
         let async_family = dedicated_async
             .filter(|_| timeline_enabled)
-            .filter(|&family| Some(family) != video_family);
+            .filter(|&family| video.is_none_or(|video| video.family != family));
         let mut queue_families = vec![queue_family];
         queue_families.extend(async_family);
         queue_families.extend(dedicated_transfer);
+        let video_family = video.map(|video| video.family);
         queue_families.extend(video_family.filter(|family| !queue_families.contains(family)));
         let shared_families: Vec<u32> = [Some(queue_family), async_family]
             .into_iter()
@@ -411,6 +411,12 @@ impl VulkanDevice {
             features2.p_next = &mut bf16_feat as *mut _ as *mut c_void;
         }
 
+        let mut vp9_feat = video::Vp9Features::default();
+        if video.is_some_and(video::Support::vp9) {
+            vp9_feat.p_next = features2.p_next;
+            features2.p_next = &mut vp9_feat as *mut _ as *mut c_void;
+        }
+
         let device_create_info = vk::DeviceCreateInfo {
             p_next: &features2 as *const _ as *const c_void,
             queue_create_info_count: queue_infos.len() as u32,
@@ -460,7 +466,7 @@ impl VulkanDevice {
         } else {
             None
         };
-        let video_lane = video_family.map(|family| video::VideoLane::new(&shared, &device, family));
+        let video_lane = video.map(|video| video::VideoLane::new(&shared, &device, video));
         let dynamic_rendering = khr::dynamic_rendering::Device::new(&shared.instance, &device);
         let draw_indirect_count = indirect_count
             .then(|| khr::draw_indirect_count::Device::new(&shared.instance, &device));
