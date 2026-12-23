@@ -12,6 +12,8 @@ pub(super) type Status = i32;
 
 /// `kCMVideoCodecType_H264`.
 pub(super) const H264: u32 = u32::from_be_bytes(*b"avc1");
+/// `kCMVideoCodecType_VP9`.
+pub(super) const VP9: u32 = u32::from_be_bytes(*b"vp09");
 /// Luma, then Cb and Cr together, of 16 to 235 or of the full range.
 pub(super) const NV12_VIDEO_RANGE: u32 = u32::from_be_bytes(*b"420v");
 pub(super) const NV12_FULL_RANGE: u32 = u32::from_be_bytes(*b"420f");
@@ -83,6 +85,16 @@ unsafe extern "C" {
         length_bytes: i32,
         format: *mut CFTypeRef,
     ) -> Status;
+    pub(super) static kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms: CFStringRef;
+
+    pub(super) fn CMVideoFormatDescriptionCreate(
+        allocator: CFAllocatorRef,
+        codec: u32,
+        width: i32,
+        height: i32,
+        extensions: CFDictionaryRef,
+        format: *mut CFTypeRef,
+    ) -> Status;
     pub(super) fn CMBlockBufferCreateWithMemoryBlock(
         allocator: CFAllocatorRef,
         memory: *mut c_void,
@@ -147,18 +159,27 @@ unsafe extern "C" {
     fn dlsym(library: *mut c_void, name: *const c_char) -> *mut c_void;
 }
 
-/// Whether the video unit decodes H.264. The call is newer than the oldest systems this runs on
-/// (macOS 10.13, iOS 11), so it is looked up, and is `false` without it.
-pub(super) fn has_h264() -> bool {
+/// Whether the video unit decodes `codec`. The calls are newer than the oldest systems this runs
+/// on (macOS 10.13, iOS 11), so they are looked up, and it is `false` without.
+pub(super) fn decodes(codec: u32) -> bool {
     /// `RTLD_DEFAULT`.
     const ANY_LIBRARY: *mut c_void = -2_isize as *mut c_void;
-    // SAFETY: a lookup by name, null when missing. The type is the one Apple declares.
+    // SAFETY: lookups by name, null when missing. The types are the ones Apple declares.
     unsafe {
+        // VP9 is off until an app asks for it
+        let register = dlsym(
+            ANY_LIBRARY,
+            c"VTRegisterSupplementalVideoDecoderIfAvailable".as_ptr(),
+        );
+        if codec == VP9 && !register.is_null() {
+            let register: unsafe extern "C" fn(u32) = transmute(register);
+            register(codec);
+        }
         let found = dlsym(ANY_LIBRARY, c"VTIsHardwareDecodeSupported".as_ptr());
         if found.is_null() {
             return false;
         }
         let supported: unsafe extern "C" fn(u32) -> u8 = transmute(found);
-        supported(H264) != 0
+        supported(codec) != 0
     }
 }

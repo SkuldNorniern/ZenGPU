@@ -11,12 +11,8 @@ use core_foundation::dictionary::CFDictionary;
 use core_foundation::number::CFNumber;
 use core_foundation::string::{CFString, CFStringRef};
 use zengpu_hal::{GpuError, Result};
-use zengpu_video::h264::ParameterSets;
 
 use super::ffi;
-
-/// The bytes of a unit's length before it.
-const LENGTH_BYTES: usize = 4;
 
 /// `call`, which creates an object unless its status is an error.
 pub(super) fn create(
@@ -38,30 +34,16 @@ pub(super) struct Format {
 }
 
 impl Format {
-    /// The format of pictures that use the sequence set `active`.
-    pub(super) fn new(sets: &ParameterSets, active: u8) -> Result<Self> {
-        let sps = sets.sequences.get(&active);
-        let sps = sps.ok_or_else(|| GpuError::Video("no H.264 sequence parameter set".into()))?;
-        // the size comes from the first one
-        let units: Vec<&[u8]> = sets.units(active).collect();
-        let starts: Vec<*const u8> = units.iter().map(|unit| unit.as_ptr()).collect();
-        let sizes: Vec<usize> = units.iter().map(|unit| unit.len()).collect();
-        // SAFETY: as many starts and sizes as units, which outlive the call.
-        let description = create(|made| unsafe {
-            ffi::CMVideoFormatDescriptionCreateFromH264ParameterSets(
-                kCFAllocatorDefault,
-                units.len(),
-                starts.as_ptr(),
-                sizes.as_ptr(),
-                LENGTH_BYTES as i32,
-                made,
-            )
-        });
+    /// The format `description` tells of `codec`, or why there is none.
+    pub(super) fn new(
+        codec: &str,
+        description: StdResult<CFType, ffi::Status>,
+        full_range: bool,
+    ) -> Result<Self> {
+        let refused = |status| GpuError::Video(format!("{codec} format refused ({status})"));
         Ok(Self {
-            description: description.map_err(|status| {
-                GpuError::Video(format!("H.264 parameter sets refused ({status})"))
-            })?,
-            full_range: sps.info().full_range,
+            description: description.map_err(refused)?,
+            full_range,
         })
     }
 }
@@ -129,7 +111,7 @@ impl Session {
             )
         });
         let session = session.map_err(|status| {
-            GpuError::Unsupported(format!("this H.264 on the video unit ({status})"))
+            GpuError::Unsupported(format!("this video on the video unit ({status})"))
         })?;
         Ok(Self { session, format })
     }
@@ -150,10 +132,10 @@ impl Session {
         Ok(())
     }
 
-    /// The image of the picture in `slices`, once it is decoded.
-    pub(super) fn decode(&self, slices: &[&[u8]]) -> Result<CFType> {
+    /// The image of the picture in `data`, once it is decoded.
+    pub(super) fn decode(&self, data: &[u8]) -> Result<CFType> {
         let failed = |status| GpuError::Video(format!("picture not decoded ({status})"));
-        let sample = self.sample(slices)?;
+        let sample = self.sample(data)?;
         let output = Output::default();
         let session = self.session.as_CFTypeRef();
         // SAFETY: without flags the callback runs before this returns. The wait makes sure of it,
@@ -176,15 +158,7 @@ impl Session {
         taken.unwrap_or(Err(0)).map_err(failed)
     }
 
-    /// The slices, each after its length, as VideoToolbox takes them.
-    fn sample(&self, slices: &[&[u8]]) -> Result<CFType> {
-        let mut data = Vec::with_capacity(slices.iter().map(|s| s.len() + LENGTH_BYTES).sum());
-        for slice in slices {
-            let len = u32::try_from(slice.len());
-            let len = len.map_err(|_| GpuError::Video("slice too long".into()))?;
-            data.extend_from_slice(&len.to_be_bytes());
-            data.extend_from_slice(slice);
-        }
+    fn sample(&self, data: &[u8]) -> Result<CFType> {
         let failed = |status| GpuError::Backend(format!("metal: no video sample ({status})"));
         // SAFETY: a buffer of its own memory, which the data then fills.
         let buffer = create(|made| unsafe {

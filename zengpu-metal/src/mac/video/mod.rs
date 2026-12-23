@@ -1,10 +1,12 @@
-//! H.264 decoding with VideoToolbox.
+//! Decoding with VideoToolbox.
 //!
 //! The video unit writes a picture into an image Metal sees as two textures, and a blit copies it
 //! into the caller's.
 
 mod ffi;
+mod h264;
 mod session;
+mod vp9;
 
 use std::ptr::null;
 use std::sync::{Arc, Mutex};
@@ -18,7 +20,6 @@ use zengpu_hal::{
     Features, Format as TextureFormat, GpuError, Result, SlotMap, Submission, TextureUsage,
     UsageError, VideoCodec, VideoDecodeCaps, VideoDecoderHandle, VideoInfo, VideoPlanes, marker,
 };
-use zengpu_video::h264::{ParameterSets, SliceHeader, slices};
 
 use super::device::{MetalDevice, MetalSubmission, lock, stale};
 use session::{Format, Session, create};
@@ -26,11 +27,16 @@ use session::{Format, Session, create};
 /// What Apple's video units decode at least. There is no call that tells.
 const MAX_SIZE: (u32, u32) = (4096, 2304);
 
+/// The codecs known here, with Apple's codes.
+const CODECS: [(VideoCodec, u32); 2] = [(VideoCodec::H264, ffi::H264), (VideoCodec::Vp9, ffi::VP9)];
+
 /// Decoders by handle, each with its own lock. `None` once destroyed.
 type Decoders = Mutex<SlotMap<marker::VideoDecoder, Arc<Mutex<Option<Decoder>>>>>;
 
 /// The video unit of a device.
 pub(crate) struct VideoUnit {
+    /// What it decodes.
+    codecs: Vec<VideoCodec>,
     decoders: Decoders,
     /// Makes textures of decoded images.
     cache: Mutex<CFType>,
@@ -39,7 +45,12 @@ pub(crate) struct VideoUnit {
 impl VideoUnit {
     /// `None` when it does not decode.
     pub(crate) fn open(device: &metal::DeviceRef) -> Option<Self> {
-        if !ffi::has_h264() {
+        let codecs: Vec<_> = CODECS
+            .into_iter()
+            .filter(|&(_, code)| ffi::decodes(code))
+            .map(|(codec, _)| codec)
+            .collect();
+        if codecs.is_empty() {
             return None;
         }
         // SAFETY: a live device, which the cache keeps.
@@ -56,6 +67,7 @@ impl VideoUnit {
             .inspect_err(|status| log::warn!("metal: no video texture cache ({status})"))
             .ok()
             .map(|cache| Self {
+                codecs,
                 decoders: Mutex::default(),
                 cache: Mutex::new(cache),
             })
@@ -99,71 +111,35 @@ impl VideoUnit {
 }
 
 /// One stream's decoder.
-struct Decoder {
-    sets: ParameterSets,
-    /// The sequence set in use.
-    active: u8,
-    session: Session,
-    /// Whether the session has older parameter sets.
-    outdated: bool,
-    /// Whether it needs a key frame.
-    waiting: bool,
-    /// Whether that key frame needs a new session.
-    failed: bool,
+enum Decoder {
+    H264(h264::Decoder),
+    Vp9(Box<vp9::Decoder>),
 }
 
 // SAFETY: CoreFoundation, VideoToolbox and CoreVideo objects may move between threads.
 unsafe impl Send for Decoder {}
 
 impl Decoder {
-    fn new(units: &[&[u8]]) -> Result<Self> {
-        let mut sets = ParameterSets::default();
-        sets.update(units)?;
-        let active = sets.sequences.keys().next().copied().unwrap_or_default();
-        let session = Session::new(Format::new(&sets, active)?)?;
-        Ok(Self {
-            sets,
-            active,
-            session,
-            outdated: false,
-            waiting: true,
-            failed: false,
-        })
+    fn new(codec: VideoCodec, units: &[&[u8]]) -> Result<Self> {
+        match codec {
+            VideoCodec::H264 => h264::Decoder::new(units).map(Self::H264),
+            VideoCodec::Vp9 => vp9::Decoder::new(units).map(|decoder| Self::Vp9(Box::new(decoder))),
+            _ => Err(GpuError::Unsupported(format!("decoding {codec:?}"))),
+        }
     }
 
     fn info(&self) -> Result<VideoInfo> {
-        let sps = self.sets.sequences.get(&self.active);
-        let sps = sps.ok_or_else(|| GpuError::Video("no H.264 sequence parameter set".into()))?;
-        Ok(sps.info())
+        match self {
+            Self::H264(decoder) => decoder.info(),
+            Self::Vp9(decoder) => Ok(decoder.info()),
+        }
     }
 
-    /// Takes the parameter sets among `units` in, and those of the picture `header` starts.
-    fn prepare(&mut self, units: &[&[u8]], slice: &[u8]) -> Result<SliceHeader> {
-        self.outdated |= self.sets.update(units)?;
-        let header = SliceHeader::read(slice, &self.sets)?;
-        let (sps, _) = self.sets.of(header.pps)?;
-        let restart = self.failed && header.is_idr();
-        if self.outdated || sps.id != self.active || restart {
-            let format = Format::new(&self.sets, sps.id)?;
-            let format = if restart {
-                Err(format)
-            } else {
-                self.session.change(format)
-            };
-            if let Err(format) = format {
-                // a new size or profile, which only a key frame can start
-                if !header.is_idr() {
-                    return Err(GpuError::Video(
-                        "H.264 format change off a key frame".into(),
-                    ));
-                }
-                self.session = Session::new(format)?;
-                self.failed = false;
-            }
-            self.active = sps.id;
-            self.outdated = false;
+    fn reset(&mut self) {
+        match self {
+            Self::H264(decoder) => decoder.reset(),
+            Self::Vp9(decoder) => decoder.reset(),
         }
-        Ok(header)
     }
 
     fn decode(
@@ -173,48 +149,30 @@ impl Decoder {
         units: &[&[u8]],
         planes: VideoPlanes,
     ) -> Result<Submission> {
-        let all = slices(units)?;
-        let mut header = self.prepare(units, all[0])?;
-        let info = self.info()?;
-        let targets = device.video_targets(planes, info)?;
-        let mut primary = Vec::with_capacity(all.len());
-        for slice in all {
-            let read = SliceHeader::read(slice, &self.sets)?;
-            if read.redundant == 0 {
-                header.intra &= read.intra;
-                primary.push(slice);
-            }
+        match self {
+            Self::H264(decoder) => decoder.decode(device, unit, units, planes),
+            Self::Vp9(decoder) => decoder.decode(device, unit, units, planes),
         }
-        if self.waiting && !header.intra {
-            return Err(GpuError::Video("no H.264 reference to predict from".into()));
-        }
-        let image = self.session.decode(&primary);
-        // after an error it may be of no use any more
-        self.failed |= image.is_err();
-        self.waiting = image.is_err();
-        let image = image?;
-
-        let (sps, _) = self.sets.of(header.pps)?;
-        // the image has the visible part, or on some systems all of the picture
-        // SAFETY: a live image.
-        let size = unsafe {
-            (
-                ffi::CVPixelBufferGetWidth(image.as_CFTypeRef()) as u32,
-                ffi::CVPixelBufferGetHeight(image.as_CFTypeRef()) as u32,
-            )
-        };
-        let origin = if size == (info.width, info.height) {
-            (0, 0)
-        } else if size == sps.coded() {
-            sps.origin()
-        } else {
-            return Err(GpuError::Unsupported(format!(
-                "metal: a {}x{} image for a {}x{} picture",
-                size.0, size.1, info.width, info.height
-            )));
-        };
-        device.copy_image(unit, image, size, origin, info, targets)
     }
+}
+
+/// Width and height of a decoded image.
+fn image_size(image: &CFType) -> (u32, u32) {
+    let image = image.as_CFTypeRef();
+    // SAFETY: a live image.
+    unsafe {
+        (
+            ffi::CVPixelBufferGetWidth(image) as u32,
+            ffi::CVPixelBufferGetHeight(image) as u32,
+        )
+    }
+}
+
+fn wrong_size((width, height): (u32, u32), info: VideoInfo) -> GpuError {
+    GpuError::Unsupported(format!(
+        "metal: a {width}x{height} image for a {}x{} picture",
+        info.width, info.height
+    ))
 }
 
 fn destroyed() -> GpuError {
@@ -234,9 +192,10 @@ impl MetalDevice {
     }
 
     pub(super) fn video_decode_caps_impl(&self, codec: VideoCodec) -> Option<VideoDecodeCaps> {
-        self.inner.video.as_ref()?;
+        let unit = self.inner.video.as_ref()?;
         let (width, height) = MAX_SIZE;
-        (codec == VideoCodec::H264).then(|| VideoDecodeCaps::new(width, height))
+        let known = unit.codecs.contains(&codec);
+        known.then(|| VideoDecodeCaps::new(width, height))
     }
 
     pub(super) fn create_video_decoder_impl(
@@ -245,10 +204,10 @@ impl MetalDevice {
         units: &[&[u8]],
     ) -> Result<VideoDecoderHandle> {
         let unit = self.video_unit()?;
-        if codec != VideoCodec::H264 {
+        if !unit.codecs.contains(&codec) {
             return Err(GpuError::Unsupported(format!("decoding {codec:?}")));
         }
-        let decoder = Arc::new(Mutex::new(Some(Decoder::new(units)?)));
+        let decoder = Arc::new(Mutex::new(Some(Decoder::new(codec, units)?)));
         Ok(lock(&unit.decoders)?.insert(decoder))
     }
 
@@ -272,7 +231,7 @@ impl MetalDevice {
 
     pub(super) fn reset_video_decoder_impl(&self, handle: VideoDecoderHandle) -> Result<()> {
         let decoder = self.video_decoder(handle)?;
-        lock(&decoder)?.as_mut().ok_or_else(destroyed)?.waiting = true;
+        lock(&decoder)?.as_mut().ok_or_else(destroyed)?.reset();
         Ok(())
     }
 
