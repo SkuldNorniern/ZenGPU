@@ -603,6 +603,12 @@ impl GpuAdapter for CudaAdapter {
     }
 
     fn open(&self, _req: DeviceRequest) -> Result<Box<dyn GpuDevice>> {
+        Ok(Box::new(self.open_device()?))
+    }
+}
+
+impl CudaAdapter {
+    fn open_device(&self) -> Result<CudaDevice> {
         let sm = (
             device_attribute(self.dev, sys::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)?,
             device_attribute(self.dev, sys::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)?,
@@ -628,7 +634,7 @@ impl GpuAdapter for CudaAdapter {
             return Err(error);
         }
         let [stream, upload_stream, download_stream] = streams;
-        Ok(Box::new(CudaDevice {
+        Ok(CudaDevice {
             shared: Arc::new(CudaShared {
                 raw_ctx,
                 ctx_lock: Mutex::new(()),
@@ -648,7 +654,7 @@ impl GpuAdapter for CudaAdapter {
             pipelines: Arc::new(Mutex::new(SlotMap::new())),
             lifetime: Arc::new(Mutex::new(CudaLifetimeState::default())),
             timestamps: Mutex::new(SlotMap::new()),
-        }))
+        })
     }
 }
 
@@ -1417,8 +1423,9 @@ fn resolve_all<T>(
 ///
 /// # Thread safety
 ///
-/// `ctx_lock` is held for every operation that touches the context, and the context is current
-/// only on the lock holder's thread.
+/// `ctx_lock` is held for every operation that queues work or changes context state. Event
+/// queries and waits on submissions only bind the context (see [`CudaShared::bind`]), so polling
+/// never blocks another thread's launches.
 struct CudaShared {
     /// Owned context, made current via `with_current` before driver calls. Destroyed last in
     /// `Drop`.
@@ -1447,7 +1454,8 @@ struct CudaShared {
     images: Mutex<HashMap<u64, Arc<ModuleImage>>>,
 }
 
-// SAFETY: every context entry is serialized by ctx_lock.
+// SAFETY: work-queuing context entries are serialized by ctx_lock; the rest are driver calls
+// that are thread-safe on their own.
 unsafe impl Send for CudaShared {}
 unsafe impl Sync for CudaShared {}
 
@@ -1465,14 +1473,21 @@ impl CudaShared {
     /// is never cleared.
     fn with_current<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
         let _guard = self.ctx_lock.lock().map_err(|_| GpuError::DeviceLost)?;
+        self.bind()?;
+        f()
+    }
+
+    /// Makes the context current on this thread without `ctx_lock`. Enough for event queries
+    /// and waits, which the driver keeps thread-safe, so polling never blocks launches.
+    fn bind(&self) -> Result<()> {
         let mut current: sys::CUcontext = ptr::null_mut();
         // SAFETY: plain thread-local query; writes one pointer.
         cu(unsafe { sys::cuCtxGetCurrent(&mut current) })?;
         if current != self.raw_ctx {
-            // SAFETY: raw_ctx is the live context owned by `_ctx`; ctx_lock is held.
+            // SAFETY: raw_ctx is the live context owned by `_ctx`; setting it is thread-local.
             cu(unsafe { sys::cuCtxSetCurrent(self.raw_ctx) })?;
         }
-        f()
+        Ok(())
     }
 
     /// Keeps the unified memory at `ptr` in host memory, mapped for the device to read in
@@ -2072,10 +2087,9 @@ impl CudaSubmission {
         let Some(raw) = event.as_ref().map(|ev| ev.ev) else {
             return Ok(SubmissionStatus::Complete);
         };
-        // SAFETY (in closure): `raw` is kept alive by `event` while the lock is held.
-        let code = self
-            .shared
-            .with_current(|| Ok(unsafe { sys::cuEventQuery(raw) }))?;
+        self.shared.bind()?;
+        // SAFETY: `raw` is kept alive by `event` while its lock is held.
+        let code = unsafe { sys::cuEventQuery(raw) };
         if code == 0 {
             *event = None;
             self.release_in_flight();
@@ -2122,7 +2136,7 @@ impl Drop for CudaSubmission {
         let Some(ev) = event.take() else {
             return;
         };
-        let _ = self.shared.with_current(|| wait_event(ev.ev));
+        let _ = self.shared.bind().and_then(|()| wait_event(ev.ev));
         drop(ev);
         self.release_in_flight();
     }
@@ -3422,7 +3436,7 @@ extern "C" __global__ void vec_add_f32(
 mod tests {
     use super::*;
     use std::mem::{size_of, size_of_val};
-    use std::sync::Barrier;
+    use std::sync::{Barrier, mpsc};
     use std::thread;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -4288,6 +4302,41 @@ mod tests {
         device.destroy_buffer(readback);
         device.destroy_pipeline(pipeline);
         device.destroy_shader(shader);
+    }
+
+    #[test]
+    fn submission_wait_does_not_take_the_context_lock() {
+        let inst = CudaInstance::new();
+        let Some(listed) = inst.enumerate_adapters().into_iter().next() else {
+            return;
+        };
+        let adapter = CudaAdapter {
+            dev: devices().unwrap()[0],
+            info: listed.info().clone(),
+            wait: inst.wait,
+        };
+        let device = adapter.open_device().expect("open failed");
+        let buf = device
+            .create_buffer(BufferDesc {
+                size: 256,
+                usage: zengpu_hal::BufferUsage::STORAGE,
+                memory: zengpu_hal::MemoryUsage::GpuOnly,
+            })
+            .expect("create_buffer failed");
+        let write = device.submit_write_buffer(1, buf, 0, &[7u8; 256]).unwrap();
+        let shared = Arc::clone(&device.shared);
+        let (locked, held) = mpsc::channel();
+        let holder = thread::spawn(move || {
+            let _guard = shared.ctx_lock.lock().unwrap();
+            locked.send(()).unwrap();
+            thread::sleep(Duration::from_secs(2));
+        });
+        held.recv().unwrap();
+        let start = Instant::now();
+        write.wait(Duration::from_secs(5)).unwrap();
+        assert!(start.elapsed() < Duration::from_secs(1));
+        holder.join().unwrap();
+        device.destroy_buffer(buf);
     }
 
     #[test]
