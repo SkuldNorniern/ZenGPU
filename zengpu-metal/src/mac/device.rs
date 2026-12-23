@@ -46,8 +46,27 @@ pub(crate) struct MetalBuffer {
 pub(crate) struct MetalTexture {
     pub(crate) tex: Texture,
     pub(crate) desc: TextureDesc,
-    /// `(level, slot)` of each single-level view from `storage_level`.
-    pub(crate) level_slots: Vec<(u32, u32)>,
+    pub(crate) level_slots: Vec<LevelSlot>,
+}
+
+/// The slot of a view from `storage_layer_level`.
+#[derive(Clone, Copy)]
+pub(crate) struct LevelSlot {
+    layer: u32,
+    level: u32,
+    slot: u32,
+}
+
+impl MetalTexture {
+    /// One level of one layer, which a kernel takes as a plain 2D texture.
+    fn level_view(&self, layer: u32, level: u32) -> Texture {
+        self.tex.new_texture_view_from_slice(
+            convert::pixel_format(self.desc.format),
+            MTLTextureType::D2,
+            NSRange::new(u64::from(level), 1),
+            NSRange::new(u64::from(layer), 1),
+        )
+    }
 }
 
 /// Image slots for single-level views, past the texture-index range.
@@ -972,7 +991,11 @@ impl MetalDevice {
                     }
                     match textures.get_by_slot_index(slot) {
                         Some(t) if t.desc.usage.contains(TextureUsage::STORAGE) => {
-                            Ok(t.tex.clone())
+                            Ok(if t.desc.array_layers > 1 {
+                                t.level_view(0, 0)
+                            } else {
+                                t.tex.clone()
+                            })
                         }
                         Some(_) => Err(GpuError::InvalidUsage(UsageError::MissingUsage {
                             resource: "bound image",
@@ -1757,13 +1780,32 @@ impl GpuDevice for MetalDevice {
         };
         let slots = take(&mut entry.level_slots);
         let mut views = lock(&self.inner.level_views)?;
-        for (_, slot) in slots {
-            views.release(slot);
+        for view in slots {
+            views.release(view.slot);
         }
         Ok(())
     }
 
+    fn release_storage_layer(&self, texture: TextureHandle, layer: u32) -> Result<()> {
+        let mut textures = lock(&self.inner.textures)?;
+        let Some(entry) = textures.get_mut(texture) else {
+            return Ok(());
+        };
+        let mut views = lock(&self.inner.level_views)?;
+        entry.level_slots.retain(|view| {
+            if view.layer == layer {
+                views.release(view.slot);
+            }
+            view.layer != layer
+        });
+        Ok(())
+    }
+
     fn storage_level(&self, texture: TextureHandle, level: u32) -> Result<u32> {
+        self.storage_layer_level(texture, 0, level)
+    }
+
+    fn storage_layer_level(&self, texture: TextureHandle, layer: u32, level: u32) -> Result<u32> {
         let mut textures = lock(&self.inner.textures)?;
         let entry = textures
             .get_mut(texture)
@@ -1780,22 +1822,23 @@ impl GpuDevice for MetalDevice {
                 format!("mip level {level} out of range; the texture has {levels} levels"),
             )));
         }
-        if level == 0 {
+        let layers = entry.desc.array_layers.max(1);
+        if layer >= layers {
+            return Err(GpuError::InvalidUsage(UsageError::BindingMismatch(
+                format!("layer {layer} out of range; the texture has {layers} layers"),
+            )));
+        }
+        if level == 0 && layer == 0 {
             return Ok(texture.index());
         }
-        if let Some(&(_, slot)) = entry.level_slots.iter().find(|(l, _)| *l == level) {
-            return Ok(slot);
+        let mut made = entry.level_slots.iter();
+        if let Some(view) = made.find(|view| view.level == level && view.layer == layer) {
+            return Ok(view.slot);
         }
-        let view = entry.tex.new_texture_view_from_slice(
-            convert::pixel_format(entry.desc.format),
-            MTLTextureType::D2,
-            NSRange::new(u64::from(level), 1),
-            NSRange::new(0, 1),
-        );
         let slot = lock(&self.inner.level_views)?
-            .alloc(view)
+            .alloc(entry.level_view(layer, level))
             .ok_or_else(|| GpuError::Unsupported("metal: no free level-view slot".into()))?;
-        entry.level_slots.push((level, slot));
+        entry.level_slots.push(LevelSlot { layer, level, slot });
         Ok(slot)
     }
 
@@ -1804,8 +1847,8 @@ impl GpuDevice for MetalDevice {
         if let Some(t) = &removed
             && let Ok(mut views) = self.inner.level_views.lock()
         {
-            for &(_, slot) in &t.level_slots {
-                views.release(slot);
+            for view in &t.level_slots {
+                views.release(view.slot);
             }
         }
     }

@@ -2757,6 +2757,84 @@ mod graphics_tests {
         }
     }
 
+    /// A kernel writes one mip of one layer through its view, and the other layers stay.
+    #[test]
+    fn a_layer_view_writes_its_level_and_layer_alone() {
+        use std::time::Duration;
+        use zengpu_hal::{Bindings, ComputePipelineDesc, TextureRead, TextureRegion};
+        use zengpu_shader::{ZslShader, zsl};
+
+        const FILL: ZslShader = zsl!(
+            push P { red: f32 }
+            @workgroup_size(1)
+            kernel fill(dst: image, p: P, id: global_id) {
+                dst.store(id.x, id.y, p.red, 0.0, 0.0, 1.0)
+            }
+        );
+        const LAYERS: u32 = 3;
+        let Some(dev) = open() else { return };
+        let shader = dev
+            .create_shader(ShaderDesc::msl(FILL.msl.unwrap()))
+            .expect("shader");
+        let fill = dev
+            .create_compute_pipeline(ComputePipelineDesc {
+                shader,
+                entry: "zsl_main",
+                block: [1, 1, 1],
+            })
+            .expect("pipeline");
+        let tex = dev
+            .create_texture(TextureDesc {
+                width: 4,
+                height: 4,
+                depth: 1,
+                format: Format::Rgba8Unorm,
+                usage: TextureUsage::STORAGE | TextureUsage::TRANSFER_SRC,
+                samples: 1,
+                dimension: TexDim::D2,
+                mip_levels: 2,
+                array_layers: LAYERS,
+            })
+            .expect("texture");
+        let level_and_layer = || (0..LAYERS).flat_map(|layer| [(layer, 0), (layer, 1)]);
+        assert!(dev.storage_layer_level(tex, LAYERS, 0).is_err());
+        let red = |layer: u32, level: u32| (layer * 2 + level) as f32 / 5.0;
+        for (layer, level) in level_and_layer() {
+            let slot = dev.storage_layer_level(tex, layer, level).expect("view");
+            let side = 4 >> level;
+            let bindings = Bindings {
+                images: &[slot],
+                scalars: &[Scalar::F32(red(layer, level))],
+                ..Default::default()
+            };
+            dev.dispatch(fill, bindings, [side, side, 1]).expect("run");
+        }
+        for (layer, level) in level_and_layer() {
+            let side = 4 >> level;
+            let region = TextureRegion {
+                layer,
+                mip_level: level,
+                ..TextureRegion::rect(0, 0, side, side)
+            };
+            let read = dev
+                .read_textures(&[TextureRead::new(tex, region)])
+                .expect("read");
+            read.wait(Duration::from_secs(5)).expect("done");
+            let mut texels = vec![0; (side * side * 4) as usize];
+            read.read_into(0, &mut texels).expect("texels");
+            let want = [(red(layer, level) * 255.0).round() as u8, 0, 0, 255];
+            for texel in texels.as_chunks::<4>().0 {
+                assert_eq!(*texel, want, "layer {layer} level {level}");
+            }
+        }
+        let kept = dev.storage_layer_level(tex, 2, 1).expect("view");
+        dev.release_storage_layer(tex, 1).expect("released");
+        assert_eq!(dev.storage_layer_level(tex, 2, 1).expect("view"), kept);
+        dev.destroy_texture(tex);
+        dev.destroy_pipeline(fill);
+        dev.destroy_shader(shader);
+    }
+
     /// Past the level-view cap, `storage_level` returns an error, not a panic. Freeing the
     /// textures makes the slots usable again.
     #[test]
