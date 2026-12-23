@@ -46,11 +46,11 @@ __device__ __forceinline__ void zsl_mma_ldcvt(zsl_mma_frag<T, kB>& f, const S* p
     }
 }
 // From device memory. Pairs adjacent in memory (a along its row, transposed b along k) load as one
-// word, so `p` and `ld` must be even.
+// word, so `p` and `ld` must be even. b and transposed a go element by element.
 template <bool kT, typename T, bool kB>
 __device__ __forceinline__ void zsl_mma_ldg(zsl_mma_frag<T, kB>& f, const T* p, unsigned int ld, unsigned int lane) {
-    if (kB && !kT) {
-        for (unsigned int i = 0; i < 8u; ++i) f.x[i] = p[zsl_mma_row<true>(lane, i) * ld + zsl_mma_col<true>(lane, i)];
+    if (kB != kT) {
+        zsl_mma_ldcvt<kT>(f, p, ld, lane);
         return;
     }
     const unsigned int g = lane >> 2, t = lane & 3u;
@@ -68,12 +68,13 @@ __device__ __forceinline__ void zsl_mma_ldsm(zsl_mma_frag<T, kB>& f, const T* p,
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750
     zsl_mma_ldcvt<kT>(f, p, ld, lane);
 #else
-    const bool nk = kB && kT;
-    const unsigned int r = nk ? (lane & 7u) + 8u * (lane >> 4) : (lane & 15u);
-    const unsigned int c = nk ? 8u * ((lane >> 3) & 1u) : 8u * (lane >> 4);
+    // Transposed tiles (a from K x M, b from N x K) give the 8x8 blocks in the other order.
+    const unsigned int r = kT ? (lane & 7u) + 8u * (lane >> 4) : (lane & 15u);
+    const unsigned int c = kT ? 8u * ((lane >> 3) & 1u) : 8u * (lane >> 4);
     const unsigned int addr = (unsigned int)__cvta_generic_to_shared(p + r * ld + c);
     unsigned int* u = reinterpret_cast<unsigned int*>(f.x);
-    if (kB && !kT)
+    // Pairs run across stored rows for b and for transposed a.
+    if (kB != kT)
         asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];\n"
                      : "=r"(u[0]), "=r"(u[1]), "=r"(u[2]), "=r"(u[3]) : "r"(addr));
     else

@@ -3466,6 +3466,26 @@ mod tests {
         }
     );
 
+    /// A stored K x M: `frag_load_a_t` from the buffer and from shared, each times B.
+    const A_T_MMA_ZSL: ZslShader = zsl!(
+        @workgroup_size(32)
+        kernel a_t_mma(at: device buffer<bf16>, b: device buffer<bf16>, out: device mut buffer<f32>) {
+            shared sa: array<bf16, 256>
+            let lane = local_id().x
+            for i in 0..8 {
+                sa[lane * 8 + i] = at[lane * 8 + i]
+            }
+            barrier()
+            let fb: frag<bf16, 16, 16, b> = frag_load_b(b, 0, 16)
+            let g: frag<bf16, 16, 16, a> = frag_load_a_t(at, 0, 16)
+            let s: frag<bf16, 16, 16, a> = frag_load_a_t(sa, 0, 16)
+            let dg: frag<f32, 16, 16, acc> = mma(g, fb, frag_zero_acc())
+            let ds: frag<f32, 16, 16, acc> = mma(s, fb, frag_zero_acc())
+            frag_store(out, 0, 16, dg)
+            frag_store(out, 256, 16, ds)
+        }
+    );
+
     const FINITE_ZSL: ZslShader = zsl!(
         push P { len: u32 }
         @workgroup_size(64)
@@ -3964,6 +3984,80 @@ mod tests {
         device.destroy_pipeline(pipeline);
         device.destroy_shader(shader);
         device.destroy_buffer(src);
+        device.destroy_buffer(out);
+    }
+
+    #[test]
+    fn zsl_frag_load_a_t_matches_cpu_through_cuda() {
+        let Some(device) = cuda_device() else { return };
+        // Small integers stay exact in bf16 and f32.
+        let a = |r: usize, k: usize| ((r * 3 + k) % 7) as f32 - 3.0;
+        let b = |k: usize, n: usize| ((k + 2 * n) % 5) as f32 - 2.0;
+        let bf16 = |x: f32| ((x.to_bits() >> 16) as u16).to_le_bytes();
+        let at_bytes: Vec<u8> = (0..256).flat_map(|i| bf16(a(i % 16, i / 16))).collect();
+        let b_bytes: Vec<u8> = (0..256).flat_map(|i| bf16(b(i / 16, i % 16))).collect();
+        let input = BufferDesc {
+            size: 512,
+            usage: zengpu_hal::BufferUsage::STORAGE,
+            memory: zengpu_hal::MemoryUsage::GpuOnly,
+        };
+        let at = device.create_buffer(input).expect("create a_t");
+        let bm = device.create_buffer(input).expect("create b");
+        let out = device
+            .create_buffer(BufferDesc {
+                size: 2048,
+                usage: zengpu_hal::BufferUsage::STORAGE | zengpu_hal::BufferUsage::READBACK,
+                memory: zengpu_hal::MemoryUsage::GpuOnly,
+            })
+            .expect("create output");
+        device.write_buffer(at, 0, &at_bytes).expect("upload a_t");
+        device.write_buffer(bm, 0, &b_bytes).expect("upload b");
+
+        let (shader_desc, entry) = A_T_MMA_ZSL
+            .for_backend(BackendPreference::Cuda)
+            .expect("zsl cuda source");
+        let shader = device
+            .create_shader(shader_desc)
+            .expect("compile a_t ZSL CUDA");
+        let pipeline = device
+            .create_compute_pipeline(ComputePipelineDesc {
+                shader,
+                entry,
+                block: [32, 1, 1],
+            })
+            .expect("create a_t pipeline");
+        device
+            .dispatch(
+                pipeline,
+                Bindings {
+                    buffers: &[at.index(), bm.index(), out.index()],
+                    scalars: &[],
+                    textures: &[],
+                    images: &[],
+                },
+                [1, 1, 1],
+            )
+            .expect("dispatch a_t kernel");
+
+        let got: Vec<f32> = device
+            .read_buffer(out, 0, 2048)
+            .unwrap()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|w| f32::from_le_bytes(*w))
+            .collect();
+        for (half, tile) in got.as_chunks::<256>().0.iter().enumerate() {
+            for (i, &v) in tile.iter().enumerate() {
+                let (r, n) = (i / 16, i % 16);
+                let want: f32 = (0..16).map(|k| a(r, k) * b(k, n)).sum();
+                assert_eq!(v, want, "tile {half} row {r} col {n}");
+            }
+        }
+        device.destroy_pipeline(pipeline);
+        device.destroy_shader(shader);
+        device.destroy_buffer(at);
+        device.destroy_buffer(bm);
         device.destroy_buffer(out);
     }
 

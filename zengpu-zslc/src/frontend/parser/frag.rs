@@ -7,6 +7,7 @@ use crate::ir::types::FragUse;
 fn frag_use_of_load(name: &str) -> Option<(FragUse, bool)> {
     Some(match name {
         "frag_load_a" => (FragUse::A, false),
+        "frag_load_a_t" => (FragUse::A, true),
         "frag_load_b" => (FragUse::B, false),
         "frag_load_b_t" => (FragUse::B, true),
         "frag_load_acc" => (FragUse::Acc, false),

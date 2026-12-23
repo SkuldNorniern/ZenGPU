@@ -81,7 +81,8 @@ pub enum IrExpr {
         src: FragSrc,
         offset: Box<IrExpr>,
         ld: Box<IrExpr>,
-        /// `frag_load_b_t`: B is N x K row-major, (k, n) at `offset + n * ld + k`.
+        /// `frag_load_a_t`, `frag_load_b_t`: the tile is stored transposed, element (r, c) at
+        /// `offset + c * ld + r` (A from K x M, B from N x K).
         trans: bool,
     },
     Builtin {

@@ -1245,8 +1245,8 @@ fn frag_fill_lines(
             }
             if *trans && !matches!(frag.elem, "half" | "float") {
                 return Err(frag_rejected(
-                    "frag_load_b_t",
-                    "the transposed B load takes f16 or f32 operands",
+                    "transposed frag load",
+                    "transposed loads take f16 or f32 operands",
                 ));
             }
             let base = match src {
