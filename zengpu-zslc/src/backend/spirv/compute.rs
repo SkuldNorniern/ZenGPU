@@ -42,7 +42,7 @@ mod glsl_op {
 use std::collections::HashMap;
 
 use crate::backend::spirv::builder::{Id, SpvBuilder, builtin, cap, deco, op, sc};
-use crate::frontend::diagnostic::{Diagnostic, DiagnosticCode};
+use crate::frontend::diagnostic::Diagnostic;
 use crate::ir::arena::TypeArena;
 use crate::ir::binding::{IMAGE_BINDING, TEXTURE_BINDING, ssbo_binding_for};
 use crate::ir::node::{
@@ -66,21 +66,6 @@ use coop::Coop;
 
 pub fn lower_compute(module: &Module) -> Result<Vec<u32>, Diagnostic> {
     check_uniformity(module)?;
-    let bf16_frag = |ty| {
-        frag_parts(&module.types, ty)
-            .is_some_and(|(elem, _)| storage_elem(&module.types, elem) == Some(StorageElem::Bf16))
-    };
-    if module.entry.locals.iter().any(|(_, ty)| bf16_frag(*ty))
-        || stmts_any_expr(
-            &module.entry.body,
-            &|e| matches!(e, IrExpr::FragLoad { ty, .. } if bf16_frag(*ty)),
-        )
-    {
-        return Err(Diagnostic::new(
-            DiagnosticCode::Unsupported,
-            "SPIR-V backend: bf16 fragments require SPV_KHR_bfloat16 / VK_KHR_shader_bfloat16 and a supported bf16 cooperative-matrix property; support is not enabled",
-        ));
-    }
     lower_compute_inner(module).map_err(Diagnostic::from)
 }
 
@@ -381,6 +366,15 @@ fn lower_compute_inner(module: &Module) -> Result<Vec<u32>, String> {
         spv.capability(CAP_WG_EXPLICIT_LAYOUT);
         spv.extension("SPV_KHR_workgroup_memory_explicit_layout");
     }
+    let bf16_frag = |ty| {
+        frag_parts(&module.types, ty)
+            .is_some_and(|(elem, _)| storage_elem(&module.types, elem) == Some(StorageElem::Bf16))
+    };
+    let uses_bf16_frag = entry.locals.iter().any(|(_, ty)| bf16_frag(*ty))
+        || stmts_any_expr(
+            &entry.body,
+            &|e| matches!(e, IrExpr::FragLoad { ty, .. } if bf16_frag(*ty)),
+        );
     let mut wg_cursor = 0u32;
     let mut base_offsets: HashMap<String, u32> = HashMap::new();
     let mut shared = HashMap::new();
@@ -400,6 +394,11 @@ fn lower_compute_inner(module: &Module) -> Result<Vec<u32>, String> {
                 spv.type_int(8, false)
             }
             Some(StorageElem::I32) => t_i32,
+            // a 2-byte explicit-layout element needs a 2-byte type
+            Some(StorageElem::Bf16) if explicit => {
+                spv.capability(cap::INT16);
+                spv.type_int(16, false)
+            }
             Some(StorageElem::U32 | StorageElem::Bf16) => t_u32,
             Some(StorageElem::F64) => t_f64,
             Some(StorageElem::U64) => {
@@ -413,6 +412,7 @@ fn lower_compute_inner(module: &Module) -> Result<Vec<u32>, String> {
         let len = spv.constant_u32(t_u32, decl.len);
         let array_ty = spv.type_array(elem_spv, len);
         let elem_ptr = spv.type_pointer(sc::WORKGROUP, elem_spv);
+        let mut bf16_alias = None;
         let var = if explicit {
             let size = storage_byte_size(&types, decl.elem)
                 .ok_or_else(|| format!("ZSL: unsupported shared element `{}`", decl.name))?;
@@ -440,6 +440,14 @@ fn lower_compute_inner(module: &Module) -> Result<Vec<u32>, String> {
                     offset
                 }
             };
+            if uses_bf16_frag && storage_elem(&types, decl.elem) == Some(StorageElem::Bf16) {
+                let t_bf16 = spv.type_bfloat16();
+                let array_ty = spv.type_array(t_bf16, len);
+                bf16_alias = Some((
+                    workgroup_block_var(&mut spv, array_ty, size, offset),
+                    spv.type_pointer(sc::WORKGROUP, t_bf16),
+                ));
+            }
             workgroup_block_var(&mut spv, array_ty, size, offset)
         } else {
             let ptr_ty = spv.type_pointer_global(sc::WORKGROUP, array_ty);
@@ -454,6 +462,7 @@ fn lower_compute_inner(module: &Module) -> Result<Vec<u32>, String> {
                 elem: decl.elem,
                 value_ty: storage_value_type(&mut types, decl.elem),
                 explicit,
+                bf16_alias,
             },
         );
     }
@@ -475,6 +484,7 @@ fn lower_compute_inner(module: &Module) -> Result<Vec<u32>, String> {
         if explicit {
             wg_cursor = wg_cursor.next_multiple_of(16);
             let offset = wg_cursor;
+            wg_cursor += workgroup_reduce_len * 4;
             Some(workgroup_block_var(&mut spv, array_ty, 4, offset))
         } else {
             let ptr_ty = spv.type_pointer_global(sc::WORKGROUP, array_ty);
@@ -560,6 +570,7 @@ fn lower_compute_inner(module: &Module) -> Result<Vec<u32>, String> {
     let mut locals: HashMap<String, LocalVar> = HashMap::new();
     let mut arrays: HashMap<String, PrivateArray> = HashMap::new();
     let mut coop = Coop::default();
+    coop.wg_cursor = explicit.then_some(wg_cursor);
     for (name, ty_id) in &entry.locals {
         let sty = *ty_id;
         if frag_parts(&types, sty).is_some() {
@@ -2813,6 +2824,8 @@ struct SharedVar {
     value_ty: TypeId,
     /// `var` is an explicit-layout Block: index through member 0.
     explicit: bool,
+    /// bf16-typed alias of an explicit bf16 array, for cooperative loads.
+    bf16_alias: Option<(Id, Id)>,
 }
 
 impl SharedVar {
@@ -2854,7 +2867,12 @@ fn store_shared_value(ctx: &mut LowerCtx<'_>, sv: SharedVar, rhs: Val) -> Result
         }
         Some(StorageElem::Bf16) => {
             let f = coerce(ctx, rhs, ctx.f32_id);
-            bf16_bits(ctx, f)
+            let bits = bf16_bits(ctx, f);
+            if sv.explicit {
+                ctx.spv.op_uconvert(sv.elem_spv, bits)
+            } else {
+                bits
+            }
         }
         Some(StorageElem::I8) => {
             let v = coerce(ctx, rhs, ctx.i32_id);
@@ -2875,6 +2893,11 @@ fn load_shared_value(ctx: &mut LowerCtx<'_>, sv: SharedVar, id: Id) -> Id {
     match storage_elem(&ctx.types, sv.elem) {
         Some(StorageElem::F16) => ctx.spv.op_convert_f_to_f(ctx.t_f32, id),
         Some(StorageElem::Bf16) => {
+            let id = if sv.explicit {
+                ctx.spv.op_uconvert(ctx.t_u32, id)
+            } else {
+                id
+            };
             let c16 = ctx.spv.constant_u32(ctx.t_u32, 16);
             let high = ctx.spv.op_shift_left_logical(ctx.t_u32, id, c16);
             ctx.spv.op_bitcast(ctx.t_f32, high)

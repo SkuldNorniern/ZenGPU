@@ -2,7 +2,7 @@
 //! MatrixB / MatrixAccumulator.
 //!
 //! Loads read a 16- or 8-bit view of the `buffer<u32>` binding. Packed i8 fragments address
-//! bytes, f16 fragments address halves.
+//! bytes, f16 and bf16 fragments address halves.
 //!
 //! The element-to-lane mapping is opaque, so `frag_get`/`frag_set` go through a per-subgroup
 //! 16x16 scratch tile with a fixed mapping: element `i` of lane `l` is row-major element
@@ -37,10 +37,13 @@ pub(super) struct Coop {
     /// Aliased views of the u32 table, keyed by element width in bits.
     views: HashMap<u32, (Id, Id)>,
     vec_views: HashMap<u8, (Id, Id)>,
-    /// Workgroup f16 staging array for `frag_load_a|b`: the variable and its pointer type.
-    stage: Option<(Id, Id)>,
+    bf16_view: Option<(Id, Id)>,
+    /// Workgroup staging arrays for `frag_load_a|b`, keyed by component type.
+    stage: HashMap<Id, (Id, Id)>,
     /// Workgroup scratch tiles for element access, keyed by component type.
     scratch: HashMap<Id, (Id, Id)>,
+    /// First free byte of an explicit-layout workgroup, where the tiles must be Blocks too.
+    pub(super) wg_cursor: Option<u32>,
 }
 
 /// Subgroup size pinned to match `zengpu-vulkan`, with one 16x16 tile per subgroup.
@@ -90,6 +93,12 @@ impl Coop {
                 self.require(spv, cap::FLOAT16, None);
                 self.t_f16(spv)
             }
+            Type::Float {
+                format: FloatFormat::Bf16,
+            } => {
+                self.require(spv, cap::BFLOAT16_COOPERATIVE_MATRIX_KHR, None);
+                spv.type_bfloat16()
+            }
             Type::Int {
                 width: IntWidth::W8,
                 ..
@@ -127,18 +136,16 @@ impl Coop {
         Ok(id)
     }
 
-    fn stage(&mut self, spv: &mut SpvBuilder, t_u32: Id, subgroups: u32) -> (Id, Id) {
-        if let Some(stage) = self.stage {
-            return stage;
-        }
-        let t_f16 = self.t_f16(spv);
-        let len = spv.constant_u32(t_u32, subgroups * TILE_ELEMS);
-        let array_ty = spv.type_array(t_f16, len);
-        let ptr_ty = spv.type_pointer_global(sc::WORKGROUP, array_ty);
-        let var = spv.global_variable(ptr_ty, sc::WORKGROUP);
-        let t_ptr_elem = spv.type_pointer(sc::WORKGROUP, t_f16);
-        self.stage = Some((var, t_ptr_elem));
-        (var, t_ptr_elem)
+    fn stage(
+        &mut self,
+        spv: &mut SpvBuilder,
+        t_u32: Id,
+        component: (Id, u32),
+        subgroups: u32,
+    ) -> (Id, Id) {
+        *self.stage.entry(component.0).or_insert_with(|| {
+            workgroup_tiles(spv, t_u32, component, subgroups, &mut self.wg_cursor)
+        })
     }
 
     /// One 16x16 tile of `component` per subgroup.
@@ -146,19 +153,20 @@ impl Coop {
         &mut self,
         spv: &mut SpvBuilder,
         t_u32: Id,
-        component: Id,
+        component: (Id, u32),
         subgroups: u32,
     ) -> (Id, Id) {
-        if let Some(&s) = self.scratch.get(&component) {
-            return s;
+        *self.scratch.entry(component.0).or_insert_with(|| {
+            workgroup_tiles(spv, t_u32, component, subgroups, &mut self.wg_cursor)
+        })
+    }
+
+    /// Indices of element `idx` of a tile variable.
+    fn chain(&self, zero: Id, idx: Id) -> Vec<Id> {
+        match self.wg_cursor {
+            Some(_) => vec![zero, idx],
+            None => vec![idx],
         }
-        let len = spv.constant_u32(t_u32, subgroups * TILE_ELEMS);
-        let array_ty = spv.type_array(component, len);
-        let ptr_ty = spv.type_pointer_global(sc::WORKGROUP, array_ty);
-        let var = spv.global_variable(ptr_ty, sc::WORKGROUP);
-        let t_ptr_elem = spv.type_pointer(sc::WORKGROUP, component);
-        self.scratch.insert(component, (var, t_ptr_elem));
-        (var, t_ptr_elem)
     }
 
     fn view(&mut self, spv: &mut SpvBuilder, bits: u32) -> (Id, Id) {
@@ -188,6 +196,21 @@ impl Coop {
         view
     }
 
+    fn bf16_view(&mut self, spv: &mut SpvBuilder) -> (Id, Id) {
+        if let Some(v) = self.bf16_view {
+            return v;
+        }
+        let t_elem = spv.type_bfloat16();
+        self.require(
+            spv,
+            cap::STORAGE_BUFFER_16BIT_ACCESS,
+            Some("SPV_KHR_16bit_storage"),
+        );
+        let view = alias_u32_table(spv, t_elem, 2);
+        self.bf16_view = Some(view);
+        view
+    }
+
     pub(super) fn vec_view(&mut self, spv: &mut SpvBuilder, t_u32: Id, lanes: u8) -> (Id, Id) {
         if let Some(&v) = self.vec_views.get(&lanes) {
             return v;
@@ -197,6 +220,34 @@ impl Coop {
         self.vec_views.insert(lanes, view);
         view
     }
+}
+
+/// One 16x16 workgroup tile per subgroup: the variable and its element pointer type.
+/// `component` is the element type and its byte size.
+fn workgroup_tiles(
+    spv: &mut SpvBuilder,
+    t_u32: Id,
+    (component, size): (Id, u32),
+    subgroups: u32,
+    wg_cursor: &mut Option<u32>,
+) -> (Id, Id) {
+    let elems = subgroups * TILE_ELEMS;
+    let len = spv.constant_u32(t_u32, elems);
+    let array_ty = spv.type_array(component, len);
+    let var = if let Some(cursor) = wg_cursor {
+        match size {
+            1 => spv.capability(super::CAP_WG_EXPLICIT_8BIT),
+            2 => spv.capability(super::CAP_WG_EXPLICIT_16BIT),
+            _ => {}
+        }
+        let offset = cursor.next_multiple_of(16);
+        *cursor = offset + elems * size;
+        super::workgroup_block_var(spv, array_ty, size, offset)
+    } else {
+        let ptr_ty = spv.type_pointer_global(sc::WORKGROUP, array_ty);
+        spv.global_variable(ptr_ty, sc::WORKGROUP)
+    };
+    (var, spv.type_pointer(sc::WORKGROUP, component))
 }
 
 /// Aliased SSBO at the u32 binding. `stride` is the element size in bytes.
@@ -230,8 +281,9 @@ impl LowerCtx<'_> {
 
     /// Offset in bytes for packed i8 operands, in elements otherwise.
     fn frag_elem_ptr(&mut self, src: &FragSrc, frag_ty: TypeId, offset: Id) -> Result<Id, String> {
-        let (_, usage) = frag_parts(&self.types, frag_ty)
+        let (elem, usage) = frag_parts(&self.types, frag_ty)
             .ok_or_else(|| "ZSL: expected a frag type".to_string())?;
+        let bf16 = storage_elem(&self.types, elem) == Some(StorageElem::Bf16);
         match src {
             FragSrc::Shared(name) => {
                 let sv = *self
@@ -240,7 +292,11 @@ impl LowerCtx<'_> {
                     .ok_or_else(|| format!("ZSL: `{name}` is not a shared array"))?;
                 let zero = self.spv.constant_u32(self.t_u32, 0);
                 let chain = sv.chain(zero, offset);
-                Ok(self.spv.op_access_chain(sv.elem_ptr, sv.var, &chain))
+                let (var, elem_ptr) = match sv.bf16_alias {
+                    Some(alias) if bf16 => alias,
+                    _ => (sv.var, sv.elem_ptr),
+                };
+                Ok(self.spv.op_access_chain(elem_ptr, var, &chain))
             }
             FragSrc::Buffer(name) => {
                 let info = *self
@@ -262,6 +318,7 @@ impl LowerCtx<'_> {
                             format: FloatFormat::F32,
                         },
                     ) => self.coop.view(self.spv, 32),
+                    _ if bf16 => self.coop.bf16_view(self.spv),
                     (_, Type::Float { .. }) => self.coop.view(self.spv, 16),
                     (_, Type::Int { .. }) => self.coop.view(self.spv, 8),
                     _ => return Err("ZSL: frag source element does not fit this use".into()),
@@ -291,10 +348,14 @@ impl LowerCtx<'_> {
         Ok((off, stride))
     }
 
-    /// Cooperative loads cannot convert f32 to f16, so an f16 fragment from f32 shared is staged
-    /// first. f32 a/b, f16 and i8 load directly.
-    fn is_f32_shared(&self, sv: &SharedVar) -> bool {
-        storage_elem(&self.types, sv.elem) == Some(StorageElem::F32)
+    /// Cooperative loads cannot convert, so an f16 fragment from f32 shared is staged first, as
+    /// is bf16 from shared words (no bf16 alias without `view`s).
+    fn needs_stage(&self, sv: &SharedVar) -> bool {
+        match storage_elem(&self.types, sv.elem) {
+            Some(StorageElem::F32) => true,
+            Some(StorageElem::Bf16) => sv.bf16_alias.is_none(),
+            _ => false,
+        }
     }
 
     pub(super) fn lower_frag_load(
@@ -316,10 +377,7 @@ impl LowerCtx<'_> {
         if let FragSrc::Shared(name) = src
             && usage != FragUse::Acc
             && narrows
-            && self
-                .shared
-                .get(name)
-                .is_some_and(|sv| self.is_f32_shared(sv))
+            && self.shared.get(name).is_some_and(|sv| self.needs_stage(sv))
         {
             return self.lower_shared_frag_ab(name, ty, offset, ld, trans);
         }
@@ -335,10 +393,10 @@ impl LowerCtx<'_> {
         Ok(Val { id, ty })
     }
 
-    /// Loads from f32 shared via `frag_load_a|b|b_t(shared, offset, ld)`.
+    /// Staged `frag_load_a|b|b_t(shared, offset, ld)`.
     ///
-    /// Cooperative loads cannot convert, so each lane writes its share as f16 into its subgroup's
-    /// slice of a workgroup f16 array, then the subgroup loads it. Element `e = lane + 32 * i` is
+    /// Each lane writes its share, converted to the fragment's component, into its subgroup's
+    /// slice of a workgroup array, then the subgroup loads it. Element `e = lane + 32 * i` is
     /// `(2 * i + lane / 16, lane % 16)`: lane `l` reads
     /// `off + (l / 16) * ld + l % 16 + 2 * i * ld`, or transposed
     /// `off + (l % 16) * ld + l / 16 + 2 * i`.
@@ -354,20 +412,28 @@ impl LowerCtx<'_> {
             .shared
             .get(name)
             .ok_or_else(|| format!("ZSL: `{name}` is not a shared array"))?;
-        if !self.is_f32_shared(&sv) {
+        if !self.needs_stage(&sv) {
             return Err(format!(
-                "ZSL: SPIR-V frag loads and stores from shared `{name}` need an f32 array"
+                "ZSL: SPIR-V frag loads from shared `{name}` need an f32 or bf16 array"
             ));
         }
+        let (elem, _) =
+            frag_parts(&self.types, ty).ok_or_else(|| "ZSL: expected a frag type".to_string())?;
+        let bf16 = storage_elem(&self.types, elem) == Some(StorageElem::Bf16);
         let tile = sv.var;
         let tile_zero = self.spv.constant_u32(self.t_u32, 0);
         let (off, stride) = self.frag_offset_and_stride(offset, ld)?;
         let coop_ty = self.frag_spv_ty(ty)?;
         let subgroups = self.subgroups();
-        let (stage, t_ptr_f16) = self.coop.stage(self.spv, self.t_u32, subgroups);
-        let t_f16 = self.coop.t_f16(self.spv);
+        let t_half = if bf16 {
+            self.spv.type_bfloat16()
+        } else {
+            self.coop.t_f16(self.spv)
+        };
+        let (stage, t_ptr_half) = self
+            .coop
+            .stage(self.spv, self.t_u32, (t_half, 2), subgroups);
         let t_u32 = self.t_u32;
-        let t_f32 = self.t_f32;
         let scope = self.spv.constant_u32(t_u32, SCOPE_SUBGROUP);
         let semantics = self.spv.constant_u32(t_u32, SEMANTICS_WG_ACQ_REL);
 
@@ -393,18 +459,18 @@ impl LowerCtx<'_> {
         self.spv.op_control_barrier(scope, scope, semantics);
         for i in 0..8u32 {
             let src_chain = sv.chain(tile_zero, src_idx);
-            let src_ptr = self
-                .spv
-                .op_access_chain(self.t_ptr_wg_f32, tile, &src_chain);
-            let value = self.spv.op_load(t_f32, src_ptr);
-            let half = self.spv.op_convert_f_to_f(t_f16, value);
+            let src_ptr = self.spv.op_access_chain(sv.elem_ptr, tile, &src_chain);
+            let loaded = self.spv.op_load(sv.elem_spv, src_ptr);
+            let value = super::load_shared_value(self, sv, loaded);
+            let half = self.spv.op_convert_f_to_f(t_half, value);
             let dst_idx = if i == 0 {
                 stage_lane
             } else {
                 let k = self.spv.constant_u32(t_u32, SUBGROUP_LANES * i);
                 self.spv.op_iadd(t_u32, stage_lane, k)
             };
-            let dst = self.spv.op_access_chain(t_ptr_f16, stage, &[dst_idx]);
+            let dst_chain = self.coop.chain(tile_zero, dst_idx);
+            let dst = self.spv.op_access_chain(t_ptr_half, stage, &dst_chain);
             self.spv.op_store(dst, half);
             if i < 7 {
                 src_idx = self.spv.op_iadd(t_u32, src_idx, step);
@@ -412,7 +478,8 @@ impl LowerCtx<'_> {
         }
         self.spv.op_control_barrier(scope, scope, semantics);
 
-        let tile_ptr = self.spv.op_access_chain(t_ptr_f16, stage, &[slice]);
+        let chain = self.coop.chain(tile_zero, slice);
+        let tile_ptr = self.spv.op_access_chain(t_ptr_half, stage, &chain);
         let layout = self.spv.constant_u32(t_u32, ROW_MAJOR);
         let row_stride = self.spv.constant_u32(t_u32, 16);
         let id = self
@@ -488,26 +555,34 @@ impl LowerCtx<'_> {
             return Ok(Val { id, ty: u32_id });
         }
         // Component type in the matrix, the value type ZSL sees, and whether it is a float.
-        let (component, value_ty, float) = match self.types.get(elem).clone() {
+        let (component, size, value_ty, float) = match self.types.get(elem).clone() {
             Type::Float {
                 format: FloatFormat::F16,
-            } => (self.coop.t_f16(self.spv), self.f32_id, true),
-            Type::Float { .. } => (self.t_f32, self.f32_id, true),
+            } => (self.coop.t_f16(self.spv), 2, self.f32_id, true),
+            Type::Float {
+                format: FloatFormat::Bf16,
+            } => (self.spv.type_bfloat16(), 2, self.f32_id, true),
+            Type::Float { .. } => (self.t_f32, 4, self.f32_id, true),
             Type::Int {
                 width: IntWidth::W8,
                 ..
-            } => (self.coop.t_i8(self.spv), self.i32_id, false),
-            _ => (self.t_i32, self.i32_id, false),
+            } => (self.coop.t_i8(self.spv), 1, self.i32_id, false),
+            _ => (self.t_i32, 4, self.i32_id, false),
         };
         let subgroups = self.subgroups();
-        let (scratch, t_ptr) = self.coop.scratch(self.spv, t_u32, component, subgroups);
+        let (scratch, t_ptr) = self
+            .coop
+            .scratch(self.spv, t_u32, (component, size), subgroups);
         let scope = self.spv.constant_u32(t_u32, SCOPE_SUBGROUP);
         let semantics = self.spv.constant_u32(t_u32, SEMANTICS_WG_ACQ_REL);
         let layout = self.spv.constant_u32(t_u32, ROW_MAJOR);
         let stride = self.spv.constant_u32(t_u32, 16);
-        let tile = self.spv.op_access_chain(t_ptr, scratch, &[slice]);
+        let zero = self.const_0_u32;
+        let chain = self.coop.chain(zero, slice);
+        let tile = self.spv.op_access_chain(t_ptr, scratch, &chain);
         let at = self.spv.op_iadd(t_u32, slice, elem_idx);
-        let elem_ptr = self.spv.op_access_chain(t_ptr, scratch, &[at]);
+        let chain = self.coop.chain(zero, at);
+        let elem_ptr = self.spv.op_access_chain(t_ptr, scratch, &chain);
         // Earlier readers of the slice finish before it is overwritten.
         self.spv.op_control_barrier(scope, scope, semantics);
         self.spv

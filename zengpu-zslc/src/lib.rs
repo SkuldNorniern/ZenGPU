@@ -43,6 +43,23 @@ mod bf16_frag_tests {
         }
     "#;
 
+    const BF16_VIEW: &str = r#"
+        @workgroup_size(32)
+        kernel bf16_view(a: device buffer<u32x4>, out: device mut buffer<f32>) {
+            shared tile: array<bf16, 256>
+            view tile4: array<u32x4> = tile
+            tile4[local_id().x] = a[local_id().x]
+            barrier()
+            tile[0] = tile[1] + 1.0
+            barrier()
+            let fa = frag_load_a(tile, 0, 16)
+            let fb = frag_load_b_t(tile, 0, 16)
+            let x: f32 = frag_get(fa, 0)
+            fa = frag_set(fa, 0, x)
+            frag_store(out, 0, 16, mma(fa, fb, frag_zero_acc()))
+        }
+    "#;
+
     const BF16_NESTED: &str = r#"
         @workgroup_size(32)
         kernel bf16_nested(a: device buffer<bf16>, out: device mut buffer<f32>) {
@@ -178,16 +195,26 @@ mod bf16_frag_tests {
 
     #[cfg(feature = "spirv")]
     #[test]
-    fn bf16_frag_spirv_is_typed_unsupported() {
+    fn bf16_frag_lowers_to_spirv() {
         use crate::backend::spirv;
-        use crate::frontend::diagnostic::DiagnosticCode;
+        use crate::backend::spirv::graphics_ir::tests::validate;
 
-        for source in [BF16_MMA, BF16_ELEMENTS, BF16_NESTED] {
+        for source in [BF16_MMA, BF16_ELEMENTS, BF16_NESTED, BF16_VIEW] {
             let module = parse_compute(source).expect("parse");
-            let error = spirv::lower_compute(&module).expect_err("unsupported bf16 coop");
-            assert_eq!(error.code, DiagnosticCode::Unsupported);
-            assert!(error.message.contains("bf16"));
-            assert!(error.message.contains("SPV_KHR_bfloat16"));
+            let words = spirv::lower_compute(&module).expect("lower bf16 frag");
+            let mut capabilities = Vec::new();
+            let mut at = 5;
+            while at < words.len() {
+                // OpCapability
+                if words[at] & 0xffff == 17 {
+                    capabilities.push(words[at + 1]);
+                }
+                at += (words[at] >> 16).max(1) as usize;
+            }
+            // BFloat16TypeKHR, BFloat16CooperativeMatrixKHR
+            assert!(capabilities.contains(&5116), "{capabilities:?}");
+            assert!(capabilities.contains(&5118), "{capabilities:?}");
+            validate(&words);
         }
     }
 

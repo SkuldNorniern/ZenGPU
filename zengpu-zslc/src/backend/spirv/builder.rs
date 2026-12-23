@@ -188,6 +188,7 @@ pub mod sc {
 pub(crate) mod cap {
     pub const SHADER: u32 = 1;
     pub const FLOAT16: u32 = 9;
+    pub const INT16: u32 = 22;
     pub const FLOAT64: u32 = 10;
     pub const INT8: u32 = 39;
     pub const INT64: u32 = 11;
@@ -195,6 +196,8 @@ pub(crate) mod cap {
     pub const STORAGE_BUFFER_16BIT_ACCESS: u32 = 4433;
     pub const STORAGE_BUFFER_8BIT_ACCESS: u32 = 4448;
     pub const COOPERATIVE_MATRIX_KHR: u32 = 6022;
+    pub const BFLOAT16_TYPE_KHR: u32 = 5116;
+    pub const BFLOAT16_COOPERATIVE_MATRIX_KHR: u32 = 5118;
     pub const VULKAN_MEMORY_MODEL: u32 = 5345;
     pub const VULKAN_MEMORY_MODEL_DEVICE_SCOPE: u32 = 5346;
     pub const GROUP_NON_UNIFORM: u32 = 61;
@@ -249,6 +252,7 @@ pub struct SpvBuilder {
     type_constant_cache: HashMap<(u32, u32), Id>,
     scalar_type_cache: HashMap<(u32, u32, bool), Id>,
     capabilities_seen: Vec<u32>,
+    bfloat16: Option<Id>,
     /// The module has device-scope atomics.
     atomics: bool,
     /// Module-scope variables, for SPIR-V 1.4 entry point interfaces.
@@ -282,6 +286,7 @@ impl SpvBuilder {
             globals: Vec::new(),
             vector_type_cache: HashMap::new(),
             needs_1_4: false,
+            bfloat16: None,
         }
     }
 
@@ -510,6 +515,24 @@ impl SpvBuilder {
         emit(&mut self.types, op::TYPE_FLOAT, &[id.0, width]);
         self.scalar_type_cache
             .insert((op::TYPE_FLOAT, width, false), id);
+        id
+    }
+
+    /// bfloat16: `OpTypeFloat 16` with the BFloat16KHR encoding, a type apart from f16.
+    pub fn type_bfloat16(&mut self) -> Id {
+        if let Some(id) = self.bfloat16 {
+            return id;
+        }
+        const ENCODING_BFLOAT16_KHR: u32 = 0;
+        self.capability(cap::BFLOAT16_TYPE_KHR);
+        self.extension("SPV_KHR_bfloat16");
+        let id = self.fresh_id();
+        emit(
+            &mut self.types,
+            op::TYPE_FLOAT,
+            &[id.0, 16, ENCODING_BFLOAT16_KHR],
+        );
+        self.bfloat16 = Some(id);
         id
     }
 
