@@ -13,6 +13,8 @@ pub enum VideoCodec {
     H264,
     /// Profile 0: 8-bit, 4:2:0.
     Vp9,
+    /// Profile 0: 8-bit, 4:2:0.
+    Av1,
 }
 
 /// What a device decodes of one codec.

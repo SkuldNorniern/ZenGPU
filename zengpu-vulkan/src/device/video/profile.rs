@@ -15,6 +15,8 @@ pub(super) enum Profile {
     H264(u8),
     /// Profile 0.
     Vp9,
+    /// Profile 0, and whether film grain is put on.
+    Av1 { grain: bool },
 }
 
 impl Profile {
@@ -24,6 +26,7 @@ impl Profile {
         match codec {
             VideoCodec::H264 => Some(Self::H264(HIGH)),
             VideoCodec::Vp9 => Some(Self::Vp9),
+            VideoCodec::Av1 => Some(Self::Av1 { grain: false }),
             _ => None,
         }
     }
@@ -34,6 +37,7 @@ impl fmt::Display for Profile {
         match self {
             Self::H264(profile) => write!(f, "H.264 profile {profile}"),
             Self::Vp9 => f.write_str("VP9 profile 0"),
+            Self::Av1 { .. } => f.write_str("AV1 profile 0"),
         }
     }
 }
@@ -65,6 +69,12 @@ pub(super) fn with_profile<T>(
                 ..info
             })
         }
+        Profile::Av1 { grain } => {
+            let mut av1 = vk::VideoDecodeAV1ProfileInfoKHR::default().film_grain_support(grain);
+            f(&info
+                .video_codec_operation(vk::VideoCodecOperationFlagsKHR::DECODE_AV1)
+                .push_next(&mut av1))
+        }
     }
 }
 
@@ -87,10 +97,12 @@ impl Caps {
     pub(super) fn query(device: &VulkanDevice, lane: &VideoLane, profile: Profile) -> Option<Self> {
         let mut h264 = vk::VideoDecodeH264CapabilitiesKHR::default();
         let mut vp9 = ffi::Capabilities::default();
+        let mut av1 = vk::VideoDecodeAV1CapabilitiesKHR::default();
         let mut decode = vk::VideoDecodeCapabilitiesKHR {
             p_next: match profile {
                 Profile::H264(_) => (&raw mut h264).cast(),
                 Profile::Vp9 => (&raw mut vp9).cast(),
+                Profile::Av1 { .. } => (&raw mut av1).cast(),
             },
             ..Default::default()
         };
@@ -119,7 +131,10 @@ impl Caps {
             header: caps.std_header_version,
         };
         use vk::VideoDecodeCapabilityFlagsKHR as Way;
-        let coincide = decode.flags.contains(Way::DPB_AND_OUTPUT_COINCIDE)
+        // references are kept without the grain
+        let apart = profile == Profile::Av1 { grain: true };
+        let coincide = !apart
+            && decode.flags.contains(Way::DPB_AND_OUTPUT_COINCIDE)
             && found.has_format(device, lane, profile, usage::REFERENCE | usage::OUTPUT);
         let distinct = decode.flags.contains(Way::DPB_AND_OUTPUT_DISTINCT)
             && found.has_format(device, lane, profile, usage::OUTPUT)

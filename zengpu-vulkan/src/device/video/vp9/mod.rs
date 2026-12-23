@@ -26,6 +26,7 @@ fn shape(size: (u32, u32)) -> Shape {
         slots: SLOTS as u32,
         references: 3,
         keeps_output: true,
+        checked: false,
     }
 }
 

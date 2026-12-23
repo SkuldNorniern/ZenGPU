@@ -84,7 +84,10 @@ impl Session {
         if self.fresh {
             self.record_layouts(dev, cmd);
         }
-        self.record_decode(lane, upload, picture);
+        if let Some(statuses) = &self.statuses {
+            statuses.reset(dev, cmd, upload.index);
+        }
+        self.record_decode(dev, lane, upload, picture);
         unsafe { dev.end_command_buffer(cmd) }.map_err(|e| map_vk_err("vkEndCommandBuffer", e))
     }
 
@@ -105,7 +108,13 @@ impl Session {
         unsafe { barrier::submit(dev, cmd, ANY, ANY, &[], &[], &barriers) };
     }
 
-    fn record_decode(&self, lane: &VideoLane, upload: &Upload, picture: &Picture<'_>) {
+    fn record_decode(
+        &self,
+        dev: &Device,
+        lane: &VideoLane,
+        upload: &Upload,
+        picture: &Picture<'_>,
+    ) {
         // its own slot last
         let held = picture.references.iter().chain([&picture.setup]);
         let resources: Vec<_> = held
@@ -150,7 +159,13 @@ impl Session {
             if self.fresh {
                 (coding.cmd_control_video_coding_khr)(cmd, &reset);
             }
+            if let Some(statuses) = &self.statuses {
+                statuses.begin(dev, cmd, upload.index);
+            }
             (lane.decoding.fp().cmd_decode_video_khr)(cmd, &decode);
+            if let Some(statuses) = &self.statuses {
+                statuses.end(dev, cmd, upload.index);
+            }
             (coding.cmd_end_video_coding_khr)(cmd, &vk::VideoEndCodingInfoKHR::default());
         }
     }

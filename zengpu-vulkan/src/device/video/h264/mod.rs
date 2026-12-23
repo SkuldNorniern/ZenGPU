@@ -30,6 +30,7 @@ fn shape(sps: &Sps) -> Shape {
         slots: references + 1,
         references,
         keeps_output: false,
+        checked: false,
     }
 }
 
@@ -194,15 +195,5 @@ fn set_parameters(
         .max_std_sps_count(sps.len() as u32)
         .max_std_pps_count(pps.len() as u32)
         .parameters_add_info(&add);
-    let info = vk::VideoSessionParametersCreateInfoKHR::default()
-        .video_session(session.handle)
-        .push_next(&mut h264);
-    let mut made = vk::VideoSessionParametersKHR::null();
-    let create = lane.coding.fp().create_video_session_parameters_khr;
-    unsafe { create(device.inner.device.handle(), &info, null(), &mut made) }
-        .result()
-        .map_err(|e| map_vk_err("vkCreateVideoSessionParametersKHR", e))?;
-    session.drop_parameters(device, lane);
-    session.parameters = made;
-    Ok(())
+    session.set_parameters(device, lane, &mut h264)
 }

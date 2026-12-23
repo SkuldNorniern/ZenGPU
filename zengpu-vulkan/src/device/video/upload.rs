@@ -3,11 +3,13 @@
 use super::*;
 
 /// Pictures that may wait for the queue at a time.
-const COUNT: usize = 3;
+pub(super) const COUNT: usize = 3;
 const MIN_BYTES: u64 = 64 << 10;
 
 /// One compressed picture.
 pub(super) struct Upload {
+    /// Its place among them.
+    pub(super) index: usize,
     pub(super) cmd: vk::CommandBuffer,
     pub(super) buffer: vk::Buffer,
     memory: vk::DeviceMemory,
@@ -46,7 +48,7 @@ impl Uploads {
         match unsafe { dev.allocate_command_buffers(&info) } {
             Ok(commands) => Ok(Self {
                 pool,
-                all: commands.into_iter().map(Upload::new).collect(),
+                all: commands.into_iter().zip(0..).map(Upload::new).collect(),
                 next: 0,
             }),
             Err(error) => {
@@ -71,8 +73,9 @@ impl Uploads {
 }
 
 impl Upload {
-    fn new(cmd: vk::CommandBuffer) -> Self {
+    fn new((cmd, index): (vk::CommandBuffer, usize)) -> Self {
         Self {
+            index,
             cmd,
             buffer: vk::Buffer::null(),
             memory: vk::DeviceMemory::null(),
@@ -90,7 +93,7 @@ impl Upload {
             dev.destroy_buffer(self.buffer, None);
             dev.free_memory(self.memory, None);
         }
-        *self = Self::new(self.cmd);
+        *self = Self::new((self.cmd, self.index));
     }
 
     /// Puts `parts` in, one after the other.

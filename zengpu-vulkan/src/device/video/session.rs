@@ -24,6 +24,8 @@ pub(super) struct Shape {
     pub(super) references: u32,
     /// Whether a picture may be shown again later.
     pub(super) keeps_output: bool,
+    /// Whether a picture the hardware could not decode is an error.
+    pub(super) checked: bool,
 }
 
 impl Shape {
@@ -44,6 +46,8 @@ pub(super) struct Session {
     pub(super) references: Pictures,
     /// Where pictures are decoded to when that is not a reference.
     output: Option<Pictures>,
+    /// `None` where the queue does not tell, or a damaged picture is shown as it is.
+    pub(super) statuses: Option<Statuses>,
     /// Whether nothing was decoded yet.
     pub(super) fresh: bool,
 }
@@ -57,6 +61,17 @@ impl Session {
     /// Whether pictures of `size`, no larger than its shape's, are decoded.
     pub(super) fn takes(&self, size: vk::Extent2D) -> bool {
         size.width >= self.caps.min.width && size.height >= self.caps.min.height
+    }
+
+    /// Fails when a picture before did.
+    pub(super) fn check(&mut self, dev: &Device) -> Result<()> {
+        let failed = self.statuses.as_mut().is_some_and(|all| all.failed(dev));
+        if failed {
+            return Err(GpuError::Video(
+                "the hardware could not decode a picture".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Where the picture in `slot` is put out, and the layer.
@@ -118,6 +133,7 @@ impl Session {
             caps,
             references: Pictures::none(vk::ImageLayout::VIDEO_DECODE_DPB_KHR, shape.slots),
             output: None,
+            statuses: None,
             fresh: true,
         };
         match session.fill(device, lane) {
@@ -131,6 +147,10 @@ impl Session {
 
     fn fill(&mut self, device: &VulkanDevice, lane: &VideoLane) -> Result<()> {
         self.bind_memory(device, lane)?;
+        if lane.tells_status && self.shape.checked {
+            let statuses = Statuses::new(device, self.shape.profile, upload::COUNT)?;
+            self.statuses = Some(statuses);
+        }
         let both = self.caps.coincide;
         let usage = if both {
             usage::REFERENCE | usage::OUTPUT
@@ -244,7 +264,27 @@ impl Session {
         Ok(())
     }
 
-    pub(super) fn drop_parameters(&mut self, device: &VulkanDevice, lane: &VideoLane) {
+    /// Hands the driver the parameter sets in `codec`. The GPU must be done with the ones before.
+    pub(super) fn set_parameters<T: vk::ExtendsVideoSessionParametersCreateInfoKHR>(
+        &mut self,
+        device: &VulkanDevice,
+        lane: &VideoLane,
+        codec: &mut T,
+    ) -> Result<()> {
+        let info = vk::VideoSessionParametersCreateInfoKHR::default()
+            .video_session(self.handle)
+            .push_next(codec);
+        let mut made = vk::VideoSessionParametersKHR::null();
+        let create = lane.coding.fp().create_video_session_parameters_khr;
+        unsafe { create(device.inner.device.handle(), &info, null(), &mut made) }
+            .result()
+            .map_err(|e| map_vk_err("vkCreateVideoSessionParametersKHR", e))?;
+        self.drop_parameters(device, lane);
+        self.parameters = made;
+        Ok(())
+    }
+
+    fn drop_parameters(&mut self, device: &VulkanDevice, lane: &VideoLane) {
         let destroy = lane.coding.fp().destroy_video_session_parameters_khr;
         let old = mem::replace(&mut self.parameters, vk::VideoSessionParametersKHR::null());
         unsafe { destroy(device.inner.device.handle(), old, null()) };
@@ -255,6 +295,9 @@ impl Session {
         self.drop_parameters(device, lane);
         for pictures in [Some(self.references), self.output].into_iter().flatten() {
             pictures.destroy(dev);
+        }
+        if let Some(statuses) = &self.statuses {
+            statuses.destroy(dev);
         }
         let destroy = lane.coding.fp().destroy_video_session_khr;
         unsafe {

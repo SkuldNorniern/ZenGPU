@@ -81,6 +81,7 @@ impl Engine {
     ) -> Result<()> {
         let upload = self.uploads.next();
         wait(device, self.timeline, upload.done)?;
+        self.session.check(&device.inner.device)?;
         upload.fill(device, &self.session, data)?;
         let dev = &device.inner.device;
         self.session.record(dev, lane, upload, picture)?;
@@ -93,6 +94,9 @@ impl Engine {
         upload.done = link.signal;
         self.submitted = link.signal;
         self.session.fresh = false;
+        if let Some(statuses) = &mut self.session.statuses {
+            statuses.ask(upload.index);
+        }
         Ok(())
     }
 

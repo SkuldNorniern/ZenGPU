@@ -7,12 +7,14 @@ use super::*;
 use crate::barrier;
 use zengpu_hal::{VideoCodec, VideoDecodeCaps, VideoDecoderHandle, VideoInfo, VideoPlanes};
 
+mod av1;
 mod engine;
 mod h264;
 mod lane;
 mod profile;
 mod record;
 mod session;
+mod status;
 mod upload;
 mod vp9;
 
@@ -22,6 +24,7 @@ pub(crate) use lane::VideoLane;
 use profile::{Caps, Profile, with_profile};
 use record::Target;
 use session::{Session, Shape};
+use status::Statuses;
 pub(super) use vp9::ffi::Features as Vp9Features;
 
 /// Decoders by handle, each with its own lock.
@@ -41,6 +44,7 @@ pub(super) struct Link {
 pub(super) enum Decoder {
     H264(h264::Decoder),
     Vp9(vp9::Decoder),
+    Av1(av1::Decoder),
 }
 
 impl Decoder {
@@ -56,6 +60,7 @@ impl Decoder {
         match codec {
             VideoCodec::H264 => h264::Decoder::new(device, lane, units).map(Self::H264),
             VideoCodec::Vp9 => vp9::Decoder::new(device, lane, units).map(Self::Vp9),
+            VideoCodec::Av1 => av1::Decoder::new(device, lane, units).map(Self::Av1),
             _ => Err(GpuError::Unsupported(format!("decoding {codec:?}"))),
         }
     }
@@ -64,6 +69,7 @@ impl Decoder {
         match self {
             Self::H264(decoder) => decoder.info(),
             Self::Vp9(decoder) => Ok(decoder.info()),
+            Self::Av1(decoder) => Ok(decoder.info()),
         }
     }
 
@@ -77,6 +83,7 @@ impl Decoder {
         match self {
             Self::H264(decoder) => decoder.decode(device, lane, units, planes),
             Self::Vp9(decoder) => decoder.decode(device, lane, units, planes),
+            Self::Av1(decoder) => decoder.decode(device, lane, units, planes),
         }
     }
 
@@ -84,6 +91,7 @@ impl Decoder {
         match self {
             Self::H264(decoder) => decoder.reset(),
             Self::Vp9(decoder) => decoder.reset(),
+            Self::Av1(decoder) => decoder.reset(),
         }
     }
 
@@ -92,6 +100,7 @@ impl Decoder {
         match self {
             Self::H264(decoder) => decoder.engine().wait(device),
             Self::Vp9(decoder) => decoder.engine().wait(device),
+            Self::Av1(decoder) => decoder.engine().wait(device),
         }
     }
 
@@ -100,6 +109,7 @@ impl Decoder {
         match self {
             Self::H264(decoder) => decoder.into_engine(),
             Self::Vp9(decoder) => decoder.into_engine(),
+            Self::Av1(decoder) => decoder.into_engine(),
         }
         .destroy(device, lane);
     }
