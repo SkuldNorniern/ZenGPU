@@ -15,6 +15,7 @@ use crate::desc::{
 use crate::error::{GpuError, Result};
 use crate::handle::{
     BufferHandle, PipelineHandle, QueryPoolHandle, SamplerHandle, ShaderHandle, TextureHandle,
+    VideoDecoderHandle,
 };
 use crate::request::{DeviceLimits, FormatCaps, HalCapabilities, MemoryBudget, ReadbackStats};
 use crate::submission::{
@@ -22,6 +23,7 @@ use crate::submission::{
     Submission, SubmissionStatus, TextureReadback,
 };
 use crate::types::{BackendPreference, BufferUsage, Features, Format, TextureUsage};
+use crate::video::{VideoCodec, VideoDecodeCaps, VideoInfo, VideoPlanes};
 use crate::{HostBuffer, HostTransfer, MemoryUsage};
 
 /// `Send + Sync`, so worker threads can allocate and upload concurrently.
@@ -78,6 +80,52 @@ pub trait GpuDevice: Send + Sync {
     fn encode_image(&self, _cycle_id: u64, _request: ImageEncodeRequest) -> Result<ReadSubmission> {
         Err(GpuError::Unsupported("GPU image encoding".into()))
     }
+
+    /// What the video unit decodes of `codec`, `None` when it does not. Needs a device opened with
+    /// [`Features::VIDEO_DECODE`].
+    fn video_decode_caps(&self, _codec: VideoCodec) -> Option<VideoDecodeCaps> {
+        None
+    }
+
+    /// A decoder for one stream. `units` holds its parameter sets, as NAL units without start codes
+    /// or lengths. A decoder keeps the pictures later ones are predicted from.
+    fn create_video_decoder(
+        &self,
+        _codec: VideoCodec,
+        _units: &[&[u8]],
+    ) -> Result<VideoDecoderHandle> {
+        Err(GpuError::UnsupportedFeatures(Features::VIDEO_DECODE))
+    }
+
+    /// The size and colours of what `decoder` decodes.
+    fn video_info(&self, _decoder: VideoDecoderHandle) -> Result<VideoInfo> {
+        Err(GpuError::UnsupportedFeatures(Features::VIDEO_DECODE))
+    }
+
+    /// Decodes one picture into `planes`. `units` are all of its NAL units, in decoding order,
+    /// pictures too. Later work on this device sees the picture.
+    ///
+    /// Units may bring new parameter sets. When those change the size, this fails with
+    /// `GpuError::InvalidUsage` for textures of another size: read [`video_info`](Self::video_info)
+    /// again and decode the same units into new ones.
+    ///
+    /// A stream starts at a key frame, as does decoding after [`GpuError::Video`].
+    fn decode_video(
+        &self,
+        _decoder: VideoDecoderHandle,
+        _units: &[&[u8]],
+        _planes: VideoPlanes,
+    ) -> Result<Submission> {
+        Err(GpuError::UnsupportedFeatures(Features::VIDEO_DECODE))
+    }
+
+    /// Has `decoder` wait for a key frame, for a jump to another place in its stream.
+    fn reset_video_decoder(&self, _decoder: VideoDecoderHandle) -> Result<()> {
+        Err(GpuError::UnsupportedFeatures(Features::VIDEO_DECODE))
+    }
+
+    /// Waits for the decoder's work and frees it. Decoded textures stay.
+    fn destroy_video_decoder(&self, _decoder: VideoDecoderHandle) {}
 
     /// Releases idle, rebuildable backend caches without waiting for GPU work.
     /// Live resources, pending submissions and caller reservations remain valid.

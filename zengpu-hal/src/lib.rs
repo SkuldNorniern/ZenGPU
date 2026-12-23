@@ -20,6 +20,7 @@ mod surface;
 mod timing;
 mod transfer;
 mod types;
+mod video;
 
 pub use adapter::{AdapterInfo, DeviceType, GpuAdapter, GpuInstance};
 pub use caps::{ComputeCaps, ElemType, MmaShape};
@@ -57,9 +58,10 @@ pub use desc::{
 pub use error::{GpuError, Result, SurfaceError, UsageError};
 pub use handle::{
     BufferHandle, Handle, PipelineHandle, QueryPoolHandle, SamplerHandle, ShaderHandle, SlotMap,
-    TargetHandle, TextureHandle, marker,
+    TargetHandle, TextureHandle, VideoDecoderHandle, marker,
 };
 pub use types::{
     BackendPreference, BufferUsage, DType, Features, Format, IndexFormat, MemoryUsage,
     PowerPreference, PresentMode, Rect, TextureUsage, Viewport, WaitPolicy,
 };
+pub use video::{VideoCodec, VideoDecodeCaps, VideoInfo, VideoMatrix, VideoPlanes};

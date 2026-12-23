@@ -10,7 +10,8 @@ use zengpu_hal::{
     PipelineHandle, PipelineStats, QueryPoolHandle, QueueTicket, ReadSubmission, ReadbackStats,
     Result, SamplerDesc, SamplerHandle, ShaderDesc, ShaderHandle, Submission, SubmissionStatus,
     TextureDesc, TextureHandle, TextureRead, TextureReadback, TextureRegion, TextureUsage,
-    TextureWrite, TimedBatch, TimingDetail, UploadStats,
+    TextureWrite, TimedBatch, TimingDetail, UploadStats, VideoCodec, VideoDecodeCaps,
+    VideoDecoderHandle, VideoInfo, VideoPlanes,
 };
 
 impl Debug for Device {
@@ -63,6 +64,44 @@ impl Device {
     ) -> Result<ReadSubmission> {
         self.inner.encode_image(cycle_id, request)
     }
+
+    /// See [`GpuDevice::video_decode_caps`].
+    pub fn video_decode_caps(&self, codec: VideoCodec) -> Option<VideoDecodeCaps> {
+        self.inner.video_decode_caps(codec)
+    }
+
+    /// See [`GpuDevice::create_video_decoder`].
+    pub fn create_video_decoder(
+        &self,
+        codec: VideoCodec,
+        units: &[&[u8]],
+    ) -> Result<VideoDecoderHandle> {
+        self.inner.create_video_decoder(codec, units)
+    }
+
+    pub fn video_info(&self, decoder: VideoDecoderHandle) -> Result<VideoInfo> {
+        self.inner.video_info(decoder)
+    }
+
+    /// Decodes one picture into two textures. See [`GpuDevice::decode_video`].
+    pub fn decode_video(
+        &self,
+        decoder: VideoDecoderHandle,
+        units: &[&[u8]],
+        planes: VideoPlanes,
+    ) -> Result<Submission> {
+        self.inner.decode_video(decoder, units, planes)
+    }
+
+    /// Has `decoder` wait for a key frame.
+    pub fn reset_video_decoder(&self, decoder: VideoDecoderHandle) -> Result<()> {
+        self.inner.reset_video_decoder(decoder)
+    }
+
+    pub fn destroy_video_decoder(&self, decoder: VideoDecoderHandle) {
+        self.inner.destroy_video_decoder(decoder)
+    }
+
     pub fn capabilities(&self) -> HalCapabilities {
         self.inner.capabilities()
     }
@@ -419,6 +458,40 @@ impl GpuDevice for Device {
     fn encode_image(&self, cycle_id: u64, request: ImageEncodeRequest) -> Result<ReadSubmission> {
         self.inner.encode_image(cycle_id, request)
     }
+
+    fn video_decode_caps(&self, codec: VideoCodec) -> Option<VideoDecodeCaps> {
+        self.inner.video_decode_caps(codec)
+    }
+
+    fn create_video_decoder(
+        &self,
+        codec: VideoCodec,
+        units: &[&[u8]],
+    ) -> Result<VideoDecoderHandle> {
+        self.inner.create_video_decoder(codec, units)
+    }
+
+    fn video_info(&self, decoder: VideoDecoderHandle) -> Result<VideoInfo> {
+        self.inner.video_info(decoder)
+    }
+
+    fn decode_video(
+        &self,
+        decoder: VideoDecoderHandle,
+        units: &[&[u8]],
+        planes: VideoPlanes,
+    ) -> Result<Submission> {
+        self.inner.decode_video(decoder, units, planes)
+    }
+
+    fn reset_video_decoder(&self, decoder: VideoDecoderHandle) -> Result<()> {
+        self.inner.reset_video_decoder(decoder)
+    }
+
+    fn destroy_video_decoder(&self, decoder: VideoDecoderHandle) {
+        self.inner.destroy_video_decoder(decoder)
+    }
+
     fn backend(&self) -> BackendPreference {
         self.inner.backend()
     }

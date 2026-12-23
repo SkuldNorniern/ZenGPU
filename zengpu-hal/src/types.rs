@@ -148,6 +148,8 @@ impl Features {
     pub const ATOMIC_U64: Self = Self(1 << 10);
     /// `f64` values and storage buffers. Vulkan needs `shaderFloat64`.
     pub const FLOAT64: Self = Self(1 << 11);
+    /// Hardware video decoding. A device has it only when it was asked for.
+    pub const VIDEO_DECODE: Self = Self(1 << 12);
 
     pub const fn empty() -> Self {
         Self(0)

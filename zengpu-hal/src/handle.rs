@@ -302,6 +302,7 @@ pub mod marker {
     pub enum Pipeline {}
     pub enum RenderTarget {}
     pub enum QueryPool {}
+    pub enum VideoDecoder {}
 }
 
 pub type BufferHandle = Handle<marker::Buffer>;
@@ -311,6 +312,7 @@ pub type ShaderHandle = Handle<marker::Shader>;
 pub type PipelineHandle = Handle<marker::Pipeline>;
 pub type TargetHandle = Handle<marker::RenderTarget>;
 pub type QueryPoolHandle = Handle<marker::QueryPool>;
+pub type VideoDecoderHandle = Handle<marker::VideoDecoder>;
 
 #[cfg(test)]
 mod tests {

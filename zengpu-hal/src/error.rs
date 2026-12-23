@@ -24,6 +24,8 @@ pub enum GpuError {
     PipelineCreation(String),
     Dispatch(String),
     Surface(SurfaceError),
+    /// A video that cannot be decoded: damaged, or not started at a key frame.
+    Video(String),
     /// An opaque, backend-tagged error. Carries a message, never a raw handle.
     Backend(String),
 }
@@ -71,6 +73,7 @@ impl Display for GpuError {
             GpuError::PipelineCreation(msg) => write!(f, "pipeline creation error: {msg}"),
             GpuError::Dispatch(msg) => write!(f, "dispatch error: {msg}"),
             GpuError::Surface(e) => write!(f, "surface error: {e}"),
+            GpuError::Video(msg) => write!(f, "video error: {msg}"),
             GpuError::Backend(msg) => write!(f, "backend error: {msg}"),
         }
     }
