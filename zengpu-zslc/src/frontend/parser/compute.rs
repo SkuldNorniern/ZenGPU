@@ -458,6 +458,11 @@ impl<'a> Parser<'a> {
             self.expect(&Tok::RParen, "`)` after shared_barrier(")?;
             return Ok(vec![IrStmt::SharedBarrier]);
         }
+        if self.eat_kw("device_fence") {
+            self.expect(&Tok::LParen, "`(` after device_fence")?;
+            self.expect(&Tok::RParen, "`)` after device_fence(")?;
+            return Ok(vec![IrStmt::DeviceFence]);
+        }
         if self.eat_kw("frag_store") {
             return Ok(vec![self.parse_frag_store(ctx)?]);
         }

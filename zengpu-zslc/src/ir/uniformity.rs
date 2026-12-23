@@ -262,7 +262,7 @@ fn check_stmt(stmt: &IrStmt, scope: &mut Scope<'_>, divergent: bool) -> Result<(
         IrStmt::Barrier | IrStmt::SharedBarrier => {
             reject_if_divergent_collective("workgroup barrier", divergent)
         }
-        IrStmt::Discard => Ok(()),
+        IrStmt::DeviceFence | IrStmt::Discard => Ok(()),
         IrStmt::If { cond, then, else_ } => {
             reject_if_divergent(cond, divergent)?;
             let cond_uniform = expr_is_uniform(cond, scope);

@@ -144,6 +144,9 @@ pub enum IrStmt {
     Barrier,
     /// Workgroup barrier that orders shared memory only, not device buffers or textures.
     SharedBarrier,
+    /// Orders this thread's device buffer accesses for every workgroup, not a barrier: writes
+    /// before it are seen before writes after it, such as a later atomic. Compute only.
+    DeviceFence,
     If {
         cond: IrExpr,
         then: Vec<IrStmt>,
@@ -516,6 +519,7 @@ fn stmt_uses_subgroup_query(stmt: &IrStmt) -> bool {
         }
         IrStmt::Barrier
         | IrStmt::SharedBarrier
+        | IrStmt::DeviceFence
         | IrStmt::CopyAsyncCommit
         | IrStmt::CopyAsyncWait(_)
         | IrStmt::Discard => false,
@@ -637,6 +641,7 @@ fn stmt_uses_workgroup_reduce(stmt: &IrStmt) -> bool {
         }
         IrStmt::Barrier
         | IrStmt::SharedBarrier
+        | IrStmt::DeviceFence
         | IrStmt::CopyAsyncCommit
         | IrStmt::CopyAsyncWait(_)
         | IrStmt::Discard => false,
@@ -780,6 +785,7 @@ fn stmt_uses_subgroup_collectives(stmt: &IrStmt) -> (bool, bool, bool, bool, boo
         ),
         IrStmt::Barrier
         | IrStmt::SharedBarrier
+        | IrStmt::DeviceFence
         | IrStmt::CopyAsyncCommit
         | IrStmt::CopyAsyncWait(_)
         | IrStmt::Discard => (false, false, false, false, false),
@@ -998,6 +1004,7 @@ fn stmt_any_expr(stmt: &IrStmt, pred: &impl Fn(&IrExpr) -> bool) -> bool {
         }
         IrStmt::Barrier
         | IrStmt::SharedBarrier
+        | IrStmt::DeviceFence
         | IrStmt::CopyAsyncCommit
         | IrStmt::CopyAsyncWait(_)
         | IrStmt::Discard => false,

@@ -1971,6 +1971,44 @@ int main() {{
         spirv::lower_compute(&module).expect("lower to SPIR-V");
     }
 
+    /// The last of four workgroups to finish sees their writes: fence, then count in.
+    const DEVICE_FENCE: &str = r#"
+        @workgroup_size(64)
+        kernel last_sums(parts: device mut buffer<u32>, count: device mut buffer<u32>, out: device mut buffer<u32>) {
+            let lane = local_id().x
+            let g = group_id().x
+            parts[g * 64 + lane] = g + lane
+            device_fence()
+            barrier()
+            if lane == 0 {
+                let seen = atomic_add(count, 0, 1)
+                if seen == 3 {
+                    device_fence()
+                    out[0] = parts[0]
+                }
+            }
+        }
+    "#;
+
+    #[test]
+    fn device_fence_lowers_per_backend() {
+        let module = parse_compute(DEVICE_FENCE).expect("parse device_fence");
+        let cuda_source = cuda::lower_compute(&module).expect("lower to CUDA").source;
+        assert_eq!(
+            cuda_source.matches("__threadfence();").count(),
+            2,
+            "{cuda_source}"
+        );
+        let hip_source = hip::lower_compute(&module).expect("lower to HIP").source;
+        assert!(hip_source.contains("__threadfence();"), "{hip_source}");
+        let ops = spirv_opcodes(&spirv::lower_compute(&module).expect("lower to SPIR-V"));
+        assert!(ops.contains(&225));
+        let err = msl::lower_compute(&module)
+            .err()
+            .expect("MSL rejects device_fence");
+        assert!(err.message.contains("device_fence"), "got: {err}");
+    }
+
     #[test]
     fn copy_async_rejects_mismatched_element_types() {
         let err = parse_compute(
@@ -3424,7 +3462,7 @@ int main() {{
             return;
         };
         let nvrtc = nvrtc::Nvrtc::open(&lib).expect("load ZENGPU_NVRTC");
-        let kernels: [(&str, &str); 37] = [
+        let kernels: [(&str, &str); 38] = [
             ("tiled_gemm", TILED_GEMM),
             ("vec_copy", VEC_COPY),
             ("typed_shared", TYPED_SHARED),
@@ -3462,6 +3500,7 @@ int main() {{
             ("texel_kernel", TEXEL_KERNEL),
             ("occupancy", OCCUPANCY_KERNEL),
             ("copy_async", COPY_ASYNC),
+            ("device_fence", DEVICE_FENCE),
         ];
         let mut failures = Vec::new();
         let mut checked = 0;

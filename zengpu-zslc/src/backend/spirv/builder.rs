@@ -42,6 +42,7 @@ pub(crate) mod op {
     pub const LOOP_MERGE: u32 = 246;
     pub const RETURN: u32 = 253;
     pub const CONTROL_BARRIER: u32 = 224;
+    pub const MEMORY_BARRIER: u32 = 225;
     pub const ATOMIC_FADD_EXT: u32 = 6035;
     pub const ATOMIC_EXCHANGE: u32 = 229;
     pub const ATOMIC_COMPARE_EXCHANGE: u32 = 230;
@@ -708,6 +709,14 @@ impl SpvBuilder {
             &mut self.functions,
             op::CONTROL_BARRIER,
             &[execution_scope.0, memory_scope.0, semantics.0],
+        );
+    }
+
+    pub fn op_memory_barrier(&mut self, memory_scope: Id, semantics: Id) {
+        emit(
+            &mut self.functions,
+            op::MEMORY_BARRIER,
+            &[memory_scope.0, semantics.0],
         );
     }
 

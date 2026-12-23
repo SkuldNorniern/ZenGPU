@@ -713,6 +713,13 @@ fn emit_stmt(s: &mut String, ctx: &Ctx<'_>, stmt: &IrStmt, depth: usize) -> Resu
             indent(s, depth);
             s.push_str("threadgroup_barrier(mem_flags::mem_threadgroup);\n");
         }
+        // Seeing another threadgroup's writes also needs `coherent(device)` buffers (MSL 3.2).
+        IrStmt::DeviceFence => {
+            return Err(Diagnostic::new(
+                DiagnosticCode::Unsupported,
+                "MSL backend: device_fence is not supported yet",
+            ));
+        }
         IrStmt::Barrier => {
             indent(s, depth);
             if ctx.has_images {

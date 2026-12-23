@@ -409,6 +409,7 @@ fn emit_stmt(s: &mut String, ctx: &Ctx<'_>, stmt: &IrStmt, depth: usize) -> Resu
         IrStmt::AssignShared { .. }
         | IrStmt::Barrier
         | IrStmt::SharedBarrier
+        | IrStmt::DeviceFence
         | IrStmt::CopyAsync { .. }
         | IrStmt::CopyAsyncCommit
         | IrStmt::CopyAsyncWait(_) => {

@@ -192,6 +192,7 @@ fn check_stmt(
         }
         IrStmt::Barrier
         | IrStmt::SharedBarrier
+        | IrStmt::DeviceFence
         | IrStmt::CopyAsyncCommit
         | IrStmt::CopyAsyncWait(_)
         | IrStmt::Discard => Ok(()),

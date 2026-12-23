@@ -447,6 +447,7 @@ fn stmts(list: &mut [IrStmt], map: &HashMap<String, String>) {
             IrStmt::Eval(e) => expr(e, map),
             IrStmt::Barrier
             | IrStmt::SharedBarrier
+            | IrStmt::DeviceFence
             | IrStmt::CopyAsyncCommit
             | IrStmt::CopyAsyncWait(_)
             | IrStmt::Discard => {}

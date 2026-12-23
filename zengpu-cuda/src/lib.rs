@@ -3500,6 +3500,30 @@ mod tests {
         }
     );
 
+    /// Eight groups write their parts; the last one in sums them all and resets the count.
+    const LAST_GROUP_ZSL: ZslShader = zsl!(
+        @workgroup_size(64)
+        kernel last_group(parts: device mut buffer<u32>, count: device mut buffer<u32>, out: device mut buffer<u32>) {
+            let lane = local_id().x
+            let g = group_id().x
+            parts[g * 64 + lane] = g * 64 + lane + 1
+            device_fence()
+            barrier()
+            if lane == 0 {
+                let seen = atomic_add(count, 0, 1)
+                if seen == 7 {
+                    device_fence()
+                    let total: u32 = 0
+                    for i in 0..512 {
+                        total = total + parts[i]
+                    }
+                    out[0] = total
+                    count[0] = 0
+                }
+            }
+        }
+    );
+
     const FINITE_ZSL: ZslShader = zsl!(
         push P { len: u32 }
         @workgroup_size(64)
@@ -4073,6 +4097,56 @@ mod tests {
         device.destroy_buffer(at);
         device.destroy_buffer(bm);
         device.destroy_buffer(out);
+    }
+
+    #[test]
+    fn zsl_device_fence_lets_the_last_group_read_every_part() {
+        let Some(device) = cuda_device() else { return };
+        let buffer = |size| {
+            device
+                .create_buffer(BufferDesc {
+                    size,
+                    usage: zengpu_hal::BufferUsage::STORAGE | zengpu_hal::BufferUsage::READBACK,
+                    memory: zengpu_hal::MemoryUsage::GpuOnly,
+                })
+                .expect("create buffer")
+        };
+        let (parts, count, out) = (buffer(2048), buffer(4), buffer(4));
+        device.write_buffer(count, 0, &[0; 4]).expect("zero count");
+        let (shader_desc, entry) = LAST_GROUP_ZSL
+            .for_backend(BackendPreference::Cuda)
+            .expect("zsl cuda source");
+        let shader = device.create_shader(shader_desc).expect("compile");
+        let pipeline = device
+            .create_compute_pipeline(ComputePipelineDesc {
+                shader,
+                entry,
+                block: [64, 1, 1],
+            })
+            .expect("create pipeline");
+        for _ in 0..3 {
+            device
+                .dispatch(
+                    pipeline,
+                    Bindings {
+                        buffers: &[parts.index(), count.index(), out.index()],
+                        scalars: &[],
+                        textures: &[],
+                        images: &[],
+                    },
+                    [8, 1, 1],
+                )
+                .expect("dispatch");
+            let sum =
+                u32::from_le_bytes(device.read_buffer(out, 0, 4).unwrap().try_into().unwrap());
+            assert_eq!(sum, 512 * 513 / 2);
+            device.write_buffer(out, 0, &[0; 4]).expect("clear out");
+        }
+        device.destroy_pipeline(pipeline);
+        device.destroy_shader(shader);
+        for b in [parts, count, out] {
+            device.destroy_buffer(b);
+        }
     }
 
     #[test]

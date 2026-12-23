@@ -813,6 +813,10 @@ fn emit_stmt(s: &mut String, ctx: &Ctx<'_>, stmt: &IrStmt, depth: usize) -> Resu
             indent(s, depth);
             s.push_str("__syncthreads();\n");
         }
+        IrStmt::DeviceFence => {
+            indent(s, depth);
+            s.push_str("__threadfence();\n");
+        }
         IrStmt::CopyAsync {
             dst,
             dst_index,

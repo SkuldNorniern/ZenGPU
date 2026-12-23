@@ -18,6 +18,7 @@
 //!            | "for" Ident "in" expr ".." expr block
 //!            | "barrier" "(" ")"
 //!            | "shared_barrier" "(" ")"
+//!            | "device_fence" "(" ")"
 //!            | "atomic_add" "(" Ident "," expr "," expr ")"
 //!            | expr ("=" expr)?
 //! ```

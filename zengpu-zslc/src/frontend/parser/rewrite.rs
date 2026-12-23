@@ -195,6 +195,7 @@ pub(super) fn rename_stmt(stmt: &IrStmt, map: &HashMap<String, String>) -> IrStm
         },
         IrStmt::Barrier => IrStmt::Barrier,
         IrStmt::SharedBarrier => IrStmt::SharedBarrier,
+        IrStmt::DeviceFence => IrStmt::DeviceFence,
         IrStmt::Discard => IrStmt::Discard,
         IrStmt::If { cond, then, else_ } => IrStmt::If {
             cond: rename_expr(cond, map),
@@ -405,6 +406,7 @@ pub(super) fn resolve_construct_types_stmt(stmt: &IrStmt, types: &mut TypeArena)
         },
         IrStmt::Barrier => IrStmt::Barrier,
         IrStmt::SharedBarrier => IrStmt::SharedBarrier,
+        IrStmt::DeviceFence => IrStmt::DeviceFence,
         IrStmt::Discard => IrStmt::Discard,
         IrStmt::If { cond, then, else_ } => IrStmt::If {
             cond: resolve_construct_types_expr(cond, types),

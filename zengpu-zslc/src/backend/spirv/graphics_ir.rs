@@ -804,6 +804,7 @@ fn lower_stmt(ctx: &mut Ctx<'_>, stmt: &IrStmt) -> R<()> {
         IrStmt::AssignShared { .. }
         | IrStmt::Barrier
         | IrStmt::SharedBarrier
+        | IrStmt::DeviceFence
         | IrStmt::CopyAsync { .. }
         | IrStmt::CopyAsyncCommit
         | IrStmt::CopyAsyncWait(_) => {
