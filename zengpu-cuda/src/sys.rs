@@ -15,6 +15,7 @@ pub(crate) type CUevent = *mut c_void;
 pub(crate) type CUgraph = *mut c_void;
 pub(crate) type CUgraphNode = *mut c_void;
 pub(crate) type CUgraphExec = *mut c_void;
+pub(crate) type CUmemoryPool = *mut c_void;
 
 pub(crate) const CUDA_SUCCESS: CUresult = 0;
 pub(crate) const CUDA_ERROR_OUT_OF_MEMORY: CUresult = 2;
@@ -46,6 +47,8 @@ pub(crate) const CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT: u32 = 16;
 pub(crate) const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: u32 = 75;
 pub(crate) const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: u32 = 76;
 pub(crate) const CU_DEVICE_ATTRIBUTE_CONCURRENT_MANAGED_ACCESS: u32 = 89;
+pub(crate) const CU_DEVICE_ATTRIBUTE_MEMORY_POOLS_SUPPORTED: u32 = 115;
+pub(crate) const CU_MEMPOOL_ATTR_RELEASE_THRESHOLD: u32 = 4;
 
 /// Version 1 layout, taken by the unversioned graph kernel node entry points.
 #[repr(C)]
@@ -123,6 +126,20 @@ unsafe extern "C" {
     pub(crate) fn cuEventElapsedTime(ms: *mut f32, start: CUevent, end: CUevent) -> CUresult;
 
     pub(crate) fn cuMemAlloc_v2(dptr: *mut CUdeviceptr, bytesize: usize) -> CUresult;
+    pub(crate) fn cuMemAllocFromPoolAsync(
+        dptr: *mut CUdeviceptr,
+        bytesize: usize,
+        pool: CUmemoryPool,
+        stream: CUstream,
+    ) -> CUresult;
+    pub(crate) fn cuMemFreeAsync(dptr: CUdeviceptr, stream: CUstream) -> CUresult;
+    pub(crate) fn cuDeviceGetDefaultMemPool(pool: *mut CUmemoryPool, dev: CUdevice) -> CUresult;
+    pub(crate) fn cuMemPoolSetAttribute(
+        pool: CUmemoryPool,
+        attr: u32,
+        value: *mut c_void,
+    ) -> CUresult;
+    pub(crate) fn cuMemPoolTrimTo(pool: CUmemoryPool, min_bytes_to_keep: usize) -> CUresult;
     pub(crate) fn cuMemAllocManaged(
         dptr: *mut CUdeviceptr,
         bytesize: usize,

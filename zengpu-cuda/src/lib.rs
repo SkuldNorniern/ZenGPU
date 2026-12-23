@@ -494,6 +494,30 @@ fn device_attribute(dev: sys::CUdevice, attrib: u32) -> Result<u32> {
     Ok(u32::try_from(value).unwrap_or(0))
 }
 
+/// The device's default pool, set to keep freed blocks for reuse. Null when unsupported, so
+/// buffers fall back to synchronous allocation. Not `cuMemPoolCreate`: on WSL, pools created
+/// from several threads at once can hang in the driver.
+fn default_mem_pool(dev: sys::CUdevice) -> sys::CUmemoryPool {
+    if device_attribute(dev, sys::CU_DEVICE_ATTRIBUTE_MEMORY_POOLS_SUPPORTED).unwrap_or(0) == 0 {
+        return ptr::null_mut();
+    }
+    let mut pool: sys::CUmemoryPool = ptr::null_mut();
+    // SAFETY: writes one pool handle, owned by the driver.
+    if unsafe { sys::cuDeviceGetDefaultMemPool(&mut pool, dev) } != sys::CUDA_SUCCESS {
+        return ptr::null_mut();
+    }
+    let mut keep = u64::MAX;
+    // SAFETY: the pool is live; the attribute takes a u64.
+    unsafe {
+        sys::cuMemPoolSetAttribute(
+            pool,
+            sys::CU_MEMPOOL_ATTR_RELEASE_THRESHOLD,
+            (&raw mut keep).cast(),
+        )
+    };
+    pool
+}
+
 /// CUDA entry point. Calls `cuInit` at construction. Without CUDA (stub library or no driver),
 /// `enumerate_adapters` returns empty.
 pub struct CudaInstance {
@@ -591,6 +615,11 @@ impl GpuAdapter for CudaAdapter {
             // SAFETY: the new context is current; writes one stream.
             cu(unsafe { sys::cuStreamCreate(stream, sys::CU_STREAM_NON_BLOCKING) })
         });
+        let mem_pool = if created.is_ok() {
+            default_mem_pool(self.dev)
+        } else {
+            ptr::null_mut()
+        };
         // SAFETY: leaves no context current on this thread, as before `open`.
         unsafe { sys::cuCtxSetCurrent(ptr::null_mut()) };
         if let Err(error) = created {
@@ -607,6 +636,7 @@ impl GpuAdapter for CudaAdapter {
                 upload_stream,
                 download_stream,
                 sm,
+                mem_pool,
                 events: Arc::new(EventPool(Mutex::new(Vec::new()))),
                 staging: Mutex::new(None),
                 pinned: Arc::new(PinnedPool(Mutex::new(Vec::new()))),
@@ -658,6 +688,8 @@ unsafe impl Sync for CudaPipeline {}
 
 enum DeferredCudaResource {
     Buffer(u32, CudaBuffer),
+    /// Slot of a buffer whose memory was already freed in stream order.
+    BufferSlot(u32),
     Shader(u32, CudaShader),
     Pipeline(u32),
 }
@@ -1401,6 +1433,9 @@ struct CudaShared {
     download_stream: sys::CUstream,
     /// Compute capability, used as the NVRTC target.
     sm: (u32, u32),
+    /// Pool for stream-ordered device buffers, so freeing one does not sync the device. Null
+    /// when the device has no memory pools; buffers then use `cuMemAlloc`/`cuMemFree`.
+    mem_pool: sys::CUmemoryPool,
     /// Timing-disabled events recycled between submissions.
     events: Arc<EventPool>,
     /// Pinned staging for large host transfers, allocated on first use.
@@ -1460,6 +1495,47 @@ impl CudaShared {
                 device,
             ))
         }
+    }
+
+    /// Device memory for a buffer. From the pool it is ordered on the compute stream, so other
+    /// lanes must wait for the compute stream before touching it. The context must be current.
+    fn alloc_device(&self, len: usize) -> Result<u64> {
+        let mut ptr = 0;
+        if self.mem_pool.is_null() {
+            // SAFETY: context is current; writes one device pointer.
+            cu(unsafe { sys::cuMemAlloc_v2(&mut ptr, len) })?;
+            return Ok(ptr);
+        }
+        // SAFETY: context is current; pool and stream are live; writes one device pointer.
+        let alloc = |ptr: &mut u64| unsafe {
+            sys::cuMemAllocFromPoolAsync(ptr, len, self.mem_pool, self.stream)
+        };
+        let mut status = alloc(&mut ptr);
+        if status == sys::CUDA_ERROR_OUT_OF_MEMORY {
+            // Free blocks may be split too small; hand them back and retry once.
+            self.sync_stream()?;
+            // SAFETY: the pool is live and the stream is drained.
+            unsafe { sys::cuMemPoolTrimTo(self.mem_pool, 0) };
+            status = alloc(&mut ptr);
+        }
+        cu(status)?;
+        Ok(ptr)
+    }
+
+    /// Frees device memory from [`alloc_device`](Self::alloc_device) after all work queued so far
+    /// on every lane. The context must be current.
+    fn free_device(&self, ptr: u64) -> Result<()> {
+        if self.mem_pool.is_null() {
+            // SAFETY: `ptr` came from cuMemAlloc_v2 and is freed once.
+            return cu(unsafe { sys::cuMemFree_v2(ptr) });
+        }
+        for lane in [self.upload_stream, self.download_stream] {
+            let tail = OwnedEvent::record(self, lane)?;
+            // SAFETY: the wait captures the event's current record; reusing it later is fine.
+            cu(unsafe { sys::cuStreamWaitEvent(self.stream, tail.ev, 0) })?;
+        }
+        // SAFETY: `ptr` came from the pool and is freed once, after every queued use.
+        cu(unsafe { sys::cuMemFreeAsync(ptr, self.stream) })
     }
 
     /// Takes a pooled event, or creates one. The context must be current.
@@ -1940,6 +2016,10 @@ impl Drop for CudaShared {
             unsafe { sys::cuStreamDestroy_v2(self.stream) };
             unsafe { sys::cuStreamDestroy_v2(self.upload_stream) };
             unsafe { sys::cuStreamDestroy_v2(self.download_stream) };
+            if !self.mem_pool.is_null() {
+                // SAFETY: streams are drained; hands unused blocks back to the device.
+                unsafe { sys::cuMemPoolTrimTo(self.mem_pool, 0) };
+            }
         }
         // SAFETY: nothing uses the context after this; it was current only on this thread.
         unsafe { sys::cuCtxDestroy_v2(self.raw_ctx) };
@@ -2096,6 +2176,15 @@ impl GpuReadback for CudaReadback {
     }
 }
 
+/// Frees a buffer no longer in the table. The context must be current.
+fn free_buffer(shared: &CudaShared, buffer: CudaBuffer) -> Result<()> {
+    if buffer.host {
+        // SAFETY: managed memory from cuMemAllocManaged, freed once.
+        return cu(unsafe { sys::cuMemFree_v2(buffer.ptr) });
+    }
+    shared.free_device(buffer.ptr)
+}
+
 fn release_cuda_in_flight(
     shared: &CudaShared,
     buffers: &Mutex<SlotMap<marker::Buffer, CudaBuffer>>,
@@ -2116,7 +2205,10 @@ fn release_cuda_in_flight(
     for resource in deferred {
         match resource {
             DeferredCudaResource::Buffer(index, buffer) => {
-                let _ = shared.with_current(|| cu(unsafe { sys::cuMemFree_v2(buffer.ptr) }));
+                let _ = shared.with_current(|| free_buffer(shared, buffer));
+                buffers.lock().unwrap().release_retired(index);
+            }
+            DeferredCudaResource::BufferSlot(index) => {
                 buffers.lock().unwrap().release_retired(index);
             }
             DeferredCudaResource::Shader(index, shader) => {
@@ -2156,7 +2248,7 @@ impl Drop for CudaDevice {
                 pool.destroy();
             }
             for cb in buffers {
-                // SAFETY: ptr came from cuMemAlloc_v2 and is freed exactly once here.
+                // SAFETY: ptr came from alloc_buffer, freed once here, after the stream syncs.
                 let _ = unsafe { sys::cuMemFree_v2(cb.ptr) };
             }
             let _ = pipelines;
@@ -2189,8 +2281,17 @@ impl CudaDevice {
                     return Err(error);
                 }
             } else {
-                // SAFETY: context is current; writes one device pointer.
-                cu(unsafe { sys::cuMemAlloc_v2(&mut ptr, len) })?;
+                ptr = self.shared.alloc_device(len)?;
+                if !self.shared.mem_pool.is_null() {
+                    // Transfer lanes wait for the allocation on the compute stream.
+                    let ready = OwnedEvent::record(&self.shared, self.shared.stream);
+                    if let Err(error) = ready
+                        .and_then(|ev| self.publish_hazards(&[(ptr, true)], &ev, Lane::Compute))
+                    {
+                        let _ = self.shared.free_device(ptr);
+                        return Err(error);
+                    }
+                }
             }
             self.buffers
                 .lock()
@@ -2916,13 +3017,21 @@ impl GpuDevice for CudaDevice {
                 Err(_) => return,
             };
             if lifetime.in_flight != 0 {
-                if let Some(cb) = buffers.retire(buffer) {
-                    lifetime.hazards.remove(&cb.ptr);
+                let Some(cb) = buffers.retire(buffer) else {
+                    return;
+                };
+                lifetime.hazards.remove(&cb.ptr);
+                if cb.host || self.shared.mem_pool.is_null() {
                     lifetime
                         .deferred
                         .push(DeferredCudaResource::Buffer(buffer.index(), cb));
+                    return;
                 }
-                None
+                // Stream-ordered free is safe now; only the slot waits for in-flight work.
+                lifetime
+                    .deferred
+                    .push(DeferredCudaResource::BufferSlot(buffer.index()));
+                Some(cb)
             } else {
                 let cb = buffers.remove(buffer);
                 if let Some(cb) = cb {
@@ -2932,10 +3041,7 @@ impl GpuDevice for CudaDevice {
             }
         };
         if let Some(cb) = cb {
-            // SAFETY: `cb.ptr` came from cuMemAlloc_v2 and is no longer in the table.
-            let _ = self
-                .shared
-                .with_current(|| cu(unsafe { sys::cuMemFree_v2(cb.ptr) }));
+            let _ = self.shared.with_current(|| free_buffer(&self.shared, cb));
         }
     }
 
@@ -5436,6 +5542,53 @@ extern "C" __global__ void slow_copy(const float* in, float* out, unsigned int n
         device.destroy_shader(shader);
         device.destroy_buffer(x);
         device.destroy_buffer(y);
+    }
+
+    #[test]
+    fn destroy_buffer_frees_in_stream_order() {
+        let Some(device) = cuda_device() else { return };
+        let pooled = !device
+            .as_any()
+            .downcast_ref::<CudaDevice>()
+            .expect("cuda device")
+            .shared
+            .mem_pool
+            .is_null();
+        const N: usize = 1024;
+        let size = (N * size_of::<f32>()) as u64;
+        let x = graph_buffer(&*device, size);
+        let y = graph_buffer(&*device, size);
+        let (shader, pipeline) = pipeline_for(&*device, SLOW_COPY_CUDA, "slow_copy");
+        let old: Vec<f32> = (0..N).map(|i| i as f32 + 0.5).collect();
+        device
+            .write_buffer(x, 0, &f32_bytes(old.iter().copied()))
+            .unwrap();
+
+        let kernel = submit_one(
+            &*device,
+            pipeline,
+            &[x, y],
+            &[Scalar::U32(N as u32), Scalar::U32(500_000_000)],
+            N as u32,
+        );
+        device.destroy_buffer(x);
+        if pooled {
+            assert_eq!(kernel.poll().unwrap(), SubmissionStatus::Pending);
+        }
+        // Likely reuses x's memory; the write must land after the kernel's read.
+        let z = graph_buffer(&*device, size);
+        let write = device
+            .submit_write_buffer(1, z, 0, &f32_bytes((0..N).map(|_| -1.0)))
+            .unwrap();
+        kernel.wait(Duration::from_secs(10)).unwrap();
+        write.wait(Duration::from_secs(10)).unwrap();
+        let readback = device.submit_read_buffer(2, y, 0, size).unwrap();
+        assert_eq!(f32_values(&readback.into_bytes().unwrap()), old);
+
+        device.destroy_pipeline(pipeline);
+        device.destroy_shader(shader);
+        device.destroy_buffer(y);
+        device.destroy_buffer(z);
     }
 
     #[test]
