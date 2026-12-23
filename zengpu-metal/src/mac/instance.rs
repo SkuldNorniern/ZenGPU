@@ -2,8 +2,8 @@
 
 use metal::Device;
 use zengpu_hal::{
-    AdapterInfo, AdapterRequest, BackendPreference, DeviceRequest, DeviceType, GpuAdapter,
-    GpuDevice, GpuInstance, HalCapabilities, PowerPreference, Result,
+    AdapterInfo, AdapterRequest, BackendPreference, DeviceRequest, DeviceType, Features,
+    GpuAdapter, GpuDevice, GpuError, GpuInstance, HalCapabilities, PowerPreference, Result,
 };
 
 use super::device::{MetalDevice, capabilities, shared_memory};
@@ -127,8 +127,14 @@ impl MetalAdapter {
         id
     }
 
-    pub fn open_metal(&self, _req: DeviceRequest) -> Result<MetalDevice> {
-        MetalDevice::new(self.device.clone())
+    pub fn open_metal(&self, req: DeviceRequest) -> Result<MetalDevice> {
+        let video = (req.required | req.optional).contains(Features::VIDEO_DECODE);
+        let device = MetalDevice::new(self.device.clone(), video)?;
+        let missing = req.required.difference(device.capabilities().features);
+        if missing.contains(Features::VIDEO_DECODE) {
+            return Err(GpuError::UnsupportedFeatures(Features::VIDEO_DECODE));
+        }
+        Ok(device)
     }
 
     pub fn open_graphics(&self, req: DeviceRequest) -> Result<MetalDevice> {

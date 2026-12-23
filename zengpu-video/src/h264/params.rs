@@ -1,6 +1,7 @@
 //! Sequence and picture parameter sets.
 
 use std::collections::BTreeMap;
+use std::iter::once;
 
 use zengpu_hal::{Result, VideoInfo, VideoMatrix};
 
@@ -310,6 +311,8 @@ impl Pps {
 pub struct ParameterSets {
     pub sequences: BTreeMap<u8, Sps>,
     pub pictures: BTreeMap<u8, Pps>,
+    /// The units they came in, by type and id.
+    units: BTreeMap<(u8, u8), Vec<u8>>,
 }
 
 impl ParameterSets {
@@ -321,17 +324,28 @@ impl ParameterSets {
                 nal::SPS => {
                     let sps = Sps::read(unit)?;
                     changed |= self.sequences.get(&sps.id) != Some(&sps);
+                    self.units.insert((nal::SPS, sps.id), unit.to_vec());
                     self.sequences.insert(sps.id, sps);
                 }
                 nal::PPS => {
                     let pps = Pps::read(unit)?;
                     changed |= self.pictures.get(&pps.id) != Some(&pps);
+                    self.units.insert((nal::PPS, pps.id), unit.to_vec());
                     self.pictures.insert(pps.id, pps);
                 }
                 _ => {}
             }
         }
         Ok(changed)
+    }
+
+    /// The unit of the sequence set `id`, then those of the picture sets that use it.
+    pub fn units(&self, id: u8) -> impl Iterator<Item = &[u8]> {
+        let pictures = self.pictures.values().filter(move |pps| pps.sps == id);
+        let names = pictures.map(|pps| (nal::PPS, pps.id));
+        once((nal::SPS, id))
+            .chain(names)
+            .filter_map(|name| self.units.get(&name).map(Vec::as_slice))
     }
 
     /// The picture set `id` and its sequence set.

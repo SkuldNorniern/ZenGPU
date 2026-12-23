@@ -11,6 +11,7 @@ mod readback;
 mod surface;
 mod table;
 mod timestamps;
+mod video;
 
 pub use command::MetalCommandList;
 pub use device::{DepthTarget, MetalDevice};

@@ -28,13 +28,15 @@ use zengpu_hal::{
     MemoryBudget, MmaShape, PipelineHandle, QueryPoolHandle, ReadbackStats, Reduction, Result,
     SamplerDesc, SamplerHandle, Scalar, ShaderDesc, ShaderHandle, ShaderSource, SlotMap,
     Submission, SubmissionStatus, TargetHandle, TexDim, TextureDesc, TextureHandle, TextureRead,
-    TextureReadback, TextureRegion, TextureUsage, TextureWrite, TransferCaps, UsageError, marker,
+    TextureReadback, TextureRegion, TextureUsage, TextureWrite, TransferCaps, UsageError,
+    VideoCodec, VideoDecodeCaps, VideoDecoderHandle, VideoInfo, VideoPlanes, marker,
 };
 
 use super::convert;
 use super::readback::ReadPool;
 use super::table::{TABLE_CAPACITY, TextureTable};
 use super::timestamps::{self, MetalQueryPool};
+use super::video::VideoUnit;
 use crate::transfer;
 
 pub(crate) struct MetalBuffer {
@@ -167,6 +169,8 @@ pub(crate) struct Inner {
     pub(crate) tick_ns: OnceLock<f32>,
     /// Staging of `read_textures`.
     pub(crate) read_pool: Arc<ReadPool>,
+    /// `None` unless the device was asked for one, and has it.
+    pub(crate) video: Option<VideoUnit>,
 }
 
 /// A destroyed texture. Its slot index stays taken, and the texture alive, until `after` buffers
@@ -511,7 +515,8 @@ impl MetalDevice {
             TextureTable::with_tier(&self.inner.device, true).expect("tier 1 table");
     }
 
-    pub(crate) fn new(device: Device) -> Result<Self> {
+    /// `video` asks for the video unit.
+    pub(crate) fn new(device: Device, video: bool) -> Result<Self> {
         if legacy_metal() {
             return Err(GpuError::Unsupported(
                 "metal: the legacy Metal of a patched macOS aborts on argument buffers".into(),
@@ -520,6 +525,7 @@ impl MetalDevice {
         let queue = device.new_command_queue();
         let table = TextureTable::new(&device)?;
         let depth_table = TextureTable::depth(&device)?;
+        let video = video.then(|| VideoUnit::open(&device)).flatten();
         Ok(Self {
             inner: Arc::new(Inner {
                 device,
@@ -543,6 +549,7 @@ impl MetalDevice {
                 query_pools: Mutex::new(SlotMap::default()),
                 tick_ns: OnceLock::new(),
                 read_pool: Arc::default(),
+                video,
             }),
         })
     }
@@ -1283,6 +1290,9 @@ impl GpuDevice for MetalDevice {
                 | Features::DESCRIPTOR_INDEXING
                 | Features::DRAW_INDIRECT_COUNT;
         }
+        if self.inner.video.is_some() {
+            caps.features |= Features::VIDEO_DECODE;
+        }
         // atomic_ulong min and max need Apple8 (A15, M2) or later
         if self.inner.device.supports_family(MTLGPUFamily::Apple8) {
             caps.features |= Features::ATOMIC_U64;
@@ -1650,6 +1660,39 @@ impl GpuDevice for MetalDevice {
         });
         self.inner.commit(&cmd);
         Ok(MetalSubmission::boxed(&self.inner, vec![cmd]))
+    }
+
+    fn video_decode_caps(&self, codec: VideoCodec) -> Option<VideoDecodeCaps> {
+        self.video_decode_caps_impl(codec)
+    }
+
+    fn create_video_decoder(
+        &self,
+        codec: VideoCodec,
+        units: &[&[u8]],
+    ) -> Result<VideoDecoderHandle> {
+        self.create_video_decoder_impl(codec, units)
+    }
+
+    fn video_info(&self, decoder: VideoDecoderHandle) -> Result<VideoInfo> {
+        self.video_info_impl(decoder)
+    }
+
+    fn decode_video(
+        &self,
+        decoder: VideoDecoderHandle,
+        units: &[&[u8]],
+        planes: VideoPlanes,
+    ) -> Result<Submission> {
+        self.decode_video_impl(decoder, units, planes)
+    }
+
+    fn reset_video_decoder(&self, decoder: VideoDecoderHandle) -> Result<()> {
+        self.reset_video_decoder_impl(decoder)
+    }
+
+    fn destroy_video_decoder(&self, decoder: VideoDecoderHandle) {
+        self.destroy_video_decoder_impl(decoder);
     }
 
     fn read_textures(&self, reads: &[TextureRead]) -> Result<TextureReadback> {
@@ -2036,7 +2079,7 @@ mod tests {
         let Some(device) = Device::system_default() else {
             return;
         };
-        assert_eq!(MetalDevice::new(device).is_err(), legacy_metal());
+        assert_eq!(MetalDevice::new(device, false).is_err(), legacy_metal());
     }
 
     #[test]
@@ -2045,7 +2088,7 @@ mod tests {
         let Some(device) = Device::system_default() else {
             return;
         };
-        let Ok(device) = MetalDevice::new(device) else {
+        let Ok(device) = MetalDevice::new(device, false) else {
             return;
         };
         let desc = |usage| BufferDesc {
