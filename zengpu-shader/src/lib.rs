@@ -25,6 +25,47 @@
 //!     }
 //! );
 //! ```
+//!
+//! # Language
+//!
+//! Compute, vertex and fragment entry points take bindless buffers and push constants, and use vectors,
+//! matrices, `if`, `for`, shared memory, atomics, and subgroup and workgroup reductions. Graphics adds
+//! swizzles, constant arrays, `vertex_index`, `frag_coord`, texture sampling, `discard` and dual-source
+//! output. There are no structs, modules or recursion. Clip space is Vulkan's, +y down, on every
+//! backend.
+//!
+//! ## Views and aliasing
+//!
+//! `view v: array<u32x4> = s` in a kernel reads the shared array `s` as `u32`, `u32x2` or `u32x4`
+//! elements. Vulkan needs `VK_KHR_workgroup_memory_explicit_layout` for it.
+//!
+//! One buffer may be bound to two params of different element types. Backends do not track that, so put
+//! a `barrier()` between a write through one and a read through the other.
+//!
+//! ## Cooperative matrices
+//!
+//! Tiles are `frag<T, 16, 16, a>` and `frag<T, 16, 16, b>` with `f16`, `bf16`, `f32` or `i8`. Floats
+//! accumulate into `frag<f32, 16, 16, acc>`, `i8` into `frag<i32, 16, 16, acc>`:
+//!
+//! ```text
+//! let fa: frag<bf16, 16, 16, a> = frag_load_a(a, 0, 16)
+//! let fb: frag<bf16, 16, 16, b> = frag_load_b(b, 0, 16)
+//! let acc: frag<f32, 16, 16, acc> = mma(fa, fb, frag_zero_acc())
+//! frag_store(out, 0, 16, acc)
+//! ```
+//!
+//! `bf16` tiles run on HIP gfx12 wave32 and CUDA sm_80 or newer; SPIR-V and MSL refuse them. Their
+//! elements are read as `f32`, and `frag_set` rounds to nearest even. There is no `bf16` accumulator.
+//!
+//! ## `f64`
+//!
+//! A scalar, local, shared and buffer element type in compute, on HIP, CUDA, and Vulkan with
+//! `Features::FLOAT64`. Metal refuses it. Literals are `1.5f64`, and conversion is explicit, as in
+//! `f64(x)` or `f32(x)`. Push constants, atomics and reductions have no `f64`.
+//!
+//! It works with arithmetic, comparisons, `fma`, `abs`, `sign`, `min`, `max`, `clamp`, `mix`, `floor`,
+//! `ceil`, `fract`, `round_even`, `sqrt`, `rsqrt`, `exp`, `log`, `pow` and `tanh`. Vulkan computes the
+//! last four in software, within a few ulp, and refuses the trigonometric ones.
 
 use std::collections::BTreeMap;
 use std::error::Error;

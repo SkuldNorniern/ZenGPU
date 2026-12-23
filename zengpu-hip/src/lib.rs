@@ -11,6 +11,16 @@
 //! Batches are plain stream launches rather than hipGraph: on ROCm 7.2, graphs of 1-1000 small
 //! kernels ran at 0.80-1.00x stream speed. Open one `HipDevice` per adapter for multi-GPU. They are
 //! `Send + Sync`.
+//!
+//! ROCm is loaded at run time. Without it there are no adapters, and building needs none.
+//! `DeviceRequest::pipeline_cache_path` keeps compiled kernels in `<path>.hip/`, which skips the
+//! ~250 ms hipRTC takes for each.
+//!
+//! | Variable | Effect |
+//! | --- | --- |
+//! | `ZENGPU_HIP_SYNC` | `spin`, `yield` or `block` (default): how threads wait for the device |
+//! | `ZENGPU_HIP_P2P` | `1` or `0` turns peer-to-peer copies on or off; on for CDNA only by default |
+//! | `ZENGPU_HIP_NO_ENV_WORKAROUNDS` | any value leaves `HSA_ENABLE_SDMA` alone, else set to `0` on RDNA 1/2 |
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
