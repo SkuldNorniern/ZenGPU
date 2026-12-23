@@ -8,6 +8,7 @@ use std::{
     path::PathBuf,
     ptr::{copy_nonoverlapping, null, null_mut},
     result::Result as StdResult,
+    slice::from_raw_parts_mut,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -40,6 +41,7 @@ mod readback;
 mod resources;
 mod submission;
 mod transfer;
+mod video;
 
 use bindless::*;
 #[cfg(test)]
@@ -122,6 +124,8 @@ pub(crate) struct VulkanDeviceInner {
     pub queue_lock: Mutex<()>,
     /// Async compute queue, or `None` when timeline semaphores are unavailable.
     pub async_lane: Option<AsyncLane>,
+    /// Video decode queue, when the device was asked for it.
+    pub video_lane: Option<video::VideoLane>,
     /// Families that use shared resources. Two or more means CONCURRENT sharing.
     pub shared_families: Vec<u32>,
     /// Numbers submissions to `queue` for deferred frees.
@@ -400,6 +404,7 @@ pub struct VulkanDevice {
     /// Lists from [`VulkanDevice::submit_list`] the GPU may still run.
     in_flight: Mutex<Vec<dispatch::RawSubmit>>,
     orphans: Orphans,
+    video_decoders: video::Decoders,
 }
 
 unsafe impl Send for VulkanDevice {}
@@ -561,6 +566,7 @@ impl Drop for VulkanDevice {
         }
         self.drain_in_flight(u64::MAX);
         self.reap_orphans();
+        self.destroy_video_decoders();
         // destroyed while work ran: idle now, so free them before the device goes
         let deferred = self
             .lifetime

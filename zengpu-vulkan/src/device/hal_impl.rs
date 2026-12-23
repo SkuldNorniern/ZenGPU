@@ -3,7 +3,8 @@ use std::ptr::NonNull;
 use zengpu_hal::{
     BackendPreference, BufferCopyOp, ComputeCaps, DType, Format, FormatCaps, MmaShape,
     PipelineStats, ReadSubmission, Reduction, TextureRead, TextureReadback, TextureRegion,
-    TextureWrite, TransferCaps,
+    TextureWrite, TransferCaps, VideoCodec, VideoDecodeCaps, VideoDecoderHandle, VideoInfo,
+    VideoPlanes,
 };
 
 impl GpuDevice for VulkanDevice {
@@ -166,6 +167,39 @@ impl GpuDevice for VulkanDevice {
 
     fn is_lost(&self) -> bool {
         self.inner.is_lost()
+    }
+
+    fn video_decode_caps(&self, codec: VideoCodec) -> Option<VideoDecodeCaps> {
+        self.video_decode_caps_impl(codec)
+    }
+
+    fn create_video_decoder(
+        &self,
+        codec: VideoCodec,
+        units: &[&[u8]],
+    ) -> Result<VideoDecoderHandle> {
+        self.create_video_decoder_impl(codec, units)
+    }
+
+    fn video_info(&self, decoder: VideoDecoderHandle) -> Result<VideoInfo> {
+        self.video_info_impl(decoder)
+    }
+
+    fn decode_video(
+        &self,
+        decoder: VideoDecoderHandle,
+        units: &[&[u8]],
+        planes: VideoPlanes,
+    ) -> Result<Submission> {
+        self.decode_video_impl(decoder, units, planes)
+    }
+
+    fn reset_video_decoder(&self, decoder: VideoDecoderHandle) -> Result<()> {
+        self.reset_video_decoder_impl(decoder)
+    }
+
+    fn destroy_video_decoder(&self, decoder: VideoDecoderHandle) {
+        self.destroy_video_decoder_impl(decoder);
     }
 
     fn memory_budget(&self) -> Option<MemoryBudget> {

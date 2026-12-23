@@ -430,12 +430,18 @@ impl VulkanDevice {
     where
         F: FnOnce(&Device, vk::CommandBuffer) -> Result<()>,
     {
-        let (submission, serial, _) =
-            self.submit_on(Lane::Main, cycle_id, uses, retained, &[], record)?;
+        let (submission, serial, _) = self.submit_on(
+            Lane::Main,
+            cycle_id,
+            uses,
+            retained,
+            After::default(),
+            record,
+        )?;
         Ok((submission, serial))
     }
 
-    /// Records `record` into a command buffer for `lane`, submits it after `waits`, and returns
+    /// Records `record` into a command buffer for `lane`, submits it after `after`, and returns
     /// the submission with its ticket. The ticket is `COMPLETE` on the main lane.
     pub(super) fn submit_on<F>(
         &self,
@@ -443,12 +449,16 @@ impl VulkanDevice {
         cycle_id: u64,
         uses: &[u32],
         retained: Option<Arc<buffer_transfer::AsyncBuffer>>,
-        waits: &[QueueTicket],
+        after: After<'_>,
         record: F,
     ) -> Result<(Submission, u64, QueueTicket)>
     where
         F: FnOnce(&Device, vk::CommandBuffer) -> Result<()>,
     {
+        let After {
+            tickets: waits,
+            link,
+        } = after;
         let (queue, _, queue_lock) = self.inner.lane_queue(lane)?;
         let pool = match lane {
             Lane::Main => Arc::clone(&self.cmd_list_pool),
@@ -485,9 +495,13 @@ impl VulkanDevice {
             }
         };
         let command_buffers = [cmd];
-        let wait_values: Vec<u64> = waits.iter().map(|ticket| ticket.value()).collect();
-        let wait_semaphores = vec![timeline; waits.len()];
-        let wait_stages = vec![vk::PipelineStageFlags::ALL_COMMANDS; waits.len()];
+        let mut wait_values: Vec<u64> = waits.iter().map(|ticket| ticket.value()).collect();
+        let mut wait_semaphores = vec![timeline; waits.len()];
+        if let Some(link) = link {
+            wait_values.push(link.wait);
+            wait_semaphores.push(link.timeline);
+        }
+        let wait_stages = vec![vk::PipelineStageFlags::ALL_COMMANDS; wait_values.len()];
         let submitted = {
             let _queue = queue_lock.lock().unwrap();
             let signal_value = match (lane, &self.inner.async_lane) {
@@ -498,9 +512,10 @@ impl VulkanDevice {
                 }
                 _ => None,
             };
-            let signal_values: Vec<u64> = signal_value.into_iter().collect();
-            let signal_semaphores: Vec<vk::Semaphore> =
-                signal_value.map(|_| timeline).into_iter().collect();
+            let linked = link.map(|link| (link.timeline, link.signal));
+            let signals = signal_value.map(|value| (timeline, value));
+            let (signal_semaphores, signal_values): (Vec<_>, Vec<_>) =
+                signals.into_iter().chain(linked).unzip();
             let mut timeline_info = vk::TimelineSemaphoreSubmitInfo::default()
                 .wait_semaphore_values(&wait_values)
                 .signal_semaphore_values(&signal_values);
@@ -1021,7 +1036,11 @@ impl VulkanDevice {
         drop(query_pools);
         let uses = mixed_buffer_uses(ops);
         let bindless_set = self.bindless.set;
-        let submission = self.submit_on(lane, cycle_id, &uses, None, waits, move |dev, cmd| {
+        let after = After {
+            tickets: waits,
+            link: None,
+        };
+        let submission = self.submit_on(lane, cycle_id, &uses, None, after, move |dev, cmd| {
             let barrier = vk::MemoryBarrier {
                 src_access_mask: vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE,
                 dst_access_mask: vk::AccessFlags::SHADER_READ

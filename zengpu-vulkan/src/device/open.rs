@@ -141,6 +141,18 @@ impl VulkanDevice {
         if float64 {
             available_features |= Features::FLOAT64;
         }
+        let video_family = (req.required | req.optional)
+            .contains(Features::VIDEO_DECODE)
+            .then(|| video::decode_family(&shared.instance, physical))
+            .flatten()
+            // a queue of its own, with its own lock
+            .filter(|&family| family != queue_family)
+            .filter(|_| supported_v12.timeline_semaphore == vk::TRUE)
+            .filter(|_| video::EXTENSIONS.into_iter().all(supports_extension));
+        if video_family.is_some() {
+            available_features |= Features::VIDEO_DECODE;
+            extensions.extend(video::EXTENSIONS.map(CStr::as_ptr));
+        }
         let missing_required = req.required.difference(available_features);
         if !missing_required.is_empty() {
             return Err(GpuError::UnsupportedFeatures(missing_required));
@@ -231,15 +243,18 @@ impl VulkanDevice {
         } else {
             dedicated_families(&families, queue_family)
         };
-        let async_family = dedicated_async.filter(|_| timeline_enabled);
+        let async_family = dedicated_async
+            .filter(|_| timeline_enabled)
+            .filter(|&family| Some(family) != video_family);
         let mut queue_families = vec![queue_family];
         queue_families.extend(async_family);
         queue_families.extend(dedicated_transfer);
+        queue_families.extend(video_family.filter(|family| !queue_families.contains(family)));
         let shared_families: Vec<u32> = [Some(queue_family), async_family]
             .into_iter()
             .flatten()
             .collect();
-        let queue_priorities = [1.0_f32; 3];
+        let queue_priorities = [1.0_f32];
         let queue_infos: Vec<vk::DeviceQueueCreateInfo> = queue_families
             .iter()
             .map(|&family| vk::DeviceQueueCreateInfo {
@@ -424,6 +439,7 @@ impl VulkanDevice {
         } else {
             None
         };
+        let video_lane = video_family.map(|family| video::VideoLane::new(&shared, &device, family));
         let dynamic_rendering = khr::dynamic_rendering::Device::new(&shared.instance, &device);
         let draw_indirect_count = indirect_count
             .then(|| khr::draw_indirect_count::Device::new(&shared.instance, &device));
@@ -452,6 +468,7 @@ impl VulkanDevice {
             queue,
             queue_lock: Mutex::new(()),
             async_lane,
+            video_lane,
             shared_families,
             serials: QueueSerials::default(),
             lost: AtomicBool::new(false),
@@ -551,6 +568,7 @@ impl VulkanDevice {
             failed_raw: Mutex::new(Vec::new()),
             in_flight: Mutex::new(Vec::new()),
             orphans: Arc::default(),
+            video_decoders: Mutex::default(),
         })
     }
 

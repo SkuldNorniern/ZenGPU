@@ -50,6 +50,14 @@ pub(crate) enum Lane {
     Async,
 }
 
+/// What a submission waits for.
+#[derive(Clone, Copy, Default)]
+pub(super) struct After<'a> {
+    pub(super) tickets: &'a [QueueTicket],
+    /// Its turn on a timeline shared with the video queue.
+    pub(super) link: Option<video::Link>,
+}
+
 /// Compute queue behind `submit_compute_async`, with the timeline its tickets name.
 pub(crate) struct AsyncLane {
     pub family: u32,

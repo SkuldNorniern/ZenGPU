@@ -875,7 +875,7 @@ impl VulkanDevice {
             .is_some_and(|tex| tex.is_ready(region.mip_level, region.layer))
     }
 
-    fn mark_ready(&self, texture: TextureHandle, region: TextureRegion) {
+    pub(super) fn mark_ready(&self, texture: TextureHandle, region: TextureRegion) {
         let mut textures = self.textures.lock().unwrap();
         if let Some(tex) = textures.get_mut(texture) {
             tex.mark_ready(region.mip_level, region.layer);
