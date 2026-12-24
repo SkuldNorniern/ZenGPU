@@ -398,6 +398,8 @@ pub struct VulkanDevice {
     staging: Mutex<transfer::StagingRing>,
     /// Texture writes waiting for `flush_texture_writes`.
     queued: Mutex<transfer::QueuedWrites>,
+    /// Held while one thread submits them.
+    flushing: Mutex<()>,
     image_memory: Mutex<image_memory::ImageMemory>,
     transfer_slots: Mutex<Option<dispatch::TransferSlots>>,
     /// Raw synchronous waits can fail without proving the GPU finished. Retain

@@ -591,6 +591,7 @@ impl VulkanDevice {
             read_pool,
             staging: Mutex::new(transfer::StagingRing::default()),
             queued: Mutex::new(transfer::QueuedWrites::default()),
+            flushing: Mutex::new(()),
             image_memory: Mutex::new(image_memory::ImageMemory::default()),
             transfer_slots: Mutex::new(None),
             failed_raw: Mutex::new(Vec::new()),

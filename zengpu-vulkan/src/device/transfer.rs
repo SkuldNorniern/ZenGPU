@@ -370,6 +370,8 @@ impl VulkanDevice {
 
     /// Submits every queued write in one command buffer. `None` when nothing waited.
     pub(crate) fn flush_queued_writes(&self) -> Result<Option<Submission>> {
+        // held until the submit is out: a thread whose writes another one took must not go first
+        let _flushing = self.flushing.lock().unwrap();
         let queued = mem::take(&mut *self.queued.lock().unwrap());
         if queued.groups.is_empty() {
             return Ok(None);
@@ -1647,5 +1649,75 @@ mod tests {
         for texture in textures {
             device.destroy_texture(texture);
         }
+    }
+
+    #[test]
+    fn a_thread_sees_its_queued_writes_while_others_flush() {
+        use crate::instance::VulkanInstance;
+        use std::thread;
+        use std::time::Duration;
+        use zengpu_hal::{
+            AdapterRequest, DeviceRequest, Format, GpuInstance, TexDim, TextureDesc, TextureUsage,
+        };
+
+        let _guard = crate::test_gpu_lock();
+        let Ok(instance) = VulkanInstance::new() else {
+            return;
+        };
+        let Some(adapter) = instance.request_adapter(AdapterRequest::default()) else {
+            return;
+        };
+        let device = adapter.open(DeviceRequest::default()).expect("device");
+        let region = TextureRegion::rect(0, 0, 32, 32);
+        let rounds = |thread: u8| {
+            let texture = device
+                .create_texture(TextureDesc {
+                    width: 32,
+                    height: 32,
+                    depth: 1,
+                    format: Format::Rgba8Unorm,
+                    usage: TextureUsage::SAMPLED
+                        | TextureUsage::TRANSFER_DST
+                        | TextureUsage::TRANSFER_SRC,
+                    samples: 1,
+                    dimension: TexDim::D2,
+                    mip_levels: 1,
+                    array_layers: 1,
+                })
+                .expect("texture");
+            let readback = device
+                .create_buffer(BufferDesc {
+                    size: 32 * 32 * 4,
+                    usage: BufferUsage::TRANSFER_DST | BufferUsage::READBACK,
+                    memory: MemoryUsage::Readback,
+                })
+                .expect("readback");
+            for round in 0..200u8 {
+                let data = vec![round.wrapping_mul(4).wrapping_add(thread); 32 * 32 * 4];
+                device
+                    .queue_texture_writes(&[TextureWrite {
+                        texture,
+                        region,
+                        data: &data,
+                        bytes_per_row: 128,
+                    }])
+                    .expect("queue");
+                device
+                    .copy_texture_region_to_buffer(texture, region, readback, 0, 128)
+                    .expect("copy")
+                    .wait(Duration::from_secs(5))
+                    .expect("done");
+                let got = device.read_buffer(readback, 0, 4096).expect("pixels");
+                assert!(got == data, "thread {thread} round {round}");
+            }
+            device.destroy_buffer(readback);
+            device.destroy_texture(texture);
+        };
+        thread::scope(|scope| {
+            for thread in 0..4 {
+                let rounds = &rounds;
+                scope.spawn(move || rounds(thread));
+            }
+        });
     }
 }
