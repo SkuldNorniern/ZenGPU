@@ -654,6 +654,40 @@ mod tests {
     }
 
     #[test]
+    fn a_copy_to_a_buffer_sees_queued_writes() {
+        let Some((dev, _guard)) = device() else {
+            return;
+        };
+        let dev = dev.as_ref();
+        let texture = dev
+            .create_texture(TextureDesc {
+                mip_levels: 1,
+                array_layers: 1,
+                ..desc(Format::Rgba32Float, plain())
+            })
+            .unwrap();
+        let data = [7u8; 16 * 16 * 16];
+        dev.queue_texture_writes(&[TextureWrite {
+            texture,
+            region: TextureRegion::rect(0, 0, 16, 16),
+            data: &data,
+            bytes_per_row: 256,
+        }])
+        .unwrap();
+        let buffer = dev
+            .create_buffer(zengpu_hal::BufferDesc {
+                size: data.len() as u64,
+                usage: zengpu_hal::BufferUsage::READBACK | zengpu_hal::BufferUsage::TRANSFER_DST,
+                memory: zengpu_hal::MemoryUsage::Readback,
+            })
+            .unwrap();
+        dev.copy_texture_to_buffer(texture, buffer).unwrap();
+        assert!(dev.read_buffer(buffer, 0, data.len() as u64).unwrap() == data);
+        dev.destroy_buffer(buffer);
+        dev.destroy_texture(texture);
+    }
+
+    #[test]
     fn a_read_sees_a_queued_write_and_an_earlier_timed_dispatch() {
         const PAINT: ZslShader = zsl!(
             @workgroup_size(8, 8)

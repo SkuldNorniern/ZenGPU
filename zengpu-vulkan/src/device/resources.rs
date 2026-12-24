@@ -773,6 +773,7 @@ impl VulkanDevice {
         texture: TextureHandle,
         buffer: BufferHandle,
     ) -> Result<()> {
+        self.flush_queued_writes()?;
         let (image, extent, resting) = {
             let textures = self.textures.lock().unwrap();
             let tex = textures.get(texture).ok_or_else(|| {
