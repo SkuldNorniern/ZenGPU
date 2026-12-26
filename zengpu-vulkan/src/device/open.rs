@@ -274,6 +274,10 @@ impl VulkanDevice {
             })
             .collect();
 
+        let robust = needs_graphics
+            && supported_features.robust_buffer_access == vk::TRUE
+            && robust_after_bind(&shared.instance, physical);
+
         let mut dynamic_rendering_feat = vk::PhysicalDeviceDynamicRenderingFeatures {
             dynamic_rendering: vk::TRUE,
             ..Default::default()
@@ -317,6 +321,8 @@ impl VulkanDevice {
         };
         let mut features2 = vk::PhysicalDeviceFeatures2 {
             features: vk::PhysicalDeviceFeatures {
+                // a bad index then reads zero, without it the whole device is lost
+                robust_buffer_access: on(robust),
                 shader_sampled_image_array_dynamic_indexing: vk::TRUE,
                 shader_storage_image_array_dynamic_indexing: on(storage_images),
                 shader_storage_image_read_without_format: on(storage_images),
@@ -748,6 +754,15 @@ pub(crate) fn queue_family(
             })
             .map(|(i, _)| i as u32)
     }
+}
+
+/// Descriptors here are written after they are bound, some devices can not check those.
+fn robust_after_bind(instance: &ash::Instance, physical: vk::PhysicalDevice) -> bool {
+    let mut descriptor = vk::PhysicalDeviceDescriptorIndexingProperties::default();
+    let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut descriptor);
+    // SAFETY: a live instance and one of its devices, both structs outlive the call
+    unsafe { instance.get_physical_device_properties2(physical, &mut properties) };
+    descriptor.robust_buffer_access_update_after_bind == vk::TRUE
 }
 
 pub(crate) fn physical_device_limits(
