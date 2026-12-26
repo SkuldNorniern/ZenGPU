@@ -434,8 +434,13 @@ impl VulkanDevice {
             fault_feat.p_next = features2.p_next;
             features2.p_next = &mut fault_feat as *mut _ as *mut c_void;
         }
-        let checkpoints_supported =
-            needs_graphics && supports_extension(nv::device_diagnostic_checkpoints::NAME);
+        let marker_supported = needs_graphics && supports_extension(amd::buffer_marker::NAME);
+        if marker_supported {
+            extensions.push(amd::buffer_marker::NAME.as_ptr());
+        }
+        let checkpoints_supported = !marker_supported
+            && needs_graphics
+            && supports_extension(nv::device_diagnostic_checkpoints::NAME);
         if checkpoints_supported {
             extensions.push(nv::device_diagnostic_checkpoints::NAME.as_ptr());
         }
@@ -503,6 +508,11 @@ impl VulkanDevice {
             .debug_utils_enabled()
             .then(|| ext::debug_utils::Device::new(&shared.instance, &device));
         let mut marks = loss::Marks::default();
+        if marker_supported {
+            let marker = amd::buffer_marker::Device::new(&shared.instance, &device);
+            // SAFETY: the extension is on, the memory is this device's
+            marks.written = unsafe { loss::Written::new(marker, &device, &memory_properties) };
+        }
         marks.checkpoints = checkpoints_supported
             .then(|| nv::device_diagnostic_checkpoints::Device::new(&shared.instance, &device));
         marks.fault =

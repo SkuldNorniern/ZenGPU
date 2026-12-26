@@ -16,7 +16,7 @@ use std::{
     time::Duration,
 };
 
-use ash::{Device, ext, khr, nv, vk};
+use ash::{Device, amd, ext, khr, nv, vk};
 use zengpu_hal::{
     Bindings, BufferDesc, BufferHandle, BufferUsage, CompareFn, ComputeOp, ComputePipelineDesc,
     DeviceLimits, DeviceRequest, DispatchOp, Features, FilterMode, Format, GpuDevice, GpuError,
@@ -271,6 +271,7 @@ impl Drop for VulkanDeviceInner {
         unsafe {
             let _ = self.device.device_wait_idle();
             self.device.destroy_fence(self.probe, None);
+            self.marks.free(&self.device);
             let _lifecycle = lifecycle();
             self.device.destroy_device(None);
         }
@@ -2889,6 +2890,23 @@ mod tests {
         dev.destroy_buffer(input);
         dev.destroy_pipeline(pipeline);
         dev.destroy_shader(shader);
+    }
+
+    #[test]
+    fn the_gpu_writes_the_marks_it_reached() {
+        let Some(dev) = try_graphics_device() else {
+            return;
+        };
+        let device = vulkan(&dev);
+        let marks = &device.inner.marks;
+        let Some(written) = &marks.written else {
+            return;
+        };
+        let mut list = device.create_command_list().unwrap();
+        list.insert_debug_label("sky");
+        list.insert_debug_label("water");
+        device.submit_and_wait(list).unwrap();
+        assert_eq!(written.reached().map(|at| marks.label(at)), ["water"; 2]);
     }
 
     /// A stale handle fails the submit and what follows it records nothing.
