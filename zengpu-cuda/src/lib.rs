@@ -12,6 +12,7 @@ use std::any::Any;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, OsStr, c_char, c_void};
 use std::fs::OpenOptions;
+use std::hint;
 use std::io::Write;
 use std::mem::{take, zeroed};
 use std::path::{Path, PathBuf};
@@ -635,6 +636,7 @@ impl CudaAdapter {
                 sm,
                 mem_pool,
                 events: Arc::new(EventPool(Mutex::new(Vec::new()))),
+                wait: self.wait,
                 pinned: Arc::new(PinnedPool(Mutex::new(Vec::new()))),
                 graphs: Mutex::new(GraphCache::default()),
                 images: Mutex::new(HashMap::new()),
@@ -1382,6 +1384,8 @@ struct CudaShared {
     mem_pool: sys::CUmemoryPool,
     /// Timing-disabled events recycled between submissions.
     events: Arc<EventPool>,
+    /// How submission waits give up the host thread.
+    wait: WaitPolicy,
     pinned: Arc<PinnedPool>,
     graphs: Mutex<GraphCache>,
     /// Device images compiled by this process, keyed by [`cache_key`]. One source compiles once per
@@ -1936,17 +1940,35 @@ impl GpuSubmission for CudaSubmission {
     }
 
     fn wait(&self, timeout: Duration) -> Result<()> {
-        let deadline = Instant::now().checked_add(timeout);
+        if self.query()? == SubmissionStatus::Complete {
+            return Ok(());
+        }
+        if timeout == Duration::ZERO {
+            return Err(GpuError::Timeout);
+        }
+        let start = Instant::now();
+        let deadline = start.checked_add(timeout);
+        // `Block` polls like `Yield` for short work, then naps longer each time, up to a cap
+        // that bounds the late wake. `cuEventSynchronize` spins too on WSL.
+        let mut nap = Duration::from_micros(20);
         loop {
+            match self.shared.wait {
+                WaitPolicy::Spin => hint::spin_loop(),
+                WaitPolicy::Yield => yield_now(),
+                _ if start.elapsed() < Duration::from_micros(100) => yield_now(),
+                _ => {
+                    let left =
+                        deadline.map_or(nap, |d| d.saturating_duration_since(Instant::now()));
+                    thread::sleep(nap.min(left));
+                    nap = (nap * 2).min(Duration::from_micros(250));
+                }
+            }
             if self.query()? == SubmissionStatus::Complete {
                 return Ok(());
             }
-            if timeout == Duration::ZERO
-                || deadline.is_some_and(|deadline| Instant::now() >= deadline)
-            {
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                 return Err(GpuError::Timeout);
             }
-            yield_now();
         }
     }
 }
