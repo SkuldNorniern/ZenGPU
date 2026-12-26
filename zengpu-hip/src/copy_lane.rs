@@ -1,4 +1,4 @@
-//! Copies on a stream of their own, beside compute. A cross-device copy is ordered against both
+//! Copies on the side stream, beside compute. A cross-device copy is ordered against both
 //! devices' queued work by buffer hazards: it follows writes to the source and the destination,
 //! and later writes to either follow it. Tickets let compute wait for it on the GPU.
 //!
@@ -37,7 +37,7 @@ impl HipCore {
         for event in events {
             unsafe {
                 self.check(
-                    hipStreamWaitEvent(self.copy, event.raw, 0),
+                    hipStreamWaitEvent(self.side, event.raw, 0),
                     "hipStreamWaitEvent",
                 )?
             };
@@ -108,7 +108,7 @@ impl HipDevice {
                             src_buf.ptr.cast::<u8>().add(src_at).cast(),
                             src_ordinal,
                             bytes,
-                            core.copy,
+                            core.side,
                         ),
                         "hipMemcpyPeerAsync",
                     )
@@ -137,13 +137,13 @@ impl HipDevice {
                                 (src_buf.ptr as *const u8).add(src_at + start).cast(),
                                 len,
                                 src_buf.copy_kind(HIP_MEMCPY_D2H),
-                                core.copy,
+                                core.side,
                             ),
                             "hipMemcpyAsync peer D→H",
                         )?;
                     }
                     let event = core.events.take(core)?;
-                    unsafe { core.check(hipEventRecord(event.raw, core.copy), "hipEventRecord")? };
+                    unsafe { core.check(hipEventRecord(event.raw, core.side), "hipEventRecord")? };
                     reads.push(event);
                 }
                 Ok(())
@@ -160,7 +160,7 @@ impl HipDevice {
                                 host.add(start).cast(),
                                 len,
                                 dst_buf.copy_kind(HIP_MEMCPY_H2D),
-                                core.copy,
+                                core.side,
                             ),
                             "hipMemcpyAsync peer H→D",
                         )?;

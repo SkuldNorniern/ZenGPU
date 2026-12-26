@@ -753,11 +753,8 @@ struct HipCore {
     stream: HipStream,
     /// Host-to-device writes, overlapping kernels.
     upload: HipStream,
-    download: HipStream,
-    /// Async compute queue, running beside `stream`.
-    async_stream: HipStream,
-    /// Buffer and peer copies, running beside `stream`.
-    copy: HipStream,
+    /// Async compute, copies and downloads, running beside `stream`.
+    side: HipStream,
     timestamps: Mutex<SlotMap<marker::QueryPool, TimestampPool>>,
     tickets: Mutex<TicketTable>,
     ticket_issue: Mutex<()>,
@@ -1156,9 +1153,7 @@ impl HipCore {
         match lane {
             Lane::Compute => self.stream,
             Lane::Upload => self.upload,
-            Lane::Download => self.download,
-            Lane::Async => self.async_stream,
-            Lane::Copy => self.copy,
+            Lane::Download | Lane::Async | Lane::Copy => self.side,
         }
     }
 
@@ -1286,9 +1281,7 @@ impl Drop for HipCore {
             hipSetDevice(self.info.ordinal);
             hipStreamSynchronize(self.stream);
             hipStreamSynchronize(self.upload);
-            hipStreamSynchronize(self.download);
-            hipStreamSynchronize(self.async_stream);
-            hipStreamSynchronize(self.copy);
+            hipStreamSynchronize(self.side);
         }
         let buffers: Vec<HipBuffer> = self
             .buffers
@@ -1330,9 +1323,7 @@ impl Drop for HipCore {
             }
             hipStreamDestroy(self.stream);
             hipStreamDestroy(self.upload);
-            hipStreamDestroy(self.download);
-            hipStreamDestroy(self.async_stream);
-            hipStreamDestroy(self.copy);
+            hipStreamDestroy(self.side);
         }
         if let Ok(staging) = self.peer_staging.get_mut() {
             staging.take();
@@ -1692,9 +1683,11 @@ impl GpuAdapter for HipAdapter {
         if unsafe { hipDeviceGetStreamPriorityRange(&mut least, &mut greatest) } != HIP_SUCCESS {
             greatest = 0;
         }
-        let mut streams: [HipStream; 5] = [ptr::null_mut(); 5];
+        // gfx12 has four user queue slots on two pipes, filled in creation order, one by HIP's
+        // own queue. This count and order keep compute and side on different pipes.
+        let mut streams: [HipStream; 3] = [ptr::null_mut(); 3];
         for i in 0..streams.len() {
-            let priority = if i == 0 { greatest } else { 0 };
+            let priority = if i == 1 { greatest } else { 0 };
             let rc = unsafe {
                 hipStreamCreateWithPriority(&mut streams[i], HIP_STREAM_NON_BLOCKING, priority)
             };
@@ -1705,8 +1698,8 @@ impl GpuAdapter for HipAdapter {
                 return Err(e);
             }
         }
-        let [stream, upload, download, async_stream, copy] = streams;
-        for &copy in &[upload, download, async_stream, copy] {
+        let [upload, stream, side] = streams;
+        for &copy in &[upload, side] {
             let mut event: HipEvent = ptr::null_mut();
             unsafe {
                 if hipEventCreateWithFlags(&mut event, HIP_EVENT_DISABLE_TIMING) == HIP_SUCCESS {
@@ -1723,9 +1716,7 @@ impl GpuAdapter for HipAdapter {
                 queue: Mutex::new(()),
                 stream,
                 upload,
-                download,
-                async_stream,
-                copy,
+                side,
                 timestamps: Mutex::new(SlotMap::new()),
                 tickets: Mutex::new(TicketTable::default()),
                 ticket_issue: Mutex::new(()),
@@ -2715,7 +2706,7 @@ impl GpuDevice for HipDevice {
                         (buf.ptr as *const u8).add(offset) as *const c_void,
                         len,
                         buf.copy_kind(HIP_MEMCPY_D2H),
-                        core.download,
+                        core.side,
                     ),
                     "hipMemcpyAsync D→H",
                 )
