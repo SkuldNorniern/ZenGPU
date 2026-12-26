@@ -16,7 +16,7 @@ use std::{
     time::Duration,
 };
 
-use ash::{Device, ext, khr, vk};
+use ash::{Device, ext, khr, nv, vk};
 use zengpu_hal::{
     Bindings, BufferDesc, BufferHandle, BufferUsage, CompareFn, ComputeOp, ComputePipelineDesc,
     DeviceLimits, DeviceRequest, DispatchOp, Features, FilterMode, Format, GpuDevice, GpuError,
@@ -36,6 +36,7 @@ pub(crate) mod format;
 mod graphics;
 mod hal_impl;
 mod image_memory;
+mod loss;
 mod open;
 mod readback;
 mod resources;
@@ -164,6 +165,7 @@ pub(crate) struct VulkanDeviceInner {
     pub dynamic_rendering: khr::dynamic_rendering::Device,
     /// `VK_EXT_debug_utils` commands, if the instance enabled it.
     pub debug_utils: Option<ext::debug_utils::Device>,
+    pub(crate) marks: loss::Marks,
     /// `VK_KHR_draw_indirect_count` commands, when the driver has it and graphics is on.
     pub draw_indirect_count: Option<khr::draw_indirect_count::Device>,
 }
@@ -252,6 +254,15 @@ impl VulkanDeviceInner {
             self.lost.store(true, Ordering::Release);
         }
         lost
+    }
+
+    pub(crate) fn loss_report(&self) -> Option<String> {
+        if !self.is_lost() {
+            return None;
+        }
+        let _queue = self.queue_lock.lock().unwrap();
+        // SAFETY: the device is lost and the queue is held
+        Some(unsafe { self.marks.report(self.queue) })
     }
 }
 

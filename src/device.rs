@@ -110,6 +110,11 @@ impl Device {
         self.inner.limits()
     }
 
+    /// What is known of why the device was lost, see [`GpuDevice::loss_report`].
+    pub fn loss_report(&self) -> Option<String> {
+        self.inner.loss_report()
+    }
+
     /// Whether the device is lost; see [`GpuDevice::is_lost`] for how to recover.
     pub fn is_lost(&self) -> bool {
         self.inner.is_lost()
@@ -763,6 +768,10 @@ impl GpuDevice for Device {
 
     fn is_lost(&self) -> bool {
         self.inner.is_lost()
+    }
+
+    fn loss_report(&self) -> Option<String> {
+        self.inner.loss_report()
     }
 
     fn device_ordinal(&self) -> Option<u32> {

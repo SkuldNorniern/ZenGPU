@@ -594,6 +594,12 @@ pub trait GpuDevice: Send + Sync {
         false
     }
 
+    /// What is known of why the device was lost, a line each: the last debug labels the gpu
+    /// reached and the driver's own words, as far as it has them. `None` while it is not lost.
+    fn loss_report(&self) -> Option<String> {
+        None
+    }
+
     /// The default returns `UnsupportedFeatures`, since there is no compute.
     fn create_shader(&self, desc: ShaderDesc<'_>) -> Result<ShaderHandle> {
         let _ = desc;

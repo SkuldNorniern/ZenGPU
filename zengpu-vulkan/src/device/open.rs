@@ -417,6 +417,29 @@ impl VulkanDevice {
             features2.p_next = &mut vp9_feat as *mut _ as *mut c_void;
         }
 
+        let mut supported_fault = vk::PhysicalDeviceFaultFeaturesEXT::default();
+        let fault_extension = supports_extension(ext::device_fault::NAME);
+        if fault_extension {
+            let mut asked = vk::PhysicalDeviceFeatures2::default().push_next(&mut supported_fault);
+            unsafe {
+                shared
+                    .instance
+                    .get_physical_device_features2(physical, &mut asked);
+            }
+        }
+        let fault_supported = supported_fault.device_fault == vk::TRUE;
+        let mut fault_feat = vk::PhysicalDeviceFaultFeaturesEXT::default().device_fault(true);
+        if fault_supported {
+            extensions.push(ext::device_fault::NAME.as_ptr());
+            fault_feat.p_next = features2.p_next;
+            features2.p_next = &mut fault_feat as *mut _ as *mut c_void;
+        }
+        let checkpoints_supported =
+            needs_graphics && supports_extension(nv::device_diagnostic_checkpoints::NAME);
+        if checkpoints_supported {
+            extensions.push(nv::device_diagnostic_checkpoints::NAME.as_ptr());
+        }
+
         let device_create_info = vk::DeviceCreateInfo {
             p_next: &features2 as *const _ as *const c_void,
             queue_create_info_count: queue_infos.len() as u32,
@@ -479,6 +502,11 @@ impl VulkanDevice {
         let debug_utils = shared
             .debug_utils_enabled()
             .then(|| ext::debug_utils::Device::new(&shared.instance, &device));
+        let mut marks = loss::Marks::default();
+        marks.checkpoints = checkpoints_supported
+            .then(|| nv::device_diagnostic_checkpoints::Device::new(&shared.instance, &device));
+        marks.fault =
+            fault_supported.then(|| ext::device_fault::Device::new(&shared.instance, &device));
         let probe = unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) }
             .map_err(|e| map_vk_err("vkCreateFence", e))?;
         let depth24_stencil8 = pick_depth24_stencil8(&shared.instance, physical);
@@ -520,6 +548,7 @@ impl VulkanDevice {
             dynamic_rendering,
             draw_indirect_count,
             debug_utils,
+            marks,
         });
 
         let bindless = create_bindless(

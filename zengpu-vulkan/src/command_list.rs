@@ -1039,6 +1039,7 @@ impl VulkanCommandList {
 
 impl RenderCommands for VulkanCommandList {
     fn push_debug_group(&mut self, label: &str) {
+        self.inner.marks.mark(self.cmd, label);
         let Some(debug_utils) = &self.inner.debug_utils else {
             return;
         };
@@ -1060,6 +1061,7 @@ impl RenderCommands for VulkanCommandList {
     }
 
     fn insert_debug_label(&mut self, label: &str) {
+        self.inner.marks.mark(self.cmd, label);
         let Some(debug_utils) = &self.inner.debug_utils else {
             return;
         };

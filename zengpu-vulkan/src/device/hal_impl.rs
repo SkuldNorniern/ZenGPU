@@ -175,6 +175,10 @@ impl GpuDevice for VulkanDevice {
         self.inner.is_lost()
     }
 
+    fn loss_report(&self) -> Option<String> {
+        self.inner.loss_report()
+    }
+
     fn video_decode_caps(&self, codec: VideoCodec) -> Option<VideoDecodeCaps> {
         self.video_decode_caps_impl(codec)
     }
