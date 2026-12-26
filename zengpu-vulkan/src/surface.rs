@@ -466,6 +466,81 @@ mod tests {
 
     #[test]
     #[ignore = "requires a Windows desktop and Vulkan presentation device"]
+    fn a_lost_surface_is_made_again() {
+        let _guard = crate::test_gpu_lock();
+        let instance = VulkanInstance::new_with_surface().expect("Vulkan instance");
+        let adapter = instance.request_graphics_adapter().expect("adapter");
+        let device = adapter
+            .open_graphics(DeviceRequest::default())
+            .expect("device");
+        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        let none = ptr::null_mut();
+        let window = Window(unsafe {
+            CreateWindowExW(
+                0,
+                class.as_ptr(),
+                class.as_ptr(),
+                0,
+                0,
+                0,
+                64,
+                64,
+                none,
+                none,
+                none,
+                none,
+            )
+        });
+        let handles = WindowHandles::from_raw(
+            WindowHandle::Win32(Win32WindowHandle {
+                hwnd: NonZeroIsize::new(window.0 as isize).expect("window"),
+                hinstance: None,
+            }),
+            DisplayHandle::Windows,
+        );
+        let config = SurfaceConfig {
+            width: 64,
+            height: 64,
+            format: zengpu_hal::Format::Bgra8Unorm,
+            present_mode: zengpu_hal::PresentMode::Fifo,
+        };
+        let surface = device.create_surface(&handles, config).expect("surface");
+        let draw = || {
+            let frame = (0..10)
+                .find_map(|_| match surface.acquire().expect("acquire") {
+                    Acquire::Frame(frame) => Some(frame),
+                    Acquire::Skip => None,
+                })
+                .expect("drawable surface");
+            let mut list = device.create_command_list().expect("command list");
+            list.begin_render_pass(&RenderPassDesc {
+                color: &[ColorAttachment {
+                    target: frame.target(),
+                    load: LoadOp::Clear([0.0, 0.0, 0.0, 1.0]),
+                    store: true,
+                    sample_after: false,
+                }],
+                depth: None,
+            });
+            list.end_render_pass();
+            surface.present(frame, list).expect("present");
+        };
+        (0..4).for_each(|_| draw());
+        surface.swapchain.lose_surface();
+        (0..4).for_each(|_| draw());
+        surface.swapchain.lose_surface();
+        surface.configure(config).expect("configure");
+        draw();
+        surface.swapchain.lose_surface();
+        drop(window);
+        assert!(matches!(
+            surface.acquire(),
+            Err(GpuError::Surface(SurfaceError::Lost))
+        ));
+    }
+
+    #[test]
+    #[ignore = "requires a Windows desktop and Vulkan presentation device"]
     fn stale_frame_token_is_rejected() {
         let _guard = crate::test_gpu_lock();
         let instance = VulkanInstance::new_with_surface().expect("Vulkan instance");

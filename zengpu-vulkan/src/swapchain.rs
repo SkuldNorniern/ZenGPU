@@ -28,6 +28,8 @@ const FRAME_WAIT_NS: u64 = 500_000_000;
 
 /// Per-image state, rebuilt on resize or surface loss.
 struct SwapchainResources {
+    /// Null while it is lost, and the swapchain with it.
+    surface: vk::SurfaceKHR,
     swapchain: vk::SwapchainKHR,
     images: Vec<vk::Image>,
     image_views: Vec<vk::ImageView>,
@@ -62,7 +64,8 @@ pub struct Swapchain {
     lifetime: Arc<Mutex<VulkanLifetimeState>>,
     surface_loader: khr::surface::Instance,
     swapchain_loader: khr::swapchain::Device,
-    surface: vk::SurfaceKHR,
+    /// Makes the surface again when it is lost.
+    handles: zengpu_hal::WindowHandles,
     cmd_pool: vk::CommandPool,
     cmd_buffers: Vec<vk::CommandBuffer>,
     image_available: Vec<vk::Semaphore>,
@@ -181,13 +184,14 @@ impl Swapchain {
             lifetime: device.lifetime(),
             surface_loader,
             swapchain_loader,
-            surface,
+            handles: *handles,
             cmd_pool,
             cmd_buffers,
             image_available,
             in_flight,
             frames_in_flight,
             resources: Mutex::new(SwapchainResources {
+                surface,
                 swapchain,
                 images,
                 image_views,
@@ -268,6 +272,12 @@ impl Swapchain {
         if res.extent.width == 0 || res.extent.height == 0 {
             return Ok(BeginFrame::Skip);
         }
+        if res.swapchain == vk::SwapchainKHR::null() {
+            // the surface was lost and could not be had again the last time
+            let (w, h) = (res.extent.width, res.extent.height);
+            self.recreate(&mut res, w, h)?;
+            return Ok(BeginFrame::Recreated);
+        }
 
         let index = match unsafe {
             self.swapchain_loader.acquire_next_image(
@@ -278,7 +288,7 @@ impl Swapchain {
             )
         } {
             Ok((index, _suboptimal)) => index,
-            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+            Err(vk::Result::ERROR_OUT_OF_DATE_KHR | vk::Result::ERROR_SURFACE_LOST_KHR) => {
                 let (w, h) = (res.extent.width, res.extent.height);
                 self.recreate(&mut res, w, h)?;
                 return Ok(BeginFrame::Recreated);
@@ -365,7 +375,7 @@ impl Swapchain {
         };
         let recreated = match present_result {
             Ok(_suboptimal) => false,
-            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+            Err(vk::Result::ERROR_OUT_OF_DATE_KHR | vk::Result::ERROR_SURFACE_LOST_KHR) => {
                 let (w, h) = (res.extent.width, res.extent.height);
                 self.recreate(&mut res, w, h)?;
                 true
@@ -388,14 +398,23 @@ impl Swapchain {
     pub fn configure(&self, config: zengpu_hal::SurfaceConfig) -> Result<()> {
         let physical = self.inner.physical;
         let wanted = hal_format_to_vk(config.format);
-        let format = pick_format(&self.surface_loader, physical, self.surface, wanted)?;
-        let present_mode = pick_present_mode(
-            &self.surface_loader,
-            physical,
-            self.surface,
-            config.present_mode,
-        )?;
+        let pick = |surface| {
+            let loader = &self.surface_loader;
+            let format = pick_format(loader, physical, surface, wanted)?;
+            let mode = pick_present_mode(loader, physical, surface, config.present_mode)?;
+            Ok((format, mode))
+        };
         let mut res = self.resources.lock().unwrap();
+        if res.surface == vk::SurfaceKHR::null() {
+            self.recreate(&mut res, config.width, config.height)?;
+        }
+        let (format, present_mode) = match pick(res.surface) {
+            Err(GpuError::Surface(SurfaceError::Lost)) => {
+                self.recreate(&mut res, config.width, config.height)?;
+                pick(res.surface)?
+            }
+            picked => picked?,
+        };
         let before = (res.format, res.present_mode);
         (res.format, res.present_mode) = (format, present_mode);
         let made = self.recreate(&mut res, config.width, config.height);
@@ -419,8 +438,49 @@ impl Swapchain {
         Ok(())
     }
 
-    /// Recreate the swapchain and views in place, keeping surface, format and present mode.
+    /// Recreate the swapchain and views in place, keeping format and present mode. The surface is
+    /// kept too unless it is lost.
     fn recreate(&self, res: &mut SwapchainResources, width: u32, height: u32) -> Result<()> {
+        let made = if res.surface == vk::SurfaceKHR::null() {
+            Err(SurfaceError::Lost.into())
+        } else {
+            self.rebuild(res, width, height)
+        };
+        if !matches!(made, Err(GpuError::Surface(SurfaceError::Lost))) {
+            return made;
+        }
+        self.drop_surface(res);
+        res.surface = create_platform_surface(&self.inner.shared, &self.handles)
+            .map_err(|_| SurfaceError::Lost)?;
+        let made = self.rebuild(res, width, height);
+        if made.is_err() {
+            self.drop_surface(res);
+        }
+        made
+    }
+
+    /// A window has one surface at a time, so the old one goes first.
+    fn drop_surface(&self, res: &mut SwapchainResources) {
+        let _queue = self.inner.queue_lock.lock().unwrap();
+        unsafe {
+            let _ = self.inner.device.device_wait_idle();
+            for view in res.image_views.drain(..) {
+                self.inner.device.destroy_image_view(view, None);
+            }
+            self.swapchain_loader.destroy_swapchain(res.swapchain, None);
+            self.surface_loader.destroy_surface(res.surface, None);
+        }
+        res.images.clear();
+        res.swapchain = vk::SwapchainKHR::null();
+        res.surface = vk::SurfaceKHR::null();
+    }
+
+    #[cfg(all(test, target_os = "windows"))]
+    pub(crate) fn lose_surface(&self) {
+        self.drop_surface(&mut self.resources.lock().unwrap());
+    }
+
+    fn rebuild(&self, res: &mut SwapchainResources, width: u32, height: u32) -> Result<()> {
         let _queue = self.inner.queue_lock.lock().unwrap();
         unsafe {
             let _ = self.inner.device.device_wait_idle();
@@ -430,7 +490,7 @@ impl Swapchain {
             &self.surface_loader,
             &self.swapchain_loader,
             self.inner.physical,
-            self.surface,
+            res.surface,
             res.format,
             res.present_mode,
             width,
@@ -489,6 +549,7 @@ impl Drop for Swapchain {
                 dev.destroy_semaphore(sem, None);
             }
             self.swapchain_loader.destroy_swapchain(res.swapchain, None);
+            self.surface_loader.destroy_surface(res.surface, None);
             drop(res);
 
             dev.free_command_buffers(self.cmd_pool, &self.cmd_buffers);
@@ -497,7 +558,6 @@ impl Drop for Swapchain {
                 dev.destroy_semaphore(self.image_available[i], None);
                 dev.destroy_fence(self.in_flight[i], None);
             }
-            self.surface_loader.destroy_surface(self.surface, None);
         }
     }
 }
@@ -662,6 +722,14 @@ pub(crate) fn map_surface_err(e: vk::Result) -> GpuError {
     }
 }
 
+/// A lost surface told apart, all else as [`map_vk_err`].
+fn surface_op_err(op: &str, e: vk::Result) -> GpuError {
+    match e {
+        vk::Result::ERROR_SURFACE_LOST_KHR => SurfaceError::Lost.into(),
+        e => map_vk_err(op, e),
+    }
+}
+
 pub(crate) fn map_vk_err(op: &str, e: vk::Result) -> GpuError {
     match e {
         vk::Result::ERROR_DEVICE_LOST => GpuError::DeviceLost,
@@ -684,7 +752,7 @@ fn pick_format(
     let formats = unsafe {
         surface_loader
             .get_physical_device_surface_formats(physical, surface)
-            .map_err(|e| GpuError::Backend(format!("surface formats: {e}")))?
+            .map_err(|e| surface_op_err("surface formats", e))?
     };
     choose_format(&formats, wanted)
         .ok_or_else(|| GpuError::Backend("no usable surface formats".to_string()))
@@ -713,7 +781,7 @@ fn pick_present_mode(
     let modes = unsafe {
         surface_loader
             .get_physical_device_surface_present_modes(physical, surface)
-            .map_err(|e| GpuError::Backend(format!("surface present modes: {e}")))?
+            .map_err(|e| surface_op_err("surface present modes", e))?
     };
     let desired = match requested {
         PresentMode::Mailbox => vk::PresentModeKHR::MAILBOX,
@@ -742,12 +810,12 @@ fn create_swapchain(
     let caps = unsafe {
         surface_loader
             .get_physical_device_surface_capabilities(physical, surface)
-            .map_err(|e| GpuError::Backend(format!("surface capabilities: {e}")))?
+            .map_err(|e| surface_op_err("surface capabilities", e))?
     };
     let color_space = unsafe {
         surface_loader
             .get_physical_device_surface_formats(physical, surface)
-            .map_err(|e| GpuError::Backend(format!("surface formats: {e}")))?
+            .map_err(|e| surface_op_err("surface formats", e))?
     }
     .iter()
     .find(|f| f.format == format)
@@ -821,7 +889,7 @@ fn create_swapchain(
     let swapchain = unsafe {
         swapchain_loader
             .create_swapchain(&create_info, None)
-            .map_err(|e| GpuError::Backend(format!("vkCreateSwapchainKHR: {e}")))?
+            .map_err(|e| surface_op_err("vkCreateSwapchainKHR", e))?
     };
     let images = unsafe {
         swapchain_loader
