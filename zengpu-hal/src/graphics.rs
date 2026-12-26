@@ -177,10 +177,11 @@ pub trait RenderCommands {
     /// Indices start `offset` bytes into `buffer`, `format` wide each.
     fn set_index_buffer(&mut self, buffer: BufferHandle, offset: u64, format: IndexFormat);
 
+    /// An empty or reversed range draws nothing.
     fn draw(&mut self, vertices: Range<u32>, instances: Range<u32>);
 
     /// `base_vertex` is added to every index before the vertex is read, so many meshes can
-    /// share one vertex and one index buffer.
+    /// share one vertex and one index buffer. An empty or reversed range draws nothing.
     fn draw_indexed(&mut self, indices: Range<u32>, base_vertex: i32, instances: Range<u32>);
 
     /// Layout of `VkDrawIndirectCommand`: four `u32`s, [vertex_count, instance_count, first_vertex,

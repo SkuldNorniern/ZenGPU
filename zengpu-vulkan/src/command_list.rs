@@ -1450,7 +1450,7 @@ impl RenderCommands for VulkanCommandList {
     }
 
     fn draw(&mut self, vertices: Range<u32>, instances: Range<u32>) {
-        if !self.can_draw() {
+        if !self.can_draw() || vertices.is_empty() || instances.is_empty() {
             return;
         }
         unsafe {
@@ -1465,7 +1465,7 @@ impl RenderCommands for VulkanCommandList {
     }
 
     fn draw_indexed(&mut self, indices: Range<u32>, base_vertex: i32, instances: Range<u32>) {
-        if !self.can_draw() {
+        if !self.can_draw() || indices.is_empty() || instances.is_empty() {
             return;
         }
         unsafe {

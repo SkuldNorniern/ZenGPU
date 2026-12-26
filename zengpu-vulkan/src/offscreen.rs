@@ -206,6 +206,17 @@ mod zsl_parity_tests {
         p: PipelineHandle,
         bindings: Bindings<'_>,
     ) -> Vec<[u8; 4]> {
+        draw_ranges(dev, target, p, bindings, 0..6, 0..1)
+    }
+
+    fn draw_ranges(
+        dev: &VulkanDevice,
+        target: &OffscreenTarget,
+        p: PipelineHandle,
+        bindings: Bindings<'_>,
+        vertices: Range<u32>,
+        instances: Range<u32>,
+    ) -> Vec<[u8; 4]> {
         let (w, h) = target.extent();
         let mut cmd = dev.create_command_list().expect("list");
         cmd.begin_render_pass(&RenderPassDesc {
@@ -230,7 +241,7 @@ mod zsl_parity_tests {
             scissor: None,
         });
         cmd.bind(bindings);
-        cmd.draw(0..6, 0..1);
+        cmd.draw(vertices, instances);
         cmd.end_render_pass();
         dev.submit_and_wait(cmd).expect("submit");
         let len = u64::from(w * h * 4);
@@ -329,6 +340,25 @@ mod zsl_parity_tests {
     const RED_FS: ZslShader = zsl!(
         fragment fs() -> f32x4 { f32x4(1.0, 0.0, 0.0, 1.0) }
     );
+
+    #[test]
+    fn reversed_draw_ranges_draw_nothing() {
+        let _guard = crate::test_gpu_lock();
+        const FULL: ZslShader = zsl!(
+            vertex vs(vi: vertex_index) -> f32x4 {
+                let corner = f32x2(f32((26 >> vi) & 1), f32((52 >> vi) & 1))
+                f32x4(corner * 2.0 - 1.0, 0.0, 1.0)
+            }
+        );
+        let Some(dev) = open() else { return };
+        let target = OffscreenTarget::new(&dev, Format::Rgba8Unorm, 4, 4).expect("target");
+        let p = pipeline(&dev, &FULL, &RED_FS);
+        let (lo, hi) = (0, 6);
+        for (vertices, instances) in [(hi..lo, 0..1), (lo..hi, hi..lo)] {
+            let px = draw_ranges(&dev, &target, p, Bindings::default(), vertices, instances);
+            assert!(px.iter().all(|p| *p == [0, 0, 0, 255]), "{px:?}");
+        }
+    }
 
     #[test]
     fn clip_space_y_points_down() {
