@@ -64,4 +64,4 @@ pub use types::{
     BackendPreference, BufferUsage, DType, Features, Format, IndexFormat, MemoryUsage,
     PowerPreference, PresentMode, Rect, TextureUsage, Viewport, WaitPolicy,
 };
-pub use video::{VideoCodec, VideoDecodeCaps, VideoInfo, VideoMatrix, VideoPlanes};
+pub use video::{VideoCodec, VideoDecodeCaps, VideoInfo, VideoMatrix, VideoPlanes, VideoTransfer};

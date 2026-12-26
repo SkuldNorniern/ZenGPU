@@ -142,5 +142,5 @@ fn format(sets: &ParameterSets, active: u8) -> Result<Format> {
             made,
         )
     });
-    Format::new("H.264", description, sps.info().full_range)
+    Format::new("H.264", description, sps.info())
 }

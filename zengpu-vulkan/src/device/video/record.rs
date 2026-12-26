@@ -200,9 +200,10 @@ impl VulkanDevice {
                 extent,
             })
         };
+        let [luma, chroma] = info.plane_formats();
         Ok([
-            target(planes.luma, Format::R8Unorm, (info.width, info.height))?,
-            target(planes.chroma, Format::Rg8Unorm, info.chroma_size())?,
+            target(planes.luma, luma, (info.width, info.height))?,
+            target(planes.chroma, chroma, info.chroma_size())?,
         ])
     }
 

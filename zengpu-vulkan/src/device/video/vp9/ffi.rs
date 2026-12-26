@@ -31,7 +31,6 @@ impl Default for Features {
     }
 }
 
-/// For profile 0.
 #[repr(C)]
 pub(in super::super) struct ProfileInfo {
     s_type: vk::StructureType,
@@ -39,12 +38,17 @@ pub(in super::super) struct ProfileInfo {
     profile: u32,
 }
 
-impl Default for ProfileInfo {
-    fn default() -> Self {
+/// The number of the profile with so many bits, in 4:2:0.
+pub(super) fn number(depth: u8) -> u32 {
+    if depth > 8 { 2 } else { 0 }
+}
+
+impl ProfileInfo {
+    pub(in super::super) fn new(depth: u8) -> Self {
         Self {
             s_type: vk::StructureType::from_raw(PROFILE_INFO),
             p_next: null(),
-            profile: 0,
+            profile: number(depth),
         }
     }
 }

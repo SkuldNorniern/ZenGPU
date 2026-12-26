@@ -4,7 +4,7 @@ use std::ptr::null;
 
 use zengpu_video::vp9::{FrameHeader, Interpolation};
 
-use super::ffi::{StdColor, StdLoopFilter, StdPicture, StdSegmentation};
+use super::ffi::{StdColor, StdLoopFilter, StdPicture, StdSegmentation, number};
 
 /// The flags of a C bit field, the first one lowest.
 fn bits(flags: &[bool]) -> u32 {
@@ -25,7 +25,7 @@ impl Parts {
         Self {
             color: StdColor {
                 flags: bits(&[header.color.full_range]),
-                bit_depth: 8,
+                bit_depth: header.color.depth,
                 subsampling: [1, 1],
                 reserved: 0,
                 space: header.color.space.into(),
@@ -69,7 +69,7 @@ pub(super) fn picture(header: &FrameHeader, parts: &Parts) -> StdPicture {
             header.show,
             header.previous_motion,
         ]),
-        profile: 0,
+        profile: number(header.color.depth),
         frame_type: u32::from(!header.key),
         context: header.context,
         reset_context: header.reset_context,

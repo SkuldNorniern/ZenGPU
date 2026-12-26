@@ -274,6 +274,7 @@ pub enum Format {
     Rg8Unorm,
     R16Float,
     R16Unorm,
+    Rg16Unorm,
     R32Float,
     Depth32Float,
     Depth24PlusStencil8,
@@ -338,7 +339,8 @@ impl Format {
             | Format::Depth32Float
             | Format::Depth24PlusStencil8
             | Format::R11G11B10Float
-            | Format::Rg16Float => 4,
+            | Format::Rg16Float
+            | Format::Rg16Unorm => 4,
             Format::Rgba16Float | Format::Rgba16Unorm => 8,
             Format::Rgba32Float => 16,
             Format::Bc1RgbaUnorm | Format::Bc1RgbaUnormSrgb | Format::Bc4RUnorm => 8,
@@ -386,6 +388,7 @@ impl Format {
         Format::Rg8Unorm,
         Format::R16Float,
         Format::R16Unorm,
+        Format::Rg16Unorm,
         Format::R32Float,
         Format::Depth32Float,
         Format::Depth24PlusStencil8,
@@ -456,7 +459,7 @@ mod format_tests {
         let count = names.len();
         names.dedup();
         assert_eq!(names.len(), count);
-        assert_eq!(count, 27);
+        assert_eq!(count, 28);
     }
 }
 

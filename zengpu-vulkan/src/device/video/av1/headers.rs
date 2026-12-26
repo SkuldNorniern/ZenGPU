@@ -111,7 +111,7 @@ fn color(color: &Color) -> StdVideoAV1ColorConfig {
                 color.described,
             ]),
         },
-        BitDepth: 8,
+        BitDepth: color.depth,
         subsampling_x: 1,
         subsampling_y: 1,
         reserved1: 0,

@@ -19,9 +19,9 @@ fn extent((width, height): (u32, u32)) -> vk::Extent2D {
     vk::Extent2D { width, height }
 }
 
-fn shape(size: (u32, u32)) -> Shape {
+fn shape(size: (u32, u32), depth: u8) -> Shape {
     Shape {
-        profile: Profile::Vp9,
+        profile: Profile::Vp9 { depth },
         extent: extent(size),
         slots: SLOTS as u32,
         references: 3,
@@ -44,7 +44,7 @@ impl Decoder {
         let first = packets.first().copied().unwrap_or_default();
         let steps = Stream::default().read(first)?;
         let picture = shown(&steps).ok_or_else(no_picture)?;
-        let session = Session::new(device, lane, shape(picture.size))?;
+        let session = Session::new(device, lane, shape(picture.size, picture.color.depth))?;
         Ok(Self {
             stream: Stream::default(),
             info: picture.info(),
@@ -131,12 +131,14 @@ impl Decoder {
     ) -> Result<()> {
         let header = &frame.header;
         let size = extent(header.size);
-        let most = self.engine.session.shape.extent;
-        if size.width > most.width || size.height > most.height {
+        let shape = shape(header.size, header.color.depth);
+        let made = &self.engine.session.shape;
+        let (most, same) = (made.extent, made.profile == shape.profile);
+        if !same || size.width > most.width || size.height > most.height {
             if !header.key {
-                return Err(GpuError::Video("VP9 picture grew off a key frame".into()));
+                return Err(GpuError::Video("VP9 format change off a key frame".into()));
             }
-            let session = Session::new(device, lane, shape(header.size))?;
+            let session = Session::new(device, lane, shape)?;
             self.engine.replace(device, lane, session)?;
         } else if !self.engine.session.takes(size) {
             return Err(session::too_small(size));

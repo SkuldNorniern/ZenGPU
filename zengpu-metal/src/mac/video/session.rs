@@ -10,7 +10,7 @@ use core_foundation::boolean::CFBoolean;
 use core_foundation::dictionary::CFDictionary;
 use core_foundation::number::CFNumber;
 use core_foundation::string::{CFString, CFStringRef};
-use zengpu_hal::{GpuError, Result};
+use zengpu_hal::{GpuError, Result, VideoInfo};
 
 use super::ffi;
 
@@ -30,7 +30,8 @@ pub(super) fn create(
 /// What VideoToolbox knows of a stream before its pictures.
 pub(super) struct Format {
     description: CFType,
-    full_range: bool,
+    /// Of the images, as Apple codes it.
+    pixels: u32,
 }
 
 impl Format {
@@ -38,12 +39,17 @@ impl Format {
     pub(super) fn new(
         codec: &str,
         description: StdResult<CFType, ffi::Status>,
-        full_range: bool,
+        info: VideoInfo,
     ) -> Result<Self> {
         let refused = |status| GpuError::Video(format!("{codec} format refused ({status})"));
         Ok(Self {
             description: description.map_err(refused)?,
-            full_range,
+            pixels: match (info.depth > 8, info.full_range) {
+                (false, false) => ffi::NV12_VIDEO_RANGE,
+                (false, true) => ffi::NV12_FULL_RANGE,
+                (true, false) => ffi::P010_VIDEO_RANGE,
+                (true, true) => ffi::P010_FULL_RANGE,
+            },
         })
     }
 }
@@ -62,18 +68,13 @@ impl Drop for Session {
 
 impl Session {
     pub(super) fn new(format: Format) -> Result<Self> {
-        let pixels = if format.full_range {
-            ffi::NV12_FULL_RANGE
-        } else {
-            ffi::NV12_VIDEO_RANGE
-        };
         // SAFETY: constants of the framework.
         let key = |name: CFStringRef| unsafe { CFString::wrap_under_get_rule(name) };
         let images = unsafe {
             CFDictionary::from_CFType_pairs(&[
                 (
                     key(ffi::kCVPixelBufferPixelFormatTypeKey),
-                    CFNumber::from(pixels as i32).as_CFType(),
+                    CFNumber::from(format.pixels as i32).as_CFType(),
                 ),
                 (
                     key(ffi::kCVPixelBufferMetalCompatibilityKey),
@@ -125,7 +126,7 @@ impl Session {
                 format.description.as_CFTypeRef(),
             )
         };
-        if same == 0 || format.full_range != self.format.full_range {
+        if same == 0 || format.pixels != self.format.pixels {
             return Err(format);
         }
         self.format = format;

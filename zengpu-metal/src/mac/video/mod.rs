@@ -17,10 +17,11 @@ use metal::foreign_types::ForeignTypeRef;
 use metal::{CommandBufferRef, MTLOrigin, MTLPixelFormat, MTLSize, Texture, TextureRef};
 use objc::rc::autoreleasepool;
 use zengpu_hal::{
-    Features, Format as TextureFormat, GpuError, Result, SlotMap, Submission, TextureUsage,
-    UsageError, VideoCodec, VideoDecodeCaps, VideoDecoderHandle, VideoInfo, VideoPlanes, marker,
+    Features, GpuError, Result, SlotMap, Submission, TextureUsage, UsageError, VideoCodec,
+    VideoDecodeCaps, VideoDecoderHandle, VideoInfo, VideoPlanes, marker,
 };
 
+use super::convert::pixel_format;
 use super::device::{MetalDevice, MetalSubmission, lock, stale};
 use session::{Format, Session, create};
 
@@ -277,13 +278,10 @@ impl MetalDevice {
             }
             Ok(texture.tex.clone())
         };
+        let [luma, chroma] = info.plane_formats();
         Ok([
-            target(
-                planes.luma,
-                TextureFormat::R8Unorm,
-                (info.width, info.height),
-            )?,
-            target(planes.chroma, TextureFormat::Rg8Unorm, info.chroma_size())?,
+            target(planes.luma, luma, (info.width, info.height))?,
+            target(planes.chroma, chroma, info.chroma_size())?,
         ])
     }
 
@@ -298,9 +296,9 @@ impl MetalDevice {
         targets: [Texture; 2],
     ) -> Result<Submission> {
         let half = |(x, y): (u32, u32)| (x.div_ceil(2), y.div_ceil(2));
-        let (luma_kept, luma) = unit.texture(&image, 0, MTLPixelFormat::R8Unorm, size)?;
-        let (chroma_kept, chroma) =
-            unit.texture(&image, 1, MTLPixelFormat::RG8Unorm, half(size))?;
+        let [luma, chroma] = info.plane_formats().map(pixel_format);
+        let (luma_kept, luma) = unit.texture(&image, 0, luma, size)?;
+        let (chroma_kept, chroma) = unit.texture(&image, 1, chroma, half(size))?;
         let cmd = self.inner.command_buffer();
         let blit = cmd.new_blit_command_encoder();
         let copies = [

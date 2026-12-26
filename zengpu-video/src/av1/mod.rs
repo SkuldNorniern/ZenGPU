@@ -1,4 +1,4 @@
-//! AV1 frames and the references between them. Profile 0 with 8 bits and colours only.
+//! AV1 frames and the references between them. Profile 0 with colours only.
 
 mod bits;
 mod header;
@@ -8,7 +8,7 @@ mod sequence;
 use std::ops::Range;
 use std::sync::Arc;
 
-use zengpu_hal::{GpuError, Result, VideoInfo};
+use zengpu_hal::{GpuError, Result, VideoInfo, VideoTransfer};
 
 use bits::Bits;
 use header::{Context, Request};
@@ -39,6 +39,8 @@ impl Picture {
     pub fn info(&self) -> VideoInfo {
         let color = self.header.color;
         VideoInfo::new(self.size(), color.video_matrix(), color.full_range)
+            .with_depth(color.depth)
+            .with_transfer(VideoTransfer::from_code(color.transfer))
     }
 }
 

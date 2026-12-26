@@ -1,6 +1,6 @@
 //! A video session: the driver's decoder state and the reference pictures.
 
-use super::profile::{FORMAT, usage};
+use super::profile::usage;
 use super::*;
 
 /// An image with its own memory, viewed as an array.
@@ -108,12 +108,13 @@ impl Session {
                 shape.slots - 1
             ));
         }
+        let format = profile.format();
         let handle = with_profile(profile, |profile| {
             let info = vk::VideoSessionCreateInfoKHR::default()
                 .queue_family_index(lane.family)
                 .video_profile(profile)
-                .picture_format(FORMAT)
-                .reference_picture_format(FORMAT)
+                .picture_format(format)
+                .reference_picture_format(format)
                 .max_coded_extent(extent)
                 .max_dpb_slots(shape.slots)
                 .max_active_reference_pictures(shape.references)
@@ -225,6 +226,7 @@ impl Session {
                 .next_multiple_of(block.height.max(2)),
             depth: 1,
         };
+        let format = self.shape.profile.format();
         pictures.image = with_profile(self.shape.profile, |profile| {
             let mut profiles = vk::VideoProfileListInfoKHR {
                 profile_count: 1,
@@ -233,7 +235,7 @@ impl Session {
             };
             let info = vk::ImageCreateInfo::default()
                 .image_type(vk::ImageType::TYPE_2D)
-                .format(FORMAT)
+                .format(format)
                 .extent(extent)
                 .mip_levels(1)
                 .array_layers(pictures.layers)
@@ -256,7 +258,7 @@ impl Session {
         let info = vk::ImageViewCreateInfo::default()
             .image(pictures.image)
             .view_type(vk::ImageViewType::TYPE_2D_ARRAY)
-            .format(FORMAT)
+            .format(format)
             .subresource_range(pictures.layers(0, pictures.layers))
             .push_next(&mut view_usage);
         pictures.view = unsafe { dev.create_image_view(&info, None) }

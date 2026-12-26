@@ -13,11 +13,23 @@ const FEATURES: [(u32, bool); 4] = [(8, true), (6, true), (2, false), (0, false)
 const TILE_BLOCKS: (u32, u32) = (64, 4);
 
 /// Colours of the samples.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Color {
+    /// Bits of a sample, 8 or 10.
+    pub depth: u8,
     /// The code in the stream.
     pub space: u8,
     pub full_range: bool,
+}
+
+impl Default for Color {
+    fn default() -> Self {
+        Self {
+            depth: 8,
+            space: 0,
+            full_range: false,
+        }
+    }
 }
 
 impl Color {
@@ -153,7 +165,7 @@ pub(super) fn read(
         return Err(damaged("frame"));
     }
     let profile = u8::from(bits.bit()?) | u8::from(bits.bit()?) << 1;
-    if profile != 0 {
+    if profile & 1 == 1 {
         return Err(unsupported(&format!("profile {profile}")));
     }
     if bits.bit()? {
@@ -167,12 +179,12 @@ pub(super) fn read(
     };
     if header.key {
         sync(bits)?;
-        carried.color = color(bits)?;
+        carried.color = color(bits, profile)?;
         header.refresh = 0xFF;
         header.size = frame_size(bits)?;
         render_size(bits)?;
     } else {
-        predicted(bits, &mut header, sizes)?;
+        predicted(bits, &mut header, sizes, (profile, &mut carried.color))?;
     }
     header.color = carried.color;
     contexts(bits, &mut header)?;
@@ -218,13 +230,19 @@ fn sync(bits: &mut Bits<'_>) -> Result<()> {
 }
 
 /// Colours in profile 0, which has no RGB.
-fn color(bits: &mut Bits<'_>) -> Result<Color> {
+/// Colours of an even `profile`, whose chroma has half the samples.
+fn color(bits: &mut Bits<'_>, profile: u8) -> Result<Color> {
     const RGB: u8 = 7;
+    let depth = if profile < 2 { 8 } else { 10 };
+    if profile >= 2 && bits.bit()? {
+        return Err(unsupported("with 12 bits"));
+    }
     let space = bits.byte(3)?;
     if space == RGB {
         return Err(damaged("colours"));
     }
     Ok(Color {
+        depth,
         space,
         full_range: bits.bit()?,
     })
@@ -245,6 +263,7 @@ fn predicted(
     bits: &mut Bits<'_>,
     header: &mut FrameHeader,
     sizes: &[Option<(u32, u32)>; 8],
+    (profile, colors): (u8, &mut Color),
 ) -> Result<()> {
     header.intra_only = !header.show && bits.bit()?;
     if !header.error_resilient {
@@ -252,6 +271,11 @@ fn predicted(
     }
     if header.intra_only {
         sync(bits)?;
+        *colors = if profile == 0 {
+            Color::default()
+        } else {
+            color(bits, profile)?
+        };
         header.refresh = bits.byte(8)?;
         header.size = frame_size(bits)?;
         return render_size(bits);

@@ -5,18 +5,15 @@ use std::fmt;
 use super::vp9::ffi;
 use super::*;
 
-/// Samples of every picture: 8-bit luma, then Cb and Cr side by side.
-pub(super) const FORMAT: vk::Format = vk::Format::G8_B8R8_2PLANE_420_UNORM;
-
 /// A codec's profile.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Profile {
     /// By the number in the stream.
     H264(u8),
-    /// Profile 0.
-    Vp9,
+    /// Profile 0, or 2 for 10 bits.
+    Vp9 { depth: u8 },
     /// Profile 0, and whether film grain is put on.
-    Av1 { grain: bool },
+    Av1 { depth: u8, grain: bool },
 }
 
 impl Profile {
@@ -25,9 +22,28 @@ impl Profile {
         const HIGH: u8 = 100;
         match codec {
             VideoCodec::H264 => Some(Self::H264(HIGH)),
-            VideoCodec::Vp9 => Some(Self::Vp9),
-            VideoCodec::Av1 => Some(Self::Av1 { grain: false }),
+            VideoCodec::Vp9 => Some(Self::Vp9 { depth: 8 }),
+            VideoCodec::Av1 => Some(Self::Av1 {
+                depth: 8,
+                grain: false,
+            }),
             _ => None,
+        }
+    }
+
+    fn depth(self) -> u8 {
+        match self {
+            Self::H264(_) => 8,
+            Self::Vp9 { depth } | Self::Av1 { depth, .. } => depth,
+        }
+    }
+
+    /// Samples of its pictures: luma, then Cb and Cr side by side.
+    pub(super) fn format(self) -> vk::Format {
+        if self.depth() > 8 {
+            vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16
+        } else {
+            vk::Format::G8_B8R8_2PLANE_420_UNORM
         }
     }
 }
@@ -36,8 +52,8 @@ impl fmt::Display for Profile {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::H264(profile) => write!(f, "H.264 profile {profile}"),
-            Self::Vp9 => f.write_str("VP9 profile 0"),
-            Self::Av1 { .. } => f.write_str("AV1 profile 0"),
+            Self::Vp9 { depth } => write!(f, "{depth}-bit VP9"),
+            Self::Av1 { depth, .. } => write!(f, "{depth}-bit AV1"),
         }
     }
 }
@@ -47,11 +63,15 @@ pub(super) fn with_profile<T>(
     profile: Profile,
     f: impl FnOnce(&vk::VideoProfileInfoKHR<'_>) -> T,
 ) -> T {
-    let eight = vk::VideoComponentBitDepthFlagsKHR::TYPE_8;
+    let depth = if profile.depth() > 8 {
+        vk::VideoComponentBitDepthFlagsKHR::TYPE_10
+    } else {
+        vk::VideoComponentBitDepthFlagsKHR::TYPE_8
+    };
     let info = vk::VideoProfileInfoKHR::default()
         .chroma_subsampling(vk::VideoChromaSubsamplingFlagsKHR::TYPE_420)
-        .luma_bit_depth(eight)
-        .chroma_bit_depth(eight);
+        .luma_bit_depth(depth)
+        .chroma_bit_depth(depth);
     match profile {
         Profile::H264(profile) => {
             let mut h264 = vk::VideoDecodeH264ProfileInfoKHR::default()
@@ -61,15 +81,15 @@ pub(super) fn with_profile<T>(
                 .video_codec_operation(vk::VideoCodecOperationFlagsKHR::DECODE_H264)
                 .push_next(&mut h264))
         }
-        Profile::Vp9 => {
-            let vp9 = ffi::ProfileInfo::default();
+        Profile::Vp9 { depth } => {
+            let vp9 = ffi::ProfileInfo::new(depth);
             f(&vk::VideoProfileInfoKHR {
                 p_next: (&raw const vp9).cast(),
                 video_codec_operation: ffi::OPERATION,
                 ..info
             })
         }
-        Profile::Av1 { grain } => {
+        Profile::Av1 { grain, .. } => {
             let mut av1 = vk::VideoDecodeAV1ProfileInfoKHR::default().film_grain_support(grain);
             f(&info
                 .video_codec_operation(vk::VideoCodecOperationFlagsKHR::DECODE_AV1)
@@ -101,7 +121,7 @@ impl Caps {
         let mut decode = vk::VideoDecodeCapabilitiesKHR {
             p_next: match profile {
                 Profile::H264(_) => (&raw mut h264).cast(),
-                Profile::Vp9 => (&raw mut vp9).cast(),
+                Profile::Vp9 { .. } => (&raw mut vp9).cast(),
                 Profile::Av1 { .. } => (&raw mut av1).cast(),
             },
             ..Default::default()
@@ -132,7 +152,7 @@ impl Caps {
         };
         use vk::VideoDecodeCapabilityFlagsKHR as Way;
         // references are kept without the grain
-        let apart = profile == Profile::Av1 { grain: true };
+        let apart = matches!(profile, Profile::Av1 { grain: true, .. });
         let coincide = !apart
             && decode.flags.contains(Way::DPB_AND_OUTPUT_COINCIDE)
             && found.has_format(device, lane, profile, usage::REFERENCE | usage::OUTPUT);
@@ -142,7 +162,7 @@ impl Caps {
         (coincide || distinct).then_some(Self { coincide, ..found })
     }
 
-    /// Whether pictures of [`FORMAT`] are made for `usage`.
+    /// Whether pictures of its format are made for `usage`.
     fn has_format(
         &self,
         device: &VulkanDevice,
@@ -154,6 +174,7 @@ impl Caps {
             .instance
             .fp()
             .get_physical_device_video_format_properties_khr;
+        let format = profile.format();
         with_profile(profile, |profile| {
             let mut profiles = vk::VideoProfileListInfoKHR {
                 profile_count: 1,
@@ -174,7 +195,7 @@ impl Caps {
             result == vk::Result::SUCCESS
                 && formats
                     .iter()
-                    .any(|found| found.format == FORMAT && found.image_tiling == optimal)
+                    .any(|found| found.format == format && found.image_tiling == optimal)
         })
     }
 }

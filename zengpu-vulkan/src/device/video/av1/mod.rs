@@ -27,10 +27,11 @@ fn extent((width, height): (u32, u32)) -> vk::Extent2D {
 
 /// What the frames of `sequence` need. Film grain is left out where it is not supported.
 fn shape(device: &VulkanDevice, lane: &VideoLane, sequence: &Sequence) -> Shape {
-    let grain = Profile::Av1 { grain: true };
-    let grain = sequence.film_grain && Caps::query(device, lane, grain).is_some();
+    let depth = sequence.color.depth;
+    let profile = |grain| Profile::Av1 { depth, grain };
+    let grain = sequence.film_grain && Caps::query(device, lane, profile(true)).is_some();
     Shape {
-        profile: Profile::Av1 { grain },
+        profile: profile(grain),
         extent: extent(sequence.max_size),
         slots: SLOTS as u32,
         references: NAMES as u32,
@@ -208,7 +209,8 @@ impl Decoder {
         for (name, reference) in names.iter_mut().zip(&frame.references) {
             *name = reference.slot as i32;
         }
-        let grain = self.engine.session.shape.profile == Profile::Av1 { grain: true };
+        let profile = self.engine.session.shape.profile;
+        let grain = matches!(profile, Profile::Av1 { grain: true, .. });
         let parts = Parts::new(header, grain);
         let std = headers::picture(header, &parts);
         let tiles = frame.tiles.iter();

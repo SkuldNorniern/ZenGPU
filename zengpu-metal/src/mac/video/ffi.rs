@@ -19,6 +19,9 @@ pub(super) const AV1: u32 = u32::from_be_bytes(*b"av01");
 /// Luma, then Cb and Cr together, of 16 to 235 or of the full range.
 pub(super) const NV12_VIDEO_RANGE: u32 = u32::from_be_bytes(*b"420v");
 pub(super) const NV12_FULL_RANGE: u32 = u32::from_be_bytes(*b"420f");
+/// The same with 10 bits, the highest of 16.
+pub(super) const P010_VIDEO_RANGE: u32 = u32::from_be_bytes(*b"x420");
+pub(super) const P010_FULL_RANGE: u32 = u32::from_be_bytes(*b"xf20");
 /// `kCMBlockBufferAssureMemoryNowFlag`.
 pub(super) const ASSURE_MEMORY_NOW: u32 = 1;
 

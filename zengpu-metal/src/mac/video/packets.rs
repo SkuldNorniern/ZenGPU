@@ -34,7 +34,8 @@ struct Config {
     name: &'static str,
     content: Vec<u8>,
     size: (u32, u32),
-    full_range: bool,
+    /// Of the picture, for the range and depth of its samples.
+    info: VideoInfo,
 }
 
 impl Stream {
@@ -79,7 +80,7 @@ impl Stream {
                         info: picture.info(),
                         size: picture.size(),
                         key,
-                        config: av1_config(sequence),
+                        config: av1_config(sequence, picture.info()),
                     }))
             }
         }
@@ -200,28 +201,29 @@ impl Decoder {
 }
 
 fn vp9_config(picture: vp9::Picture) -> Config {
-    let full_range = picture.color.full_range;
-    // version 1, profile 0, a level that is not told, 8-bit 4:2:0, and the colours as unspecified,
+    let info = picture.info();
+    let profile = if info.depth > 8 { 2 } else { 0 };
+    // version 1, the profile, a level that is not told, 4:2:0, and the colours as unspecified,
     // since the pictures come out as they are
-    let depth_and_range = 8 << 4 | 1 << 1 | u8::from(full_range);
+    let depth_and_range = info.depth << 4 | 1 << 1 | u8::from(info.full_range);
     Config {
         codec: "VP9",
         code: ffi::VP9,
         name: "vpcC",
-        content: vec![1, 0, 0, 0, 0, 0, depth_and_range, 2, 2, 2, 0, 0],
+        content: vec![1, 0, 0, 0, profile, 0, depth_and_range, 2, 2, 2, 0, 0],
         size: picture.size,
-        full_range,
+        info,
     }
 }
 
-fn av1_config(sequence: &av1::Sequence) -> Config {
+fn av1_config(sequence: &av1::Sequence, info: VideoInfo) -> Config {
     Config {
         codec: "AV1",
         code: ffi::AV1,
         name: "av1C",
         content: sequence.config(),
         size: sequence.max_size,
-        full_range: sequence.color.full_range,
+        info,
     }
 }
 
@@ -251,6 +253,6 @@ impl Config {
                 made,
             )
         });
-        Format::new(self.codec, description, self.full_range)
+        Format::new(self.codec, description, self.info)
     }
 }

@@ -9,6 +9,8 @@ use super::{damaged, unsupported};
 /// Colours of the samples, by their codes in the stream.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Color {
+    /// Bits of a sample, 8 or 10.
+    pub depth: u8,
     /// Whether the stream tells the three codes.
     pub described: bool,
     pub primaries: u8,
@@ -218,7 +220,8 @@ impl Sequence {
     pub fn config(&self) -> Vec<u8> {
         const SUBSAMPLED: u8 = 0b1100;
         const SIZED_SEQUENCE_UNIT: u8 = 0x0A;
-        let samples = u8::from(self.high_tier) << 7 | SUBSAMPLED | self.color.chroma_position;
+        let (tier, deep) = (u8::from(self.high_tier), u8::from(self.color.depth > 8));
+        let samples = tier << 7 | deep << 6 | SUBSAMPLED | self.color.chroma_position;
         let mut config = vec![0x81, self.level, samples, 0, SIZED_SEQUENCE_UNIT];
         let mut len = self.content.len();
         while len >= 0x80 {
@@ -282,9 +285,7 @@ fn color(bits: &mut Bits<'_>) -> Result<Color> {
     const UNSPECIFIED: u8 = 2;
     /// BT.709 primaries, sRGB transfer, no matrix.
     const RGB: (u8, u8, u8) = (1, 13, 0);
-    if bits.flag()? {
-        return Err(unsupported("with 10 bits"));
-    }
+    let depth = if bits.flag()? { 10 } else { 8 };
     if bits.flag()? {
         return Err(unsupported("without colours"));
     }
@@ -298,6 +299,7 @@ fn color(bits: &mut Bits<'_>) -> Result<Color> {
         return Err(damaged("colours"));
     }
     Ok(Color {
+        depth,
         described,
         primaries,
         transfer,

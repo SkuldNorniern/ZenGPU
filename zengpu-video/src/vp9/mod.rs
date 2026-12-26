@@ -1,4 +1,4 @@
-//! VP9 frames and the references between them. Profile 0 only: 8-bit 4:2:0.
+//! VP9 frames and the references between them. Profile 0, and 2 with 10 bits: 4:2:0.
 
 mod bits;
 mod header;
@@ -38,6 +38,7 @@ pub struct Picture {
 impl Picture {
     pub fn info(&self) -> VideoInfo {
         VideoInfo::new(self.size, self.color.matrix(), self.color.full_range)
+            .with_depth(self.color.depth)
     }
 }
 
@@ -200,6 +201,21 @@ mod tests {
             "0".repeat(12),
             0
         ))
+    }
+
+    #[test]
+    fn profile_2_tells_its_depth() {
+        let size = format!("{0:016b}{0:016b}", 63);
+        let key = |deepest| {
+            let start = format!("10010011{:024b}{deepest}0000", 0x49_83_42);
+            Stream::default().read(&frame(&format!("{start}{size}000")))
+        };
+        let steps = key(0).unwrap();
+        let [Step::Decode(_), Step::Show(shown)] = &steps[..] else {
+            panic!("{steps:?}");
+        };
+        assert_eq!(shown.info().depth, 10);
+        assert!(matches!(key(1), Err(GpuError::Unsupported(_))));
     }
 
     #[test]
