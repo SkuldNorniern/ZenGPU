@@ -1,9 +1,23 @@
 //! H.264 with VideoToolbox.
 
-use core_foundation::base::kCFAllocatorDefault;
+use core_foundation::base::{CFAllocatorRef, CFTypeRef, kCFAllocatorDefault};
 use zengpu_video::h264::{ParameterSets, SliceHeader, slices};
 
 use super::*;
+
+pub(super) const BUILT: bool = true;
+
+#[link(name = "CoreMedia", kind = "framework")]
+unsafe extern "C" {
+    fn CMVideoFormatDescriptionCreateFromH264ParameterSets(
+        allocator: CFAllocatorRef,
+        count: usize,
+        sets: *const *const u8,
+        sizes: *const usize,
+        length_bytes: i32,
+        format: *mut CFTypeRef,
+    ) -> ffi::Status;
+}
 
 /// The bytes of a slice's length before it.
 const LENGTH_BYTES: usize = 4;
@@ -133,7 +147,7 @@ fn format(sets: &ParameterSets, active: u8) -> Result<Format> {
     let sizes: Vec<usize> = units.iter().map(|unit| unit.len()).collect();
     // SAFETY: as many starts and sizes as units, which outlive the call.
     let description = create(|made| unsafe {
-        ffi::CMVideoFormatDescriptionCreateFromH264ParameterSets(
+        CMVideoFormatDescriptionCreateFromH264ParameterSets(
             kCFAllocatorDefault,
             units.len(),
             starts.as_ptr(),

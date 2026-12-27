@@ -82,14 +82,6 @@ unsafe extern "C" {
 
 #[link(name = "CoreMedia", kind = "framework")]
 unsafe extern "C" {
-    pub(super) fn CMVideoFormatDescriptionCreateFromH264ParameterSets(
-        allocator: CFAllocatorRef,
-        count: usize,
-        sets: *const *const u8,
-        sizes: *const usize,
-        length_bytes: i32,
-        format: *mut CFTypeRef,
-    ) -> Status;
     pub(super) static kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms: CFStringRef;
 
     pub(super) fn CMVideoFormatDescriptionCreate(

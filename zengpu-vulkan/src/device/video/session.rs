@@ -52,6 +52,7 @@ pub(super) struct Session {
     pub(super) fresh: bool,
 }
 
+#[cfg_attr(not(any(feature = "vp9", feature = "av1")), allow(dead_code))]
 pub(super) fn too_small(size: vk::Extent2D) -> GpuError {
     let vk::Extent2D { width, height } = size;
     GpuError::Unsupported(format!("decoding video of {width}x{height}"))
@@ -59,6 +60,7 @@ pub(super) fn too_small(size: vk::Extent2D) -> GpuError {
 
 impl Session {
     /// Whether pictures of `size`, no larger than its shape's, are decoded.
+    #[cfg_attr(not(any(feature = "vp9", feature = "av1")), allow(dead_code))]
     pub(super) fn takes(&self, size: vk::Extent2D) -> bool {
         size.width >= self.caps.min.width && size.height >= self.caps.min.height
     }

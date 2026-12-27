@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use super::vp9::ffi;
+use super::ffi;
 use super::*;
 
 /// A codec's profile.

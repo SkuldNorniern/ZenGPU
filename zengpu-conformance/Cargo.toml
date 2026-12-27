@@ -20,8 +20,8 @@ zengpu-hal.workspace = true
 
 [dev-dependencies]
 zengpu-cpu.workspace = true
-zengpu-vulkan.workspace = true
+zengpu-vulkan = { workspace = true, features = ["h264", "vp9", "av1"] }
 zengpu-compute.workspace = true
 zengpu-shader = { workspace = true, features = ["hip", "metal"] }
 zengpu-hip.workspace = true
-zengpu-metal.workspace = true
+zengpu-metal = { workspace = true, features = ["h264", "vp9", "av1"] }

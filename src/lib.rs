@@ -7,6 +7,7 @@
 //! | `vulkan`  | yes     | Vulkan 1.2+ backend (graphics + compute). |
 //! | `metal`   | yes     | Metal backend (macOS, graphics + compute); finds nothing elsewhere. |
 //! | `compute` | yes     | Device arrays, pooled allocation, elementwise kernels. |
+//! | `video`   | yes     | All video codecs: `h264`, `vp9`, `av1`. Each alone leaves the others out. |
 //! | `cuda`    | no      | CUDA Driver API backend (NVIDIA, compute only). |
 //! | `cpu`     | no      | CPU reference backend for conformance tests. |
 //! | `hip`     | no      | HIP/ROCm backend (AMD, compute only). |

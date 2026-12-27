@@ -15,5 +15,10 @@ categories.workspace = true
 [lints]
 workspace = true
 
+[features]
+h264 = []
+vp9 = []
+av1 = []
+
 [dependencies]
 zengpu-hal.workspace = true

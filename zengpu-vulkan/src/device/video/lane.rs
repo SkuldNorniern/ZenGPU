@@ -1,7 +1,7 @@
 //! The video decode queue.
 
-use super::vp9::ffi;
 use super::*;
+use super::{av1, ffi, h264, vp9};
 
 /// What a device needs on for any codec.
 const EXTENSIONS: [&CStr; 3] = [
@@ -12,11 +12,11 @@ const EXTENSIONS: [&CStr; 3] = [
 
 const H264: vk::VideoCodecOperationFlagsKHR = vk::VideoCodecOperationFlagsKHR::DECODE_H264;
 const AV1: vk::VideoCodecOperationFlagsKHR = vk::VideoCodecOperationFlagsKHR::DECODE_AV1;
-/// The codecs known here, with their extensions.
-const CODECS: [(vk::VideoCodecOperationFlagsKHR, &CStr); 3] = [
-    (H264, khr::video_decode_h264::NAME),
-    (ffi::OPERATION, ffi::NAME),
-    (AV1, khr::video_decode_av1::NAME),
+/// The codecs known here, with their extensions and whether this build has them.
+const CODECS: [(vk::VideoCodecOperationFlagsKHR, &CStr, bool); 3] = [
+    (H264, khr::video_decode_h264::NAME, h264::BUILT),
+    (ffi::OPERATION, ffi::NAME, vp9::BUILT),
+    (AV1, khr::video_decode_av1::NAME, av1::BUILT),
 ];
 
 /// The queue family that decodes video on a device, and which codecs.
@@ -38,8 +38,8 @@ impl Support {
             return None;
         }
         let mut known = vk::VideoCodecOperationFlagsKHR::empty();
-        for (codec, extension) in CODECS {
-            if has(extension) {
+        for (codec, extension, built) in CODECS {
+            if built && has(extension) {
                 known |= codec;
             }
         }
@@ -78,10 +78,10 @@ impl Support {
     /// The extensions to turn on.
     pub(in crate::device) fn extensions(self) -> impl Iterator<Item = &'static CStr> {
         let codecs = CODECS.into_iter();
-        let codecs = codecs.filter(move |(codec, _)| self.codecs.contains(*codec));
+        let codecs = codecs.filter(move |(codec, ..)| self.codecs.contains(*codec));
         EXTENSIONS
             .into_iter()
-            .chain(codecs.map(|(_, extension)| extension))
+            .chain(codecs.map(|(_, extension, _)| extension))
     }
 
     pub(in crate::device) fn vp9(self) -> bool {

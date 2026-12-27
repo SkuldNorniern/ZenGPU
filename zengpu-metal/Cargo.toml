@@ -15,6 +15,13 @@ categories.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Video codecs VideoToolbox decodes. Off leaves out the code.
+default = ["h264", "vp9", "av1"]
+h264 = ["dep:zengpu-video", "zengpu-video/h264"]
+vp9 = ["dep:zengpu-video", "zengpu-video/vp9"]
+av1 = ["dep:zengpu-video", "zengpu-video/av1"]
+
 [dependencies]
 zengpu-hal.workspace = true
 zen-window-handle.workspace = true
@@ -27,7 +34,7 @@ objc = "0.2"
 block = "0.1"
 core-graphics-types = "0.1"
 core-foundation = "0.9"
-zengpu-video.workspace = true
+zengpu-video = { workspace = true, optional = true }
 
 # Native ZSL→MSL shaders for the compute tests.
 [dev-dependencies]

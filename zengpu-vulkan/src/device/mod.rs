@@ -42,6 +42,11 @@ mod readback;
 mod resources;
 mod submission;
 mod transfer;
+// with no codec on, the decode path is never reached
+#[cfg_attr(
+    not(any(feature = "h264", feature = "vp9", feature = "av1")),
+    allow(dead_code, unused_imports)
+)]
 mod video;
 
 use bindless::*;

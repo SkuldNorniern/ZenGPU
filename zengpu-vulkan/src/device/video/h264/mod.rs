@@ -7,6 +7,8 @@ use zengpu_video::h264::{Dpb, ParameterSets, Reference, SliceHeader, Sps, slices
 
 mod headers;
 
+pub(super) const BUILT: bool = true;
+
 const START_CODE: &[u8] = &[0, 0, 1];
 
 /// One stream's decoder.

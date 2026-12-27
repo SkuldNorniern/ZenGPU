@@ -4,7 +4,8 @@ use std::ptr::null;
 
 use zengpu_video::vp9::{FrameHeader, Interpolation};
 
-use super::ffi::{StdColor, StdLoopFilter, StdPicture, StdSegmentation, number};
+use super::super::ffi::number;
+use super::ffi::{StdColor, StdLoopFilter, StdPicture, StdSegmentation};
 
 /// The flags of a C bit field, the first one lowest.
 fn bits(flags: &[bool]) -> u32 {

@@ -4,12 +4,30 @@ use core_foundation::base::kCFAllocatorDefault;
 use core_foundation::data::CFData;
 use core_foundation::dictionary::CFDictionary;
 use core_foundation::string::CFString;
-use zengpu_video::{av1, vp9};
 
 use super::*;
 
-/// The packets read so far.
+#[cfg(feature = "av1")]
+mod av1;
+#[cfg(not(feature = "av1"))]
+mod av1 {
+    pub(super) use super::off::*;
+}
+#[cfg(not(all(feature = "vp9", feature = "av1")))]
+mod off;
+#[cfg(feature = "vp9")]
+mod vp9;
+#[cfg(not(feature = "vp9"))]
+mod vp9 {
+    pub(super) use super::off::*;
+}
+
+pub(super) const AV1: bool = av1::BUILT;
+pub(super) const VP9: bool = vp9::BUILT;
+
+/// The packets read so far. Codecs left out of the build are empty, so sizes can differ a lot.
 #[derive(Clone)]
+#[allow(clippy::large_enum_variant)]
 pub(super) enum Stream {
     Vp9(vp9::Stream),
     Av1(av1::Stream),
@@ -39,65 +57,32 @@ struct Config {
 }
 
 impl Stream {
-    pub(super) fn vp9() -> Self {
-        Self::Vp9(vp9::Stream::default())
+    pub(super) fn vp9() -> Result<Self> {
+        vp9::Stream::new().map(Self::Vp9)
     }
 
-    pub(super) fn av1() -> Self {
-        Self::Av1(av1::Stream::default())
+    pub(super) fn av1() -> Result<Self> {
+        av1::Stream::new().map(Self::Av1)
     }
 
     fn read(&mut self, packet: &[u8]) -> Result<Option<Shown>> {
         match self {
-            Self::Vp9(stream) => {
-                let steps = stream.read(packet)?;
-                let key = steps
-                    .iter()
-                    .any(|step| matches!(step, vp9::Step::Decode(frame) if frame.header.key));
-                Ok(steps.iter().find_map(|step| match step {
-                    vp9::Step::Show(picture) => Some(Shown {
-                        info: picture.info(),
-                        size: picture.size,
-                        key,
-                        config: vp9_config(*picture),
-                    }),
-                    vp9::Step::Decode(_) => None,
-                }))
-            }
-            Self::Av1(stream) => {
-                let steps = stream.read(packet)?;
-                let key = steps.iter().any(|step| {
-                    matches!(step, av1::Step::Decode(frame)
-                        if frame.picture.header.kind == av1::FrameKind::Key)
-                });
-                let shown = steps.iter().find_map(|step| match step {
-                    av1::Step::Show(picture) => Some(picture),
-                    av1::Step::Decode(_) => None,
-                });
-                Ok(shown
-                    .zip(stream.sequence())
-                    .map(|(picture, sequence)| Shown {
-                        info: picture.info(),
-                        size: picture.size(),
-                        key,
-                        config: av1_config(sequence, picture.info()),
-                    }))
-            }
+            Self::Vp9(stream) => stream.read(packet),
+            Self::Av1(stream) => stream.read(packet),
         }
     }
 
     /// `packet` as an MP4 file has it.
     fn sample<'a>(&self, packet: &'a [u8]) -> &'a [u8] {
-        const TEMPORAL_DELIMITER: [u8; 2] = [0x12, 0];
         match self {
-            Self::Vp9(_) => packet,
-            Self::Av1(_) => packet.strip_prefix(&TEMPORAL_DELIMITER).unwrap_or(packet),
+            Self::Vp9(stream) => stream.sample(packet),
+            Self::Av1(stream) => stream.sample(packet),
         }
     }
 
     fn reset(&mut self) {
         match self {
-            Self::Vp9(stream) => *stream = vp9::Stream::default(),
+            Self::Vp9(stream) => stream.reset(),
             Self::Av1(stream) => stream.reset(),
         }
     }
@@ -197,33 +182,6 @@ impl Decoder {
             self.failed = false;
         }
         self.session.decode(self.stream.sample(packet))
-    }
-}
-
-fn vp9_config(picture: vp9::Picture) -> Config {
-    let info = picture.info();
-    let profile = if info.depth > 8 { 2 } else { 0 };
-    // version 1, the profile, a level that is not told, 4:2:0, and the colours as unspecified,
-    // since the pictures come out as they are
-    let depth_and_range = info.depth << 4 | 1 << 1 | u8::from(info.full_range);
-    Config {
-        codec: "VP9",
-        code: ffi::VP9,
-        name: "vpcC",
-        content: vec![1, 0, 0, 0, profile, 0, depth_and_range, 2, 2, 2, 0, 0],
-        size: picture.size,
-        info,
-    }
-}
-
-fn av1_config(sequence: &av1::Sequence, info: VideoInfo) -> Config {
-    Config {
-        codec: "AV1",
-        code: ffi::AV1,
-        name: "av1C",
-        content: sequence.config(),
-        size: sequence.max_size,
-        info,
     }
 }
 

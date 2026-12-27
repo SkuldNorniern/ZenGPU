@@ -4,7 +4,16 @@
 //! into the caller's.
 
 mod ffi;
+#[cfg(feature = "h264")]
 mod h264;
+#[cfg(not(feature = "h264"))]
+#[path = "off.rs"]
+mod h264;
+// with neither codec on, a stream is never made
+#[cfg_attr(
+    not(any(feature = "vp9", feature = "av1")),
+    allow(unreachable_code, unused_variables, dead_code)
+)]
 mod packets;
 mod session;
 
@@ -28,11 +37,11 @@ use session::{Format, Session, create};
 /// What Apple's video units decode at least. There is no call that tells.
 const MAX_SIZE: (u32, u32) = (4096, 2304);
 
-/// The codecs known here, with Apple's codes.
-const CODECS: [(VideoCodec, u32); 3] = [
-    (VideoCodec::H264, ffi::H264),
-    (VideoCodec::Vp9, ffi::VP9),
-    (VideoCodec::Av1, ffi::AV1),
+/// The codecs known here, with Apple's codes and whether this build has them.
+const CODECS: [(VideoCodec, u32, bool); 3] = [
+    (VideoCodec::H264, ffi::H264, h264::BUILT),
+    (VideoCodec::Vp9, ffi::VP9, packets::VP9),
+    (VideoCodec::Av1, ffi::AV1, packets::AV1),
 ];
 
 /// Decoders by handle, each with its own lock. `None` once destroyed.
@@ -52,8 +61,8 @@ impl VideoUnit {
     pub(crate) fn open(device: &metal::DeviceRef) -> Option<Self> {
         let codecs: Vec<_> = CODECS
             .into_iter()
-            .filter(|&(_, code)| ffi::decodes(code))
-            .map(|(codec, _)| codec)
+            .filter(|&(_, code, built)| built && ffi::decodes(code))
+            .map(|(codec, ..)| codec)
             .collect();
         if codecs.is_empty() {
             return None;
@@ -128,8 +137,8 @@ impl Decoder {
     fn new(codec: VideoCodec, units: &[&[u8]]) -> Result<Self> {
         let stream = match codec {
             VideoCodec::H264 => return h264::Decoder::new(units).map(Self::H264),
-            VideoCodec::Vp9 => packets::Stream::vp9(),
-            VideoCodec::Av1 => packets::Stream::av1(),
+            VideoCodec::Vp9 => packets::Stream::vp9()?,
+            VideoCodec::Av1 => packets::Stream::av1()?,
             _ => return Err(GpuError::Unsupported(format!("decoding {codec:?}"))),
         };
         let decoder = packets::Decoder::new(stream, units)?;

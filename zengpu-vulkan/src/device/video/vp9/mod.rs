@@ -5,8 +5,10 @@ use super::*;
 use headers::Parts;
 use zengpu_video::vp9::{self, Frame, SLOTS, Step, Stream};
 
-pub(in crate::device) mod ffi;
+mod ffi;
 mod headers;
+
+pub(super) const BUILT: bool = true;
 
 /// One stream's decoder.
 pub(in crate::device) struct Decoder {

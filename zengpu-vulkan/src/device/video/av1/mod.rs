@@ -8,6 +8,8 @@ use zengpu_video::av1::{self, Frame, FrameKind, SLOTS, Sequence, Step, Stream};
 mod headers;
 
 /// Names a frame has for its references.
+pub(super) const BUILT: bool = true;
+
 const NAMES: usize = 7;
 
 /// One stream's decoder.

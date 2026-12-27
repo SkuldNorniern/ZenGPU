@@ -15,9 +15,16 @@ categories.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Video codecs the video queue decodes. Off leaves out the code and its extension.
+default = ["h264", "vp9", "av1"]
+h264 = ["dep:zengpu-video", "zengpu-video/h264"]
+vp9 = ["dep:zengpu-video", "zengpu-video/vp9"]
+av1 = ["dep:zengpu-video", "zengpu-video/av1"]
+
 [dependencies]
 zengpu-hal.workspace = true
-zengpu-video.workspace = true
+zengpu-video = { workspace = true, optional = true }
 zengpu-spv.workspace = true
 ash = "0.38"
 zen-window-handle.workspace = true

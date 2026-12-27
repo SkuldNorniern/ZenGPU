@@ -7,25 +7,43 @@ use super::*;
 use crate::barrier;
 use zengpu_hal::{VideoCodec, VideoDecodeCaps, VideoDecoderHandle, VideoInfo, VideoPlanes};
 
+#[cfg(feature = "av1")]
 mod av1;
+#[cfg(not(feature = "av1"))]
+mod av1 {
+    pub(super) use super::off::*;
+}
 mod engine;
+mod ffi;
+#[cfg(feature = "h264")]
 mod h264;
+#[cfg(not(feature = "h264"))]
+mod h264 {
+    pub(super) use super::off::*;
+}
 mod lane;
+#[cfg(not(all(feature = "h264", feature = "vp9", feature = "av1")))]
+mod off;
 mod profile;
 mod record;
 mod session;
 mod status;
 mod upload;
+#[cfg(feature = "vp9")]
 mod vp9;
+#[cfg(not(feature = "vp9"))]
+mod vp9 {
+    pub(super) use super::off::*;
+}
 
 use engine::Engine;
+pub(super) use ffi::Features as Vp9Features;
 pub(super) use lane::Support;
 pub(crate) use lane::VideoLane;
 use profile::{Caps, Profile, with_profile};
 use record::Target;
 use session::{Session, Shape};
 use status::Statuses;
-pub(super) use vp9::ffi::Features as Vp9Features;
 
 /// Decoders by handle, each with its own lock.
 ///
@@ -40,7 +58,8 @@ pub(super) struct Link {
     pub(super) signal: u64,
 }
 
-/// One stream's decoder.
+/// One stream's decoder. Codecs left out of the build are empty, so sizes can differ a lot.
+#[allow(clippy::large_enum_variant)]
 pub(super) enum Decoder {
     H264(h264::Decoder),
     Vp9(vp9::Decoder),
