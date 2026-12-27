@@ -176,10 +176,15 @@ pub trait GpuDevice: Send + Sync {
 
     /// A buffer of this device over `len` bytes of host memory at `ptr`, which another device of
     /// the same backend gave from `host_address` of a `MemoryUsage::Host` buffer, so both devices
-    /// read and write one allocation. Destroying it leaves the memory to its owner, whose buffer
-    /// must outlive it and every submission that uses it. The default returns
-    /// `GpuError::Unsupported`.
-    fn adopt_host(
+    /// read and write one allocation. Destroying it leaves the memory to its owner. The default
+    /// returns `GpuError::Unsupported`.
+    ///
+    /// # Safety
+    ///
+    /// `ptr` and `len` come from such a `host_address`, and the owner's buffer outlives the
+    /// returned one and every submission that uses it.
+    #[allow(unsafe_code)]
+    unsafe fn adopt_host(
         &self,
         _ptr: NonNull<u8>,
         _len: usize,

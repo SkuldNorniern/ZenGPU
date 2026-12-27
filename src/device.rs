@@ -1,4 +1,5 @@
 use core::any::Any;
+use core::ptr::NonNull;
 use core::time::Duration;
 use std::fmt::{Debug, Formatter, Result as FmtResult};
 
@@ -31,244 +32,6 @@ pub struct Device {
 }
 
 impl Device {
-    pub fn compute_caps(&self) -> ComputeCaps {
-        self.inner.compute_caps()
-    }
-
-    pub fn pipeline_stats(&self, pipeline: PipelineHandle) -> Option<PipelineStats> {
-        self.inner.pipeline_stats(pipeline)
-    }
-
-    /// Releases idle backend caches without waiting for pending GPU work.
-    pub fn trim_memory(&self) -> u64 {
-        self.inner.trim_memory()
-    }
-    pub fn image_codec_caps(&self, codec: ImageCodec) -> ImageCodecCaps {
-        self.inner.image_codec_caps(codec)
-    }
-
-    /// Optional async GPU decode. Existing backends return `Unsupported`.
-    pub fn decode_image(
-        &self,
-        cycle_id: u64,
-        request: ImageDecodeRequest<'_>,
-    ) -> Result<Submission> {
-        self.inner.decode_image(cycle_id, request)
-    }
-
-    /// Optional async GPU encode and readback. Existing backends return `Unsupported`.
-    pub fn encode_image(
-        &self,
-        cycle_id: u64,
-        request: ImageEncodeRequest,
-    ) -> Result<ReadSubmission> {
-        self.inner.encode_image(cycle_id, request)
-    }
-
-    /// See [`GpuDevice::video_decode_caps`].
-    pub fn video_decode_caps(&self, codec: VideoCodec) -> Option<VideoDecodeCaps> {
-        self.inner.video_decode_caps(codec)
-    }
-
-    /// See [`GpuDevice::create_video_decoder`].
-    pub fn create_video_decoder(
-        &self,
-        codec: VideoCodec,
-        units: &[&[u8]],
-    ) -> Result<VideoDecoderHandle> {
-        self.inner.create_video_decoder(codec, units)
-    }
-
-    pub fn video_info(&self, decoder: VideoDecoderHandle) -> Result<VideoInfo> {
-        self.inner.video_info(decoder)
-    }
-
-    /// Decodes one picture into two textures. See [`GpuDevice::decode_video`].
-    pub fn decode_video(
-        &self,
-        decoder: VideoDecoderHandle,
-        units: &[&[u8]],
-        planes: VideoPlanes,
-    ) -> Result<Submission> {
-        self.inner.decode_video(decoder, units, planes)
-    }
-
-    /// Has `decoder` wait for a key frame.
-    pub fn reset_video_decoder(&self, decoder: VideoDecoderHandle) -> Result<()> {
-        self.inner.reset_video_decoder(decoder)
-    }
-
-    pub fn destroy_video_decoder(&self, decoder: VideoDecoderHandle) {
-        self.inner.destroy_video_decoder(decoder)
-    }
-
-    pub fn capabilities(&self) -> HalCapabilities {
-        self.inner.capabilities()
-    }
-
-    pub fn limits(&self) -> DeviceLimits {
-        self.inner.limits()
-    }
-
-    /// What is known of why the device was lost, see [`GpuDevice::loss_report`].
-    pub fn loss_report(&self) -> Option<String> {
-        self.inner.loss_report()
-    }
-
-    /// Whether the device is lost; see [`GpuDevice::is_lost`] for how to recover.
-    pub fn is_lost(&self) -> bool {
-        self.inner.is_lost()
-    }
-
-    pub fn create_buffer(&self, desc: BufferDesc) -> Result<BufferHandle> {
-        self.inner.create_buffer(desc)
-    }
-
-    pub fn buffer_size(&self, buffer: BufferHandle) -> Result<u64> {
-        self.inner.buffer_size(buffer)
-    }
-
-    pub fn buffer_usage(&self, buffer: BufferHandle) -> Result<BufferUsage> {
-        self.inner.buffer_usage(buffer)
-    }
-
-    pub fn texture_usage(&self, texture: TextureHandle) -> Result<TextureUsage> {
-        self.inner.texture_usage(texture)
-    }
-
-    /// Whether unfinished submitted work still uses `buffer`. Never blocks.
-    pub fn buffer_busy(&self, buffer: BufferHandle) -> bool {
-        self.inner.buffer_busy(buffer)
-    }
-
-    pub fn write_buffer(&self, buffer: BufferHandle, offset: u64, data: &[u8]) -> Result<()> {
-        self.inner.write_buffer(buffer, offset, data)
-    }
-
-    pub fn read_buffer(&self, buffer: BufferHandle, offset: u64, len: u64) -> Result<Vec<u8>> {
-        self.inner.read_buffer(buffer, offset, len)
-    }
-
-    /// Queues an upload into `buffer` on the asynchronous path. Wait on the returned `Submission`.
-    pub fn submit_write_buffer(
-        &self,
-        cycle_id: u64,
-        buffer: BufferHandle,
-        offset: u64,
-        data: &[u8],
-    ) -> Result<Submission> {
-        self.inner
-            .submit_write_buffer(cycle_id, buffer, offset, data)
-    }
-
-    /// Queues a readback from `buffer` on the asynchronous path. Read the bytes from the returned
-    /// `ReadSubmission` once it completes.
-    pub fn submit_read_buffer(
-        &self,
-        cycle_id: u64,
-        buffer: BufferHandle,
-        offset: u64,
-        len: u64,
-    ) -> Result<ReadSubmission> {
-        self.inner.submit_read_buffer(cycle_id, buffer, offset, len)
-    }
-
-    pub fn allocate_host_buffer(&self, size: usize) -> Result<HostBuffer> {
-        self.inner.allocate_host_buffer(size)
-    }
-
-    pub fn upload(
-        &self,
-        cycle_id: u64,
-        buffer: BufferHandle,
-        offset: u64,
-        host: HostBuffer,
-    ) -> Result<HostTransfer> {
-        self.inner.upload(cycle_id, buffer, offset, host)
-    }
-
-    pub fn download(
-        &self,
-        cycle_id: u64,
-        buffer: BufferHandle,
-        offset: u64,
-        host: HostBuffer,
-    ) -> Result<HostTransfer> {
-        self.inner.download(cycle_id, buffer, offset, host)
-    }
-
-    pub fn read_buffer_into(
-        &self,
-        buffer: BufferHandle,
-        offset: u64,
-        dst: &mut [u8],
-    ) -> Result<()> {
-        self.inner.read_buffer_into(buffer, offset, dst)
-    }
-
-    pub fn copy_buffer(
-        &self,
-        src: BufferHandle,
-        src_offset: u64,
-        dst: BufferHandle,
-        dst_offset: u64,
-        len: u64,
-    ) -> Result<()> {
-        self.inner
-            .copy_buffer(src, src_offset, dst, dst_offset, len)
-    }
-
-    pub fn destroy_buffer(&self, buffer: BufferHandle) {
-        self.inner.destroy_buffer(buffer)
-    }
-
-    pub fn create_texture(&self, desc: TextureDesc) -> Result<TextureHandle> {
-        self.inner.create_texture(desc)
-    }
-
-    /// Creates `descs` in order, all or none. Cheaper than one `create_texture` per texture when
-    /// several are `STORAGE`.
-    pub fn create_textures(&self, descs: &[TextureDesc]) -> Result<Vec<TextureHandle>> {
-        self.inner.create_textures(descs)
-    }
-
-    pub fn upload_texture_data(&self, texture: TextureHandle, data: &[u8]) -> Result<()> {
-        self.inner.upload_texture_data(texture, data)
-    }
-
-    /// Non-blocking texture rect write from host memory. Check
-    /// [`TransferCaps::texture_region_write`](crate::hal::TransferCaps) first.
-    pub fn write_textures(&self, writes: &[TextureWrite<'_>]) -> Result<Submission> {
-        self.inner.write_textures(writes)
-    }
-
-    /// `write_textures` that may share one submission with the writes queued after it. Work
-    /// submitted through the device sees the texels; call [`Self::flush_texture_writes`] before
-    /// presenting a frame that samples them.
-    pub fn queue_texture_writes(&self, writes: &[TextureWrite<'_>]) -> Result<()> {
-        self.inner.queue_texture_writes(writes)
-    }
-
-    /// Submits the queued texture writes. `None` when none were waiting.
-    pub fn flush_texture_writes(&self) -> Result<Option<Submission>> {
-        self.inner.flush_texture_writes()
-    }
-
-    /// Submission and staging counters since the device opened.
-    pub fn upload_stats(&self) -> UploadStats {
-        self.inner.upload_stats()
-    }
-
-    /// Reads many texture regions in one submission; see [`GpuDevice::read_textures`].
-    pub fn read_textures(&self, reads: &[TextureRead]) -> Result<TextureReadback> {
-        self.inner.read_textures(reads)
-    }
-
-    /// `read_textures` counters since the device opened.
-    pub fn readback_stats(&self) -> ReadbackStats {
-        self.inner.readback_stats()
-    }
-
     /// `submit_batch` with GPU times; see [`TimedBatch`]. Fails as `submit_batch` does.
     pub fn submit_batch_timed(
         &self,
@@ -279,124 +42,19 @@ impl Device {
         self.inner.submit_batch_timed(cycle_id, ops, detail)
     }
 
-    pub fn copy_buffer_to_texture(
+    /// See [`GpuDevice::adopt_host`].
+    ///
+    /// # Safety
+    ///
+    /// As for [`GpuDevice::adopt_host`].
+    pub unsafe fn adopt_host(
         &self,
-        buffer: BufferHandle,
-        offset: u64,
-        bytes_per_row: u32,
-        texture: TextureHandle,
-        region: TextureRegion,
-    ) -> Result<Submission> {
-        self.inner
-            .copy_buffer_to_texture(buffer, offset, bytes_per_row, texture, region)
-    }
-
-    pub fn copy_texture_region_to_buffer(
-        &self,
-        texture: TextureHandle,
-        region: TextureRegion,
-        buffer: BufferHandle,
-        offset: u64,
-        bytes_per_row: u32,
-    ) -> Result<Submission> {
-        self.inner
-            .copy_texture_region_to_buffer(texture, region, buffer, offset, bytes_per_row)
-    }
-
-    /// Copies layers `0..layers` of every shared mip from `src` to `dst`; see
-    /// [`GpuDevice::copy_texture_layers`].
-    pub fn copy_texture_layers(
-        &self,
-        src: TextureHandle,
-        dst: TextureHandle,
-        layers: u32,
-    ) -> Result<Submission> {
-        self.inner.copy_texture_layers(src, dst, layers)
-    }
-
-    pub fn destroy_texture(&self, texture: TextureHandle) {
-        self.inner.destroy_texture(texture)
-    }
-
-    pub fn create_sampler(&self, desc: SamplerDesc) -> Result<SamplerHandle> {
-        self.inner.create_sampler(desc)
-    }
-
-    pub fn destroy_sampler(&self, sampler: SamplerHandle) {
-        self.inner.destroy_sampler(sampler)
-    }
-
-    pub fn create_shader(&self, desc: ShaderDesc<'_>) -> Result<ShaderHandle> {
-        self.inner.create_shader(desc)
-    }
-
-    pub fn destroy_shader(&self, shader: ShaderHandle) {
-        self.inner.destroy_shader(shader)
-    }
-
-    pub fn create_compute_pipeline(&self, desc: ComputePipelineDesc<'_>) -> Result<PipelineHandle> {
-        self.inner.create_compute_pipeline(desc)
-    }
-
-    pub fn destroy_pipeline(&self, pipeline: PipelineHandle) {
-        self.inner.destroy_pipeline(pipeline)
-    }
-
-    pub fn dispatch(
-        &self,
-        pipeline: PipelineHandle,
-        bindings: Bindings<'_>,
-        grid: [u32; 3],
-    ) -> Result<()> {
-        self.inner.dispatch(pipeline, bindings, grid)
-    }
-
-    pub fn submit(
-        &self,
-        cycle_id: u64,
-        pipeline: PipelineHandle,
-        bindings: Bindings<'_>,
-        grid: [u32; 3],
-    ) -> Result<Submission> {
-        self.inner.submit(cycle_id, pipeline, bindings, grid)
-    }
-
-    pub fn submit_batch(&self, cycle_id: u64, ops: &[DispatchOp<'_>]) -> Result<Submission> {
-        self.inner.submit_batch(cycle_id, ops)
-    }
-
-    pub fn submit_compute_ops(&self, cycle_id: u64, ops: &[ComputeOp<'_>]) -> Result<Submission> {
-        self.inner.submit_compute_ops(cycle_id, ops)
-    }
-
-    pub fn submit_compute_async(
-        &self,
-        cycle_id: u64,
-        ops: &[ComputeOp<'_>],
-        waits: &[QueueTicket],
-    ) -> Result<(Submission, QueueTicket)> {
-        self.inner.submit_compute_async(cycle_id, ops, waits)
-    }
-
-    pub fn submit_compute_ops_after(
-        &self,
-        cycle_id: u64,
-        ops: &[ComputeOp<'_>],
-        waits: &[QueueTicket],
-    ) -> Result<Submission> {
-        self.inner.submit_compute_ops_after(cycle_id, ops, waits)
-    }
-
-    pub fn signal_ticket(&self) -> Result<QueueTicket> {
-        self.inner.signal_ticket()
-    }
-
-    pub fn poll_ticket(&self, ticket: QueueTicket) -> Result<SubmissionStatus> {
-        self.inner.poll_ticket(ticket)
-    }
-
-    pub fn wait_ticket(&self, ticket: QueueTicket, timeout: Duration) -> Result<()> {
-        self.inner.wait_ticket(ticket, timeout)
+        ptr: NonNull<u8>,
+        len: usize,
+        usage: BufferUsage,
+    ) -> Result<BufferHandle> {
+        // SAFETY: the caller upholds the same contract.
+        unsafe { self.inner.adopt_host(ptr, len, usage) }
     }
 
     /// Underlying [`zengpu_hal::GpuDevice`] trait object, for compute/BLAS APIs taking
@@ -436,163 +94,109 @@ impl Device {
     }
 }
 
-/// Lets `&Device` coerce to `&dyn GpuDevice`.
-///
-/// Inherent methods with the same name win for direct calls. The trait methods apply only when the
-/// trait is in scope.
-impl GpuDevice for Device {
-    fn compute_caps(&self) -> ComputeCaps {
-        self.inner.compute_caps()
-    }
+/// Writes every method twice: inherent, so no trait import is needed, and for [`GpuDevice`], so
+/// `&Device` coerces to `&dyn GpuDevice`. The lint catches a trait method missing from the list,
+/// which would answer with the trait's default and not the backend.
+macro_rules! forward {
+    ($(fn $name:ident(&self $(, $arg:ident: $ty:ty)* $(,)?) $(-> $ret:ty)?;)*) => {
+        impl Device {
+            $(
+                #[doc = concat!("See [`GpuDevice::", stringify!($name), "`].")]
+                pub fn $name(&self $(, $arg: $ty)*) $(-> $ret)? {
+                    self.inner.$name($($arg),*)
+                }
+            )*
+        }
 
-    fn pipeline_stats(&self, pipeline: PipelineHandle) -> Option<PipelineStats> {
-        self.inner.pipeline_stats(pipeline)
-    }
+        #[deny(clippy::missing_trait_methods)]
+        impl GpuDevice for Device {
+            fn as_any(&self) -> &dyn Any {
+                self.inner.as_any()
+            }
 
-    fn trim_memory(&self) -> u64 {
-        self.inner.trim_memory()
-    }
-    fn image_codec_caps(&self, codec: ImageCodec) -> ImageCodecCaps {
-        self.inner.image_codec_caps(codec)
-    }
+            unsafe fn adopt_host(
+                &self,
+                ptr: NonNull<u8>,
+                len: usize,
+                usage: BufferUsage,
+            ) -> Result<BufferHandle> {
+                // SAFETY: the caller upholds the same contract.
+                unsafe { self.inner.adopt_host(ptr, len, usage) }
+            }
 
-    fn decode_image(&self, cycle_id: u64, request: ImageDecodeRequest<'_>) -> Result<Submission> {
-        self.inner.decode_image(cycle_id, request)
-    }
+            $(
+                fn $name(&self $(, $arg: $ty)*) $(-> $ret)? {
+                    self.inner.$name($($arg),*)
+                }
+            )*
+        }
+    };
+}
 
-    fn encode_image(&self, cycle_id: u64, request: ImageEncodeRequest) -> Result<ReadSubmission> {
-        self.inner.encode_image(cycle_id, request)
-    }
-
-    fn video_decode_caps(&self, codec: VideoCodec) -> Option<VideoDecodeCaps> {
-        self.inner.video_decode_caps(codec)
-    }
-
+forward! {
+    fn capabilities(&self) -> HalCapabilities;
+    fn backend(&self) -> BackendPreference;
+    fn limits(&self) -> DeviceLimits;
+    fn compute_caps(&self) -> ComputeCaps;
+    fn format_caps(&self, format: Format) -> FormatCaps;
+    fn memory_budget(&self) -> Option<MemoryBudget>;
+    fn image_codec_caps(&self, codec: ImageCodec) -> ImageCodecCaps;
+    fn decode_image(&self, cycle_id: u64, request: ImageDecodeRequest<'_>) -> Result<Submission>;
+    fn encode_image(&self, cycle_id: u64, request: ImageEncodeRequest) -> Result<ReadSubmission>;
+    fn video_decode_caps(&self, codec: VideoCodec) -> Option<VideoDecodeCaps>;
     fn create_video_decoder(
         &self,
         codec: VideoCodec,
         units: &[&[u8]],
-    ) -> Result<VideoDecoderHandle> {
-        self.inner.create_video_decoder(codec, units)
-    }
-
-    fn video_info(&self, decoder: VideoDecoderHandle) -> Result<VideoInfo> {
-        self.inner.video_info(decoder)
-    }
-
+    ) -> Result<VideoDecoderHandle>;
+    fn video_info(&self, decoder: VideoDecoderHandle) -> Result<VideoInfo>;
     fn decode_video(
         &self,
         decoder: VideoDecoderHandle,
         units: &[&[u8]],
         planes: VideoPlanes,
-    ) -> Result<Submission> {
-        self.inner.decode_video(decoder, units, planes)
-    }
-
-    fn reset_video_decoder(&self, decoder: VideoDecoderHandle) -> Result<()> {
-        self.inner.reset_video_decoder(decoder)
-    }
-
-    fn destroy_video_decoder(&self, decoder: VideoDecoderHandle) {
-        self.inner.destroy_video_decoder(decoder)
-    }
-
-    fn backend(&self) -> BackendPreference {
-        self.inner.backend()
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self.inner.as_any()
-    }
-
-    fn capabilities(&self) -> HalCapabilities {
-        self.inner.capabilities()
-    }
-
-    fn limits(&self) -> DeviceLimits {
-        self.inner.limits()
-    }
-
-    fn create_buffer(&self, desc: BufferDesc) -> Result<BufferHandle> {
-        self.inner.create_buffer(desc)
-    }
-
-    fn buffer_size(&self, buffer: BufferHandle) -> Result<u64> {
-        self.inner.buffer_size(buffer)
-    }
-
-    fn buffer_usage(&self, buffer: BufferHandle) -> Result<BufferUsage> {
-        self.inner.buffer_usage(buffer)
-    }
-
-    fn texture_usage(&self, texture: TextureHandle) -> Result<TextureUsage> {
-        self.inner.texture_usage(texture)
-    }
-
-    fn buffer_busy(&self, buffer: BufferHandle) -> bool {
-        self.inner.buffer_busy(buffer)
-    }
-
-    fn write_buffer(&self, buffer: BufferHandle, offset: u64, data: &[u8]) -> Result<()> {
-        self.inner.write_buffer(buffer, offset, data)
-    }
-
-    fn read_buffer(&self, buffer: BufferHandle, offset: u64, len: u64) -> Result<Vec<u8>> {
-        self.inner.read_buffer(buffer, offset, len)
-    }
-
-    /// Queues an upload into `buffer` on the asynchronous path. Wait on the returned `Submission`.
-    fn submit_write_buffer(
-        &self,
-        cycle_id: u64,
-        buffer: BufferHandle,
-        offset: u64,
-        data: &[u8],
-    ) -> Result<Submission> {
-        self.inner
-            .submit_write_buffer(cycle_id, buffer, offset, data)
-    }
-
-    /// Queues a readback from `buffer` on the asynchronous path. Read the bytes from the returned
-    /// `ReadSubmission` once it completes.
-    fn submit_read_buffer(
-        &self,
-        cycle_id: u64,
-        buffer: BufferHandle,
-        offset: u64,
-        len: u64,
-    ) -> Result<ReadSubmission> {
-        self.inner.submit_read_buffer(cycle_id, buffer, offset, len)
-    }
-
-    fn allocate_host_buffer(&self, size: usize) -> Result<HostBuffer> {
-        self.inner.allocate_host_buffer(size)
-    }
-
+    ) -> Result<Submission>;
+    fn reset_video_decoder(&self, decoder: VideoDecoderHandle) -> Result<()>;
+    fn destroy_video_decoder(&self, decoder: VideoDecoderHandle);
+    fn trim_memory(&self) -> u64;
+    fn create_buffer(&self, desc: BufferDesc) -> Result<BufferHandle>;
+    fn buffer_size(&self, buffer: BufferHandle) -> Result<u64>;
+    fn buffer_usage(&self, buffer: BufferHandle) -> Result<BufferUsage>;
+    fn texture_usage(&self, texture: TextureHandle) -> Result<TextureUsage>;
+    fn buffer_busy(&self, buffer: BufferHandle) -> bool;
+    fn host_address(&self, buffer: BufferHandle) -> Option<(NonNull<u8>, usize)>;
+    fn write_buffer(&self, buffer: BufferHandle, offset: u64, data: &[u8]) -> Result<()>;
+    fn read_buffer(&self, buffer: BufferHandle, offset: u64, len: u64) -> Result<Vec<u8>>;
+    fn allocate_host_buffer(&self, size: usize) -> Result<HostBuffer>;
     fn upload(
         &self,
         cycle_id: u64,
         buffer: BufferHandle,
         offset: u64,
         host: HostBuffer,
-    ) -> Result<HostTransfer> {
-        self.inner.upload(cycle_id, buffer, offset, host)
-    }
-
+    ) -> Result<HostTransfer>;
     fn download(
         &self,
         cycle_id: u64,
         buffer: BufferHandle,
         offset: u64,
         host: HostBuffer,
-    ) -> Result<HostTransfer> {
-        self.inner.download(cycle_id, buffer, offset, host)
-    }
-
-    fn read_buffer_into(&self, buffer: BufferHandle, offset: u64, dst: &mut [u8]) -> Result<()> {
-        self.inner.read_buffer_into(buffer, offset, dst)
-    }
-
+    ) -> Result<HostTransfer>;
+    fn submit_write_buffer(
+        &self,
+        cycle_id: u64,
+        buffer: BufferHandle,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<Submission>;
+    fn submit_read_buffer(
+        &self,
+        cycle_id: u64,
+        buffer: BufferHandle,
+        offset: u64,
+        len: u64,
+    ) -> Result<ReadSubmission>;
+    fn read_buffer_into(&self, buffer: BufferHandle, offset: u64, dst: &mut [u8]) -> Result<()>;
     fn copy_buffer(
         &self,
         src: BufferHandle,
@@ -600,245 +204,36 @@ impl GpuDevice for Device {
         dst: BufferHandle,
         dst_offset: u64,
         len: u64,
-    ) -> Result<()> {
-        self.inner
-            .copy_buffer(src, src_offset, dst, dst_offset, len)
-    }
-
-    fn destroy_buffer(&self, buffer: BufferHandle) {
-        self.inner.destroy_buffer(buffer)
-    }
-
-    fn create_texture(&self, desc: TextureDesc) -> Result<TextureHandle> {
-        self.inner.create_texture(desc)
-    }
-
-    fn create_textures(&self, descs: &[TextureDesc]) -> Result<Vec<TextureHandle>> {
-        self.inner.create_textures(descs)
-    }
-
-    fn upload_texture_data(&self, texture: TextureHandle, data: &[u8]) -> Result<()> {
-        self.inner.upload_texture_data(texture, data)
-    }
-
-    fn destroy_texture(&self, texture: TextureHandle) {
-        self.inner.destroy_texture(texture)
-    }
-
-    fn create_sampler(&self, desc: SamplerDesc) -> Result<SamplerHandle> {
-        self.inner.create_sampler(desc)
-    }
-
-    fn destroy_sampler(&self, sampler: SamplerHandle) {
-        self.inner.destroy_sampler(sampler)
-    }
-
-    fn create_shader(&self, desc: ShaderDesc<'_>) -> Result<ShaderHandle> {
-        self.inner.create_shader(desc)
-    }
-
-    fn destroy_shader(&self, shader: ShaderHandle) {
-        self.inner.destroy_shader(shader)
-    }
-
-    fn create_compute_pipeline(&self, desc: ComputePipelineDesc<'_>) -> Result<PipelineHandle> {
-        self.inner.create_compute_pipeline(desc)
-    }
-
-    fn create_compute_pipeline_with(
-        &self,
-        desc: ComputePipelineDesc<'_>,
-        hints: ComputePipelineHints,
-    ) -> Result<PipelineHandle> {
-        self.inner.create_compute_pipeline_with(desc, hints)
-    }
-
-    fn destroy_pipeline(&self, pipeline: PipelineHandle) {
-        self.inner.destroy_pipeline(pipeline)
-    }
-
-    fn dispatch(
-        &self,
-        pipeline: PipelineHandle,
-        bindings: Bindings<'_>,
-        grid: [u32; 3],
-    ) -> Result<()> {
-        self.inner.dispatch(pipeline, bindings, grid)
-    }
-
-    fn submit(
-        &self,
-        cycle_id: u64,
-        pipeline: PipelineHandle,
-        bindings: Bindings<'_>,
-        grid: [u32; 3],
-    ) -> Result<Submission> {
-        self.inner.submit(cycle_id, pipeline, bindings, grid)
-    }
-
-    fn submit_batch(&self, cycle_id: u64, ops: &[DispatchOp<'_>]) -> Result<Submission> {
-        self.inner.submit_batch(cycle_id, ops)
-    }
-
-    fn submit_compute_async(
-        &self,
-        cycle_id: u64,
-        ops: &[ComputeOp<'_>],
-        waits: &[QueueTicket],
-    ) -> Result<(Submission, QueueTicket)> {
-        self.inner.submit_compute_async(cycle_id, ops, waits)
-    }
-
-    fn submit_compute_ops_after(
-        &self,
-        cycle_id: u64,
-        ops: &[ComputeOp<'_>],
-        waits: &[QueueTicket],
-    ) -> Result<Submission> {
-        self.inner.submit_compute_ops_after(cycle_id, ops, waits)
-    }
-
-    fn signal_ticket(&self) -> Result<QueueTicket> {
-        self.inner.signal_ticket()
-    }
-
-    fn poll_ticket(&self, ticket: QueueTicket) -> Result<SubmissionStatus> {
-        self.inner.poll_ticket(ticket)
-    }
-
-    fn wait_ticket(&self, ticket: QueueTicket, timeout: Duration) -> Result<()> {
-        self.inner.wait_ticket(ticket, timeout)
-    }
-
-    fn submit_copy_async(
-        &self,
-        cycle_id: u64,
-        copies: &[BufferCopyOp],
-        waits: &[QueueTicket],
-    ) -> Result<(Submission, QueueTicket)> {
-        self.inner.submit_copy_async(cycle_id, copies, waits)
-    }
-
-    fn submit_copy_from_peer(
-        &self,
-        cycle_id: u64,
-        copy: PeerCopyOp,
-        src_device: &dyn GpuDevice,
-        waits: &[QueueTicket],
-    ) -> Result<(Submission, QueueTicket)> {
-        self.inner
-            .submit_copy_from_peer(cycle_id, copy, src_device, waits)
-    }
-
-    fn create_timestamp_pool(&self, count: u32) -> Result<QueryPoolHandle> {
-        self.inner.create_timestamp_pool(count)
-    }
-
-    fn destroy_timestamp_pool(&self, pool: QueryPoolHandle) {
-        self.inner.destroy_timestamp_pool(pool)
-    }
-
-    fn create_batch_timestamps(&self, count: u32) -> Result<QueryPoolHandle> {
-        self.inner.create_batch_timestamps(count)
-    }
-
-    fn timestamp_valid_bits(&self) -> u32 {
-        self.inner.timestamp_valid_bits()
-    }
-
-    fn read_timestamp_pool(&self, pool: QueryPoolHandle) -> Result<Option<Vec<u64>>> {
-        self.inner.read_timestamp_pool(pool)
-    }
-
-    fn submit_compute_ops(&self, cycle_id: u64, ops: &[ComputeOp<'_>]) -> Result<Submission> {
-        self.inner.submit_compute_ops(cycle_id, ops)
-    }
-
-    fn dispatch_batch(&self, ops: &[DispatchOp<'_>]) -> Result<()> {
-        self.inner.dispatch_batch(ops)
-    }
-
-    fn format_caps(&self, format: Format) -> FormatCaps {
-        self.inner.format_caps(format)
-    }
-
-    fn memory_budget(&self) -> Option<MemoryBudget> {
-        self.inner.memory_budget()
-    }
-
-    fn is_lost(&self) -> bool {
-        self.inner.is_lost()
-    }
-
-    fn loss_report(&self) -> Option<String> {
-        self.inner.loss_report()
-    }
-
-    fn device_ordinal(&self) -> Option<u32> {
-        self.inner.device_ordinal()
-    }
-
-    fn can_peer(&self, peer_ordinal: u32) -> bool {
-        self.inner.can_peer(peer_ordinal)
-    }
-
+    ) -> Result<()>;
+    fn copy_texture_to_buffer(&self, texture: TextureHandle, buffer: BufferHandle) -> Result<()>;
+    fn device_ordinal(&self) -> Option<u32>;
+    fn can_peer(&self, peer_ordinal: u32) -> bool;
     fn copy_from_peer(
         &self,
         dst: BufferHandle,
         src_device: &dyn GpuDevice,
         src: BufferHandle,
         bytes: u64,
-    ) -> Result<()> {
-        self.inner.copy_from_peer(dst, src_device, src, bytes)
-    }
-
-    fn signal_fence(&self) -> Result<Fence> {
-        self.inner.signal_fence()
-    }
-
-    fn wait_fence(&self, fence: &dyn GpuFence) -> Result<()> {
-        self.inner.wait_fence(fence)
-    }
-
-    fn copy_texture_to_buffer(&self, texture: TextureHandle, buffer: BufferHandle) -> Result<()> {
-        self.inner.copy_texture_to_buffer(texture, buffer)
-    }
-
+    ) -> Result<()>;
+    fn signal_fence(&self) -> Result<Fence>;
+    fn wait_fence(&self, fence: &dyn GpuFence) -> Result<()>;
+    fn destroy_buffer(&self, buffer: BufferHandle);
+    fn create_texture(&self, desc: TextureDesc) -> Result<TextureHandle>;
+    fn create_textures(&self, descs: &[TextureDesc]) -> Result<Vec<TextureHandle>>;
+    fn upload_texture_data(&self, texture: TextureHandle, data: &[u8]) -> Result<()>;
     fn upload_texture_data_region(
         &self,
         texture: TextureHandle,
         mip_level: u32,
         layer: u32,
         data: &[u8],
-    ) -> Result<()> {
-        self.inner
-            .upload_texture_data_region(texture, mip_level, layer, data)
-    }
-
-    fn write_textures(&self, writes: &[TextureWrite<'_>]) -> Result<Submission> {
-        self.inner.write_textures(writes)
-    }
-
-    fn queue_texture_writes(&self, writes: &[TextureWrite<'_>]) -> Result<()> {
-        self.inner.queue_texture_writes(writes)
-    }
-
-    fn flush_texture_writes(&self) -> Result<Option<Submission>> {
-        self.inner.flush_texture_writes()
-    }
-
-    fn upload_stats(&self) -> UploadStats {
-        self.inner.upload_stats()
-    }
-
-    fn read_textures(&self, reads: &[TextureRead]) -> Result<TextureReadback> {
-        self.inner.read_textures(reads)
-    }
-
-    fn readback_stats(&self) -> ReadbackStats {
-        self.inner.readback_stats()
-    }
-
+    ) -> Result<()>;
+    fn write_textures(&self, writes: &[TextureWrite<'_>]) -> Result<Submission>;
+    fn queue_texture_writes(&self, writes: &[TextureWrite<'_>]) -> Result<()>;
+    fn flush_texture_writes(&self) -> Result<Option<Submission>>;
+    fn upload_stats(&self) -> UploadStats;
+    fn read_textures(&self, reads: &[TextureRead]) -> Result<TextureReadback>;
+    fn readback_stats(&self) -> ReadbackStats;
     fn copy_buffer_to_texture(
         &self,
         buffer: BufferHandle,
@@ -846,11 +241,7 @@ impl GpuDevice for Device {
         bytes_per_row: u32,
         texture: TextureHandle,
         region: TextureRegion,
-    ) -> Result<Submission> {
-        self.inner
-            .copy_buffer_to_texture(buffer, offset, bytes_per_row, texture, region)
-    }
-
+    ) -> Result<Submission>;
     fn copy_texture_region_to_buffer(
         &self,
         texture: TextureHandle,
@@ -858,43 +249,83 @@ impl GpuDevice for Device {
         buffer: BufferHandle,
         offset: u64,
         bytes_per_row: u32,
-    ) -> Result<Submission> {
-        self.inner
-            .copy_texture_region_to_buffer(texture, region, buffer, offset, bytes_per_row)
-    }
-
+    ) -> Result<Submission>;
     fn copy_texture_layers(
         &self,
         src: TextureHandle,
         dst: TextureHandle,
         layers: u32,
-    ) -> Result<Submission> {
-        self.inner.copy_texture_layers(src, dst, layers)
-    }
-
-    fn generate_mipmaps(&self, texture: TextureHandle) -> Result<()> {
-        self.inner.generate_mipmaps(texture)
-    }
-
-    fn storage_level(&self, texture: TextureHandle, level: u32) -> Result<u32> {
-        self.inner.storage_level(texture, level)
-    }
-
-    fn release_storage_levels(&self, texture: TextureHandle) -> Result<()> {
-        self.inner.release_storage_levels(texture)
-    }
-
-    fn storage_layer_level(&self, texture: TextureHandle, layer: u32, level: u32) -> Result<u32> {
-        self.inner.storage_layer_level(texture, layer, level)
-    }
-
-    fn release_storage_layer(&self, texture: TextureHandle, layer: u32) -> Result<()> {
-        self.inner.release_storage_layer(texture, layer)
-    }
-
-    fn supports_anisotropic_filtering(&self) -> bool {
-        self.inner.supports_anisotropic_filtering()
-    }
+    ) -> Result<Submission>;
+    fn generate_mipmaps(&self, texture: TextureHandle) -> Result<()>;
+    fn storage_level(&self, texture: TextureHandle, level: u32) -> Result<u32>;
+    fn release_storage_levels(&self, texture: TextureHandle) -> Result<()>;
+    fn storage_layer_level(&self, texture: TextureHandle, layer: u32, level: u32) -> Result<u32>;
+    fn release_storage_layer(&self, texture: TextureHandle, layer: u32) -> Result<()>;
+    fn destroy_texture(&self, texture: TextureHandle);
+    fn create_sampler(&self, desc: SamplerDesc) -> Result<SamplerHandle>;
+    fn destroy_sampler(&self, sampler: SamplerHandle);
+    fn supports_anisotropic_filtering(&self) -> bool;
+    fn is_lost(&self) -> bool;
+    fn loss_report(&self) -> Option<String>;
+    fn create_shader(&self, desc: ShaderDesc<'_>) -> Result<ShaderHandle>;
+    fn destroy_shader(&self, shader: ShaderHandle);
+    fn create_compute_pipeline(&self, desc: ComputePipelineDesc<'_>) -> Result<PipelineHandle>;
+    fn create_compute_pipeline_with(
+        &self,
+        desc: ComputePipelineDesc<'_>,
+        hints: ComputePipelineHints,
+    ) -> Result<PipelineHandle>;
+    fn destroy_pipeline(&self, pipeline: PipelineHandle);
+    fn pipeline_stats(&self, pipeline: PipelineHandle) -> Option<PipelineStats>;
+    fn dispatch(
+        &self,
+        pipeline: PipelineHandle,
+        bindings: Bindings<'_>,
+        grid: [u32; 3],
+    ) -> Result<()>;
+    fn dispatch_batch(&self, ops: &[DispatchOp<'_>]) -> Result<()>;
+    fn submit(
+        &self,
+        cycle_id: u64,
+        pipeline: PipelineHandle,
+        bindings: Bindings<'_>,
+        grid: [u32; 3],
+    ) -> Result<Submission>;
+    fn submit_batch(&self, cycle_id: u64, ops: &[DispatchOp<'_>]) -> Result<Submission>;
+    fn submit_compute_ops(&self, cycle_id: u64, ops: &[ComputeOp<'_>]) -> Result<Submission>;
+    fn submit_compute_async(
+        &self,
+        cycle_id: u64,
+        ops: &[ComputeOp<'_>],
+        waits: &[QueueTicket],
+    ) -> Result<(Submission, QueueTicket)>;
+    fn submit_compute_ops_after(
+        &self,
+        cycle_id: u64,
+        ops: &[ComputeOp<'_>],
+        waits: &[QueueTicket],
+    ) -> Result<Submission>;
+    fn signal_ticket(&self) -> Result<QueueTicket>;
+    fn poll_ticket(&self, ticket: QueueTicket) -> Result<SubmissionStatus>;
+    fn wait_ticket(&self, ticket: QueueTicket, timeout: Duration) -> Result<()>;
+    fn submit_copy_async(
+        &self,
+        cycle_id: u64,
+        copies: &[BufferCopyOp],
+        waits: &[QueueTicket],
+    ) -> Result<(Submission, QueueTicket)>;
+    fn submit_copy_from_peer(
+        &self,
+        cycle_id: u64,
+        copy: PeerCopyOp,
+        src_device: &dyn GpuDevice,
+        waits: &[QueueTicket],
+    ) -> Result<(Submission, QueueTicket)>;
+    fn create_timestamp_pool(&self, count: u32) -> Result<QueryPoolHandle>;
+    fn destroy_timestamp_pool(&self, pool: QueryPoolHandle);
+    fn create_batch_timestamps(&self, count: u32) -> Result<QueryPoolHandle>;
+    fn timestamp_valid_bits(&self) -> u32;
+    fn read_timestamp_pool(&self, pool: QueryPoolHandle) -> Result<Option<Vec<u64>>>;
 }
 
 #[cfg(test)]

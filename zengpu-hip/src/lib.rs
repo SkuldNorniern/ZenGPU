@@ -2074,7 +2074,12 @@ impl GpuDevice for HipDevice {
     }
 
     /// ROCm maps pinned host memory into every device, so this device takes its own address of it.
-    fn adopt_host(&self, ptr: NonNull<u8>, len: usize, usage: BufferUsage) -> Result<BufferHandle> {
+    unsafe fn adopt_host(
+        &self,
+        ptr: NonNull<u8>,
+        len: usize,
+        usage: BufferUsage,
+    ) -> Result<BufferHandle> {
         self.core.activate()?;
         let mut dev: *mut c_void = ptr::null_mut();
         // SAFETY: writes one device address for a host pointer the caller vouches for.
@@ -4569,7 +4574,8 @@ extern "C" __global__ void increment(unsigned int* out) {
             })
             .unwrap();
         let (ptr, len) = a.host_address(shared).unwrap();
-        let other = b.adopt_host(ptr, len, usage).unwrap();
+        // SAFETY: `shared` is destroyed after `other`.
+        let other = unsafe { b.adopt_host(ptr, len, usage) }.unwrap();
         let src_a = buffer(
             a.as_ref(),
             4096,
