@@ -10,15 +10,13 @@ pub enum SubmissionStatus {
     Complete,
 }
 
-/// The cycle id is caller-defined and never read by the backend. Real-time consumers use it to
-/// reject completions from an older cycle.
+/// Work given to the device. Each one answers only for its own work, so a late completion is never
+/// taken for newer work.
 ///
 /// Backends keep native resources and descriptor slots alive until completion. Destroying a
 /// handle while work is pending invalidates it immediately, but native destruction and slot
 /// reuse may be deferred.
 pub trait GpuSubmission: Send + Sync {
-    fn cycle_id(&self) -> u64;
-
     fn poll(&self) -> Result<SubmissionStatus>;
 
     /// Waits for the work to finish, or returns early on timeout.
@@ -99,21 +97,10 @@ pub trait GpuTextureReadback: GpuSubmission {
 pub type TextureReadback = Box<dyn GpuTextureReadback>;
 
 /// Synchronous and reference backends return a handle that is already complete.
-pub struct CompletedSubmission {
-    cycle_id: u64,
-}
-
-impl CompletedSubmission {
-    pub fn new(cycle_id: u64) -> Self {
-        Self { cycle_id }
-    }
-}
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CompletedSubmission;
 
 impl GpuSubmission for CompletedSubmission {
-    fn cycle_id(&self) -> u64 {
-        self.cycle_id
-    }
-
     fn poll(&self) -> Result<SubmissionStatus> {
         Ok(SubmissionStatus::Complete)
     }
@@ -125,21 +112,16 @@ impl GpuSubmission for CompletedSubmission {
 
 /// Already complete. This is the case for synchronous and reference backends.
 pub struct CompletedReadback {
-    cycle_id: u64,
     bytes: Vec<u8>,
 }
 
 impl CompletedReadback {
-    pub fn new(cycle_id: u64, bytes: Vec<u8>) -> Self {
-        Self { cycle_id, bytes }
+    pub fn new(bytes: Vec<u8>) -> Self {
+        Self { bytes }
     }
 }
 
 impl GpuSubmission for CompletedReadback {
-    fn cycle_id(&self) -> u64 {
-        self.cycle_id
-    }
-
     fn poll(&self) -> Result<SubmissionStatus> {
         Ok(SubmissionStatus::Complete)
     }
@@ -175,18 +157,17 @@ mod tests {
 
     #[test]
     fn completed_readback_returns_bytes_and_rejects_wrong_sized_destinations() {
-        let readback: ReadSubmission = Box::new(CompletedReadback::new(7, vec![1, 2, 3]));
-        assert_eq!(readback.cycle_id(), 7);
+        let readback: ReadSubmission = Box::new(CompletedReadback::new(vec![1, 2, 3]));
         assert_eq!(readback.poll().unwrap(), SubmissionStatus::Complete);
         assert_eq!(readback.into_bytes().unwrap(), vec![1, 2, 3]);
 
-        let readback: ReadSubmission = Box::new(CompletedReadback::new(8, vec![4, 5]));
+        let readback: ReadSubmission = Box::new(CompletedReadback::new(vec![4, 5]));
         let mut dst = [0u8; 2];
         readback.read_into(&mut dst).unwrap();
         assert_eq!(dst, [4, 5]);
 
         for len in [0, 1, 3] {
-            let readback: ReadSubmission = Box::new(CompletedReadback::new(1, vec![4, 5]));
+            let readback: ReadSubmission = Box::new(CompletedReadback::new(vec![4, 5]));
             let mut dst = vec![9; len];
             assert!(readback.read_into(&mut dst).is_err());
             assert_eq!(dst, vec![9; len]);

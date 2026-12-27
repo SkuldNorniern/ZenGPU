@@ -10,21 +10,19 @@ use zengpu_hal::{
 impl GpuDevice for VulkanDevice {
     fn submit_read_buffer(
         &self,
-        cycle_id: u64,
         buffer: BufferHandle,
         offset: u64,
         len: u64,
     ) -> Result<ReadSubmission> {
-        self.submit_read_buffer_impl(cycle_id, buffer, offset, len)
+        self.submit_read_buffer_impl(buffer, offset, len)
     }
     fn submit_write_buffer(
         &self,
-        cycle_id: u64,
         buffer: BufferHandle,
         offset: u64,
         data: &[u8],
     ) -> Result<Submission> {
-        self.submit_write_buffer_impl(cycle_id, buffer, offset, data)
+        self.submit_write_buffer_impl(buffer, offset, data)
     }
     fn backend(&self) -> BackendPreference {
         BackendPreference::Vulkan
@@ -1273,45 +1271,42 @@ impl GpuDevice for VulkanDevice {
         result
     }
 
-    fn submit_batch(&self, cycle_id: u64, ops: &[DispatchOp<'_>]) -> Result<Submission> {
-        self.submit_compute_batch_async(cycle_id, ops)
+    fn submit_batch(&self, ops: &[DispatchOp<'_>]) -> Result<Submission> {
+        self.submit_compute_batch_async(ops)
     }
 
-    fn submit_compute_ops(&self, cycle_id: u64, ops: &[ComputeOp<'_>]) -> Result<Submission> {
-        self.submit_mixed_compute_async(cycle_id, ops)
+    fn submit_compute_ops(&self, ops: &[ComputeOp<'_>]) -> Result<Submission> {
+        self.submit_mixed_compute_async(ops)
     }
 
     fn submit_compute_async(
         &self,
-        cycle_id: u64,
         ops: &[ComputeOp<'_>],
         waits: &[QueueTicket],
     ) -> Result<(Submission, QueueTicket)> {
         if self.inner.async_lane.is_none() {
-            let submission = self.submit_compute_ops_after(cycle_id, ops, waits)?;
+            let submission = self.submit_compute_ops_after(ops, waits)?;
             return Ok((submission, QueueTicket::COMPLETE));
         }
-        self.submit_mixed_compute_on(Lane::Async, cycle_id, ops, waits)
+        self.submit_mixed_compute_on(Lane::Async, ops, waits)
     }
 
     fn submit_compute_ops_after(
         &self,
-        cycle_id: u64,
         ops: &[ComputeOp<'_>],
         waits: &[QueueTicket],
     ) -> Result<Submission> {
-        self.submit_mixed_compute_on(Lane::Main, cycle_id, ops, waits)
+        self.submit_mixed_compute_on(Lane::Main, ops, waits)
             .map(|(submission, _)| submission)
     }
 
     fn submit_copy_async(
         &self,
-        cycle_id: u64,
         copies: &[BufferCopyOp],
         waits: &[QueueTicket],
     ) -> Result<(Submission, QueueTicket)> {
         let ops: Vec<ComputeOp<'_>> = copies.iter().copied().map(ComputeOp::CopyBuffer).collect();
-        self.submit_compute_async(cycle_id, &ops, waits)
+        self.submit_compute_async(&ops, waits)
     }
 
     fn create_timestamp_pool(&self, count: u32) -> Result<QueryPoolHandle> {

@@ -303,7 +303,7 @@ impl VulkanDevice {
             })?;
             (tex.image, tex.resting, tex.mip_levels, tex.array_layers)
         };
-        let (initialization, _) = self.one_shot_submit_tracked(0, &[], |dev, cmd| {
+        let (initialization, _) = self.one_shot_submit_tracked(&[], |dev, cmd| {
             let to_resting = vk::ImageMemoryBarrier {
                 old_layout: vk::ImageLayout::UNDEFINED,
                 new_layout: resting,
@@ -496,7 +496,7 @@ impl VulkanDevice {
                 targets.push((texture, tex.image, view, tex.mip_levels, tex.array_layers));
             }
         }
-        let (initialization, _) = self.one_shot_submit_tracked(0, &[], |dev, cmd| {
+        let (initialization, _) = self.one_shot_submit_tracked(&[], |dev, cmd| {
             let to_general: Vec<_> = targets
                 .iter()
                 .map(|&(_, image, _, levels, layers)| vk::ImageMemoryBarrier {

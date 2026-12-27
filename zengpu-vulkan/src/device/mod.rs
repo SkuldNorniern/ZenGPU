@@ -786,7 +786,7 @@ mod tests {
                 dst_offset: 0,
                 len: 16,
             });
-            late = Some(dev.submit_compute_async(9, &[copy], &[]).unwrap());
+            late = Some(dev.submit_compute_async(&[copy], &[]).unwrap());
         })
         .unwrap();
         let (_submission, _) = late.unwrap();
@@ -868,7 +868,7 @@ mod tests {
             },
             grid: [1, 1, 1],
         })];
-        dev.submit_compute_ops(1, &ops)
+        dev.submit_compute_ops(&ops)
             .unwrap()
             .wait(Duration::from_secs(10))
             .unwrap();
@@ -3053,7 +3053,7 @@ mod tests {
         list.set_vertex_buffer(0, vertex, 0);
         let serial = device.submit_list(list).unwrap();
         let data: Vec<u8> = (1..=16).collect();
-        let write = device.submit_write_buffer(0, vertex, 0, &data).unwrap();
+        let write = device.submit_write_buffer(vertex, 0, &data).unwrap();
         write.wait(Duration::from_secs(5)).unwrap();
         device.wait_serial(serial).unwrap();
         assert_eq!(device.read_buffer(vertex, 0, 16).unwrap(), data);
@@ -3923,7 +3923,7 @@ mod tests {
             ComputeOp::Timestamp { pool, index: 1 },
         ];
         device
-            .submit_compute_ops(1, &ops)
+            .submit_compute_ops(&ops)
             .unwrap()
             .wait(Duration::from_secs(10))
             .unwrap();
@@ -3931,7 +3931,7 @@ mod tests {
         assert!(times[1] > times[0], "{times:?}");
 
         let out_of_range = ComputeOp::Timestamp { pool, index: 2 };
-        assert!(device.submit_compute_ops(2, &[out_of_range]).is_err());
+        assert!(device.submit_compute_ops(&[out_of_range]).is_err());
 
         device.destroy_buffer(out);
         device.destroy_pipeline(pipeline);
@@ -3988,7 +3988,7 @@ mod tests {
         ];
         let started = Instant::now();
         device
-            .submit_compute_ops(1, &ops)
+            .submit_compute_ops(&ops)
             .unwrap()
             .wait(Duration::from_secs(30))
             .unwrap();
@@ -4038,17 +4038,17 @@ mod tests {
             dst_offset: 0,
             len: bytes,
         };
-        let (first, t1) = device.submit_copy_async(1, &[copy(a, b)], &[]).unwrap();
-        let (second, t2) = device.submit_copy_async(2, &[copy(b, c)], &[t1]).unwrap();
+        let (first, t1) = device.submit_copy_async(&[copy(a, b)], &[]).unwrap();
+        let (second, t2) = device.submit_copy_async(&[copy(b, c)], &[t1]).unwrap();
         device.wait_ticket(t2, Duration::from_secs(30)).unwrap();
         first.wait(Duration::from_secs(30)).unwrap();
         second.wait(Duration::from_secs(30)).unwrap();
         assert_eq!(device.read_buffer(c, 0, bytes).unwrap(), data);
 
         let after = make();
-        let (copying, ticket) = device.submit_copy_async(3, &[copy(a, b)], &[]).unwrap();
+        let (copying, ticket) = device.submit_copy_async(&[copy(a, b)], &[]).unwrap();
         let follow = device
-            .submit_compute_ops_after(4, &[ComputeOp::CopyBuffer(copy(b, after))], &[ticket])
+            .submit_compute_ops_after(&[ComputeOp::CopyBuffer(copy(b, after))], &[ticket])
             .unwrap();
         follow.wait(Duration::from_secs(30)).unwrap();
         copying.wait(Duration::from_secs(30)).unwrap();
@@ -5138,7 +5138,6 @@ mod tests {
         const WARM: usize = 3;
         const REPS: usize = 31;
         let mut out = Vec::new();
-        let mut cycle = 0u64;
 
         let bytes = 64u64 << 20;
         let src = device
@@ -5156,7 +5155,6 @@ mod tests {
             })
             .unwrap();
         let ms = median_ms(WARM, REPS, || {
-            cycle += 1;
             let op = ComputeOp::CopyBuffer(BufferCopyOp {
                 src,
                 src_offset: 0,
@@ -5165,7 +5163,7 @@ mod tests {
                 len: bytes,
             });
             device
-                .submit_compute_ops(cycle, &[op])
+                .submit_compute_ops(&[op])
                 .unwrap()
                 .wait(WAIT)
                 .unwrap();
@@ -5193,7 +5191,6 @@ mod tests {
         let buffers = [input.index(), output.index()];
         let scalars = [Scalar::U32(n)];
         let ms = median_ms(WARM, REPS, || {
-            cycle += 1;
             let ops: Vec<ComputeOp> = (0..4)
                 .map(|_| {
                     ComputeOp::Dispatch(DispatchOp {
@@ -5208,11 +5205,7 @@ mod tests {
                     })
                 })
                 .collect();
-            device
-                .submit_compute_ops(cycle, &ops)
-                .unwrap()
-                .wait(WAIT)
-                .unwrap();
+            device.submit_compute_ops(&ops).unwrap().wait(WAIT).unwrap();
         });
         out.push(("compute 4x scale, 128 MiB in/out".to_string(), ms));
         device.destroy_pipeline(pipeline);
@@ -5398,7 +5391,7 @@ mod tests {
             })
             .collect();
         let t = Instant::now();
-        let sub = dev.submit_batch(0, &ops).unwrap();
+        let sub = dev.submit_batch(&ops).unwrap();
         println!(
             "vulkan: enqueue N dispatches (CPU) {:.2} us",
             per(t.elapsed())
@@ -5557,37 +5550,33 @@ mod tests {
         let bytes = unsafe { from_raw_parts(values.as_ptr() as *const u8, values.len() * 4) };
         dev.write_buffer(upload, 0, bytes).unwrap();
         let submission = dev
-            .submit_compute_ops(
-                0x4d_49_58_45_44,
-                &[
-                    ComputeOp::CopyBuffer(zengpu_hal::BufferCopyOp {
-                        src: upload,
-                        src_offset: 0,
-                        dst: input,
-                        dst_offset: 0,
-                        len: size,
-                    }),
-                    ComputeOp::Dispatch(DispatchOp {
-                        pipeline,
-                        bindings: Bindings {
-                            buffers: &[input.index(), output.index()],
-                            textures: &[],
-                            images: &[],
-                            scalars: &[Scalar::U32(N)],
-                        },
-                        grid: [1, 1, 1],
-                    }),
-                    ComputeOp::CopyBuffer(zengpu_hal::BufferCopyOp {
-                        src: output,
-                        src_offset: 0,
-                        dst: readback,
-                        dst_offset: 0,
-                        len: size,
-                    }),
-                ],
-            )
+            .submit_compute_ops(&[
+                ComputeOp::CopyBuffer(zengpu_hal::BufferCopyOp {
+                    src: upload,
+                    src_offset: 0,
+                    dst: input,
+                    dst_offset: 0,
+                    len: size,
+                }),
+                ComputeOp::Dispatch(DispatchOp {
+                    pipeline,
+                    bindings: Bindings {
+                        buffers: &[input.index(), output.index()],
+                        textures: &[],
+                        images: &[],
+                        scalars: &[Scalar::U32(N)],
+                    },
+                    grid: [1, 1, 1],
+                }),
+                ComputeOp::CopyBuffer(zengpu_hal::BufferCopyOp {
+                    src: output,
+                    src_offset: 0,
+                    dst: readback,
+                    dst_offset: 0,
+                    len: size,
+                }),
+            ])
             .unwrap();
-        assert_eq!(submission.cycle_id(), 0x4d_49_58_45_44);
         submission.wait(Duration::from_secs(5)).unwrap();
         let actual = dev.read_buffer(readback, 0, size).unwrap();
         for (index, bytes) in actual.as_chunks::<4>().0.iter().enumerate() {
@@ -5732,15 +5721,14 @@ mod tests {
                 memory: MemoryUsage::GpuOnly,
             })
             .unwrap();
-        let first = dev.submit_write_buffer(1, gpu, 0, &[1; 16]).unwrap();
+        let first = dev.submit_write_buffer(gpu, 0, &[1; 16]).unwrap();
         // overlapping, queued after the first: its bytes win where they meet
-        let second = dev.submit_write_buffer(2, gpu, 8, &[2; 8]).unwrap();
-        assert_eq!(second.cycle_id(), 2);
+        let second = dev.submit_write_buffer(gpu, 8, &[2; 8]).unwrap();
         second.wait(Duration::from_secs(5)).unwrap();
         first.wait(Duration::from_secs(5)).unwrap();
         let read = dev.read_buffer(gpu, 0, 16).unwrap();
         assert_eq!(read, [[1; 8], [2; 8]].concat());
-        assert!(dev.submit_write_buffer(3, gpu, 12, &[0; 8]).is_err());
+        assert!(dev.submit_write_buffer(gpu, 12, &[0; 8]).is_err());
         let mapped = dev
             .create_buffer(BufferDesc {
                 size: 4,
@@ -5748,7 +5736,7 @@ mod tests {
                 memory: MemoryUsage::Upload,
             })
             .unwrap();
-        let done = dev.submit_write_buffer(4, mapped, 0, &[7; 4]).unwrap();
+        let done = dev.submit_write_buffer(mapped, 0, &[7; 4]).unwrap();
         assert_eq!(done.poll().unwrap(), zengpu_hal::SubmissionStatus::Complete);
         dev.destroy_buffer(gpu);
         dev.destroy_buffer(mapped);
@@ -5805,7 +5793,7 @@ mod tests {
             .unwrap();
         dev.write_buffer(counter, 0, &[0; 16]).unwrap();
         let run = |ops: &[ComputeOp<'_>]| {
-            dev.submit_compute_ops(7, ops)
+            dev.submit_compute_ops(ops)
                 .unwrap()
                 .wait(Duration::from_secs(5))
                 .unwrap();
@@ -5850,7 +5838,7 @@ mod tests {
                 args: from,
                 offset,
             });
-            assert!(dev.submit_compute_ops(8, &[op]).is_err(), "{offset}");
+            assert!(dev.submit_compute_ops(&[op]).is_err(), "{offset}");
         }
         for buffer in [args, counter, readback] {
             dev.destroy_buffer(buffer);
@@ -5965,7 +5953,7 @@ mod tests {
                 grid: [1, 1, 1],
             }),
         ];
-        dev.submit_compute_ops(1, &ops)
+        dev.submit_compute_ops(&ops)
             .unwrap()
             .wait(Duration::from_secs(5))
             .unwrap();
@@ -6062,37 +6050,32 @@ mod tests {
         .unwrap();
 
         let submission = dev
-            .submit_batch(
-                0x4d_50_50_49,
-                &[
-                    DispatchOp {
-                        pipeline: add_pipeline,
-                        bindings: Bindings {
-                            buffers: &[a.index(), b.index(), sum.index()],
-                            textures: &[],
-                            images: &[],
-                            scalars: &[Scalar::U32(n)],
-                        },
-                        grid: [n.div_ceil(64), 1, 1],
+            .submit_batch(&[
+                DispatchOp {
+                    pipeline: add_pipeline,
+                    bindings: Bindings {
+                        buffers: &[a.index(), b.index(), sum.index()],
+                        textures: &[],
+                        images: &[],
+                        scalars: &[Scalar::U32(n)],
                     },
-                    DispatchOp {
-                        pipeline: relu_pipeline,
-                        bindings: Bindings {
-                            buffers: &[sum.index(), out.index()],
-                            textures: &[],
-                            images: &[],
-                            scalars: &[Scalar::U32(n)],
-                        },
-                        grid: [n.div_ceil(64), 1, 1],
+                    grid: [n.div_ceil(64), 1, 1],
+                },
+                DispatchOp {
+                    pipeline: relu_pipeline,
+                    bindings: Bindings {
+                        buffers: &[sum.index(), out.index()],
+                        textures: &[],
+                        images: &[],
+                        scalars: &[Scalar::U32(n)],
                     },
-                ],
-            )
+                    grid: [n.div_ceil(64), 1, 1],
+                },
+            ])
             .unwrap();
-        assert_eq!(submission.cycle_id(), 0x4d_50_50_49);
         let second_out = dev.create_buffer(storage_rw(n as u64 * 4)).unwrap();
         let second_submission = dev
             .submit(
-                0x4d_50_50_4a,
                 relu_pipeline,
                 Bindings {
                     buffers: &[a.index(), second_out.index()],
@@ -6204,7 +6187,7 @@ mod tests {
             },
             grid: [1, 1, 1],
         });
-        let (fill_submission, ticket) = dev.submit_compute_async(1, &[fill], &[]).unwrap();
+        let (fill_submission, ticket) = dev.submit_compute_async(&[fill], &[]).unwrap();
         let copy = ComputeOp::CopyBuffer(BufferCopyOp {
             src: out,
             src_offset: 0,
@@ -6212,7 +6195,7 @@ mod tests {
             dst_offset: 0,
             len: bytes,
         });
-        let copy_submission = dev.submit_compute_ops_after(2, &[copy], &[ticket]).unwrap();
+        let copy_submission = dev.submit_compute_ops_after(&[copy], &[ticket]).unwrap();
         copy_submission.wait(Duration::from_secs(5)).unwrap();
         dev.wait_ticket(ticket, Duration::from_secs(5)).unwrap();
         assert_eq!(dev.poll_ticket(ticket).unwrap(), SubmissionStatus::Complete);

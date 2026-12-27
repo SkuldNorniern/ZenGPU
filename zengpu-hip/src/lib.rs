@@ -1077,14 +1077,11 @@ impl HipCore {
     /// are locked once per batch.
     fn submit<T>(
         self: &Arc<Self>,
-        cycle_id: u64,
         ops: &[T],
         touched: impl Fn(&BufferTable, &T, &mut Vec<(usize, bool)>),
         enqueue: impl Fn(&Self, HipStream, &PipelineTable, &BufferTable, &T) -> Result<()>,
     ) -> Result<Submission> {
-        Ok(self
-            .submit_on(Lane::Compute, cycle_id, ops, &[], touched, enqueue)?
-            .0)
+        Ok(self.submit_on(Lane::Compute, ops, &[], touched, enqueue)?.0)
     }
 
     /// Like `submit` on `lane`, after `waits` complete on the GPU. The event is the completion
@@ -1092,14 +1089,13 @@ impl HipCore {
     fn submit_on<T>(
         self: &Arc<Self>,
         lane: Lane,
-        cycle_id: u64,
         ops: &[T],
         waits: &[QueueTicket],
         touched: impl Fn(&BufferTable, &T, &mut Vec<(usize, bool)>),
         enqueue: impl Fn(&Self, HipStream, &PipelineTable, &BufferTable, &T) -> Result<()>,
     ) -> Result<(Submission, Option<Arc<OwnedEvent>>)> {
         if ops.is_empty() && waits.is_empty() {
-            return Ok((Box::new(CompletedSubmission::new(cycle_id)), None));
+            return Ok((Box::new(CompletedSubmission), None));
         }
         let wait_events = self.resolve_tickets(waits)?;
         let mut list = Vec::new();
@@ -1110,7 +1106,7 @@ impl HipCore {
             }
         }
         let stream = self.lane_stream(lane);
-        let submission = self.record(cycle_id, lane, None, &accesses(list), |core| {
+        let submission = self.record(lane, None, &accesses(list), |core| {
             for event in &wait_events {
                 unsafe {
                     core.check(
@@ -1174,19 +1170,17 @@ impl HipCore {
     /// Runs `enqueue` after other lanes' queued work on `touched`. Keeps `lease` alive until done.
     fn record(
         self: &Arc<Self>,
-        cycle_id: u64,
         lane: Lane,
         lease: Option<PinnedLease>,
         touched: &[(usize, bool)],
         enqueue: impl FnOnce(&Self) -> Result<()>,
     ) -> Result<HipSubmission> {
         let _queue = lock(&self.queue)?;
-        self.record_locked(cycle_id, lane, lease, touched, enqueue)
+        self.record_locked(lane, lease, touched, enqueue)
     }
 
     fn record_locked(
         self: &Arc<Self>,
-        cycle_id: u64,
         lane: Lane,
         lease: Option<PinnedLease>,
         touched: &[(usize, bool)],
@@ -1221,7 +1215,6 @@ impl HipCore {
 
         match recorded {
             Ok(event) => Ok(HipSubmission {
-                cycle_id,
                 core: Arc::clone(self),
                 event: Mutex::new(Some(event)),
                 lease,
@@ -1386,7 +1379,6 @@ impl TicketTable {
 }
 
 struct HipSubmission {
-    cycle_id: u64,
     core: Arc<HipCore>,
     event: Mutex<Option<Arc<OwnedEvent>>>,
     /// Dropped only after the event completes.
@@ -1436,10 +1428,6 @@ impl HipSubmission {
 }
 
 impl GpuSubmission for HipSubmission {
-    fn cycle_id(&self) -> u64 {
-        self.cycle_id
-    }
-
     fn poll(&self) -> Result<SubmissionStatus> {
         self.query()
     }
@@ -1522,10 +1510,6 @@ impl HipReadback {
 }
 
 impl GpuSubmission for HipReadback {
-    fn cycle_id(&self) -> u64 {
-        self.sub.cycle_id
-    }
-
     fn poll(&self) -> Result<SubmissionStatus> {
         self.sub.poll()
     }
@@ -1802,7 +1786,6 @@ impl HipDevice {
 impl HipDevice {
     fn transfer(
         &self,
-        cycle_id: u64,
         buffer: BufferHandle,
         offset: u64,
         host: HostBuffer,
@@ -1813,17 +1796,11 @@ impl HipDevice {
             self.core.synchronize()?;
             if upload {
                 self.write_buffer(buffer, offset, host.as_bytes())?;
-                return Ok(HostTransfer::new(
-                    Box::new(CompletedSubmission::new(cycle_id)),
-                    host,
-                ));
+                return Ok(HostTransfer::new(Box::new(CompletedSubmission), host));
             }
             let mut host = host;
             self.read_buffer_into(buffer, offset, host.as_bytes_mut())?;
-            return Ok(HostTransfer::new(
-                Box::new(CompletedSubmission::new(cycle_id)),
-                host,
-            ));
+            return Ok(HostTransfer::new(Box::new(CompletedSubmission), host));
         };
         let host_ptr = pinned.ptr();
         let len = pinned.len();
@@ -1837,12 +1814,9 @@ impl HipDevice {
         }
         let offset = checked_range(offset, len as u64, buf.size, "host transfer")?;
         let lane = if upload { Lane::Upload } else { Lane::Download };
-        let recorded = self.core.record_locked(
-            cycle_id,
-            lane,
-            None,
-            &[(buf.ptr as usize, upload)],
-            |core| {
+        let recorded = self
+            .core
+            .record_locked(lane, None, &[(buf.ptr as usize, upload)], |core| {
                 // SAFETY: streams and event belong to the active device. A download waits for
                 // all main compute queued before it; an upload is ordered by buffer hazards only,
                 // so it does not stall behind unrelated compute.
@@ -1877,8 +1851,7 @@ impl HipDevice {
                     }
                 }
                 Ok(())
-            },
-        );
+            });
         match recorded {
             Ok(sub) => Ok(HostTransfer::new(Box::new(sub), host)),
             Err(error) => {
@@ -1894,7 +1867,6 @@ impl HipDevice {
     fn submit_compute_on(
         &self,
         lane: Lane,
-        cycle_id: u64,
         ops: &[ComputeOp<'_>],
         waits: &[QueueTicket],
     ) -> Result<(Submission, Option<Arc<OwnedEvent>>)> {
@@ -1912,7 +1884,6 @@ impl HipDevice {
             };
         self.core.submit_on(
             lane,
-            cycle_id,
             ops,
             waits,
             touches,
@@ -2098,17 +2069,16 @@ impl GpuDevice for HipDevice {
     }
 
     fn write_buffer(&self, buffer: BufferHandle, offset: u64, data: &[u8]) -> Result<()> {
-        self.submit_write_buffer(0, buffer, offset, data)?
+        self.submit_write_buffer(buffer, offset, data)?
             .wait(Duration::MAX)
     }
 
     fn read_buffer(&self, buffer: BufferHandle, offset: u64, len: u64) -> Result<Vec<u8>> {
-        self.submit_read_buffer(0, buffer, offset, len)?
-            .into_bytes()
+        self.submit_read_buffer(buffer, offset, len)?.into_bytes()
     }
 
     fn read_buffer_into(&self, buffer: BufferHandle, offset: u64, dst: &mut [u8]) -> Result<()> {
-        self.submit_read_buffer(0, buffer, offset, dst.len() as u64)?
+        self.submit_read_buffer(buffer, offset, dst.len() as u64)?
             .read_into(dst)
     }
 
@@ -2120,16 +2090,13 @@ impl GpuDevice for HipDevice {
         dst_offset: u64,
         len: u64,
     ) -> Result<()> {
-        self.submit_compute_ops(
-            0,
-            &[ComputeOp::CopyBuffer(BufferCopyOp {
-                src,
-                src_offset,
-                dst,
-                dst_offset,
-                len,
-            })],
-        )?
+        self.submit_compute_ops(&[ComputeOp::CopyBuffer(BufferCopyOp {
+            src,
+            src_offset,
+            dst,
+            dst_offset,
+            len,
+        })])?
         .wait(Duration::MAX)
     }
 
@@ -2515,26 +2482,25 @@ impl GpuDevice for HipDevice {
     }
 
     fn dispatch_batch(&self, ops: &[DispatchOp<'_>]) -> Result<()> {
-        self.submit_batch(0, ops)?.wait(Duration::MAX)
+        self.submit_batch(ops)?.wait(Duration::MAX)
     }
 
-    fn submit_batch(&self, cycle_id: u64, ops: &[DispatchOp<'_>]) -> Result<Submission> {
+    fn submit_batch(&self, ops: &[DispatchOp<'_>]) -> Result<Submission> {
         self.core
-            .submit(cycle_id, ops, HipCore::dispatch_touches, HipCore::launch)
+            .submit(ops, HipCore::dispatch_touches, HipCore::launch)
     }
 
-    fn submit_compute_ops(&self, cycle_id: u64, ops: &[ComputeOp<'_>]) -> Result<Submission> {
-        self.submit_compute_on(Lane::Compute, cycle_id, ops, &[])
+    fn submit_compute_ops(&self, ops: &[ComputeOp<'_>]) -> Result<Submission> {
+        self.submit_compute_on(Lane::Compute, ops, &[])
             .map(|(submission, _)| submission)
     }
 
     fn submit_compute_async(
         &self,
-        cycle_id: u64,
         ops: &[ComputeOp<'_>],
         waits: &[QueueTicket],
     ) -> Result<(Submission, QueueTicket)> {
-        let (submission, event) = self.submit_compute_on(Lane::Async, cycle_id, ops, waits)?;
+        let (submission, event) = self.submit_compute_on(Lane::Async, ops, waits)?;
         let ticket = match event {
             Some(event) => self.core.issue_ticket(event)?,
             None => QueueTicket::COMPLETE,
@@ -2544,28 +2510,25 @@ impl GpuDevice for HipDevice {
 
     fn submit_compute_ops_after(
         &self,
-        cycle_id: u64,
         ops: &[ComputeOp<'_>],
         waits: &[QueueTicket],
     ) -> Result<Submission> {
-        self.submit_compute_on(Lane::Compute, cycle_id, ops, waits)
+        self.submit_compute_on(Lane::Compute, ops, waits)
             .map(|(submission, _)| submission)
     }
 
     fn submit_copy_async(
         &self,
-        cycle_id: u64,
         copies: &[BufferCopyOp],
         waits: &[QueueTicket],
     ) -> Result<(Submission, QueueTicket)> {
         let ops: Vec<ComputeOp<'_>> = copies.iter().copied().map(ComputeOp::CopyBuffer).collect();
-        let (submission, event) = self.submit_compute_on(Lane::Copy, cycle_id, &ops, waits)?;
+        let (submission, event) = self.submit_compute_on(Lane::Copy, &ops, waits)?;
         self.ticket_for(submission, event)
     }
 
     fn submit_copy_from_peer(
         &self,
-        cycle_id: u64,
         copy: PeerCopyOp,
         src_device: &dyn GpuDevice,
         waits: &[QueueTicket],
@@ -2574,7 +2537,7 @@ impl GpuDevice for HipDevice {
             .as_any()
             .downcast_ref::<HipDevice>()
             .ok_or_else(|| GpuError::Unsupported("hip: peer source is not a HIP device".into()))?;
-        let (submission, event) = self.peer_copy_async(cycle_id, src_device, copy, waits)?;
+        let (submission, event) = self.peer_copy_async(src_device, copy, waits)?;
         self.ticket_for(submission, event)
     }
 
@@ -2675,29 +2638,21 @@ impl GpuDevice for HipDevice {
         )?))
     }
 
-    fn upload(
-        &self,
-        cycle_id: u64,
-        buffer: BufferHandle,
-        offset: u64,
-        host: HostBuffer,
-    ) -> Result<HostTransfer> {
-        self.transfer(cycle_id, buffer, offset, host, true)
+    fn upload(&self, buffer: BufferHandle, offset: u64, host: HostBuffer) -> Result<HostTransfer> {
+        self.transfer(buffer, offset, host, true)
     }
 
     fn download(
         &self,
-        cycle_id: u64,
         buffer: BufferHandle,
         offset: u64,
         host: HostBuffer,
     ) -> Result<HostTransfer> {
-        self.transfer(cycle_id, buffer, offset, host, false)
+        self.transfer(buffer, offset, host, false)
     }
 
     fn submit_write_buffer(
         &self,
-        cycle_id: u64,
         buffer: BufferHandle,
         offset: u64,
         data: &[u8],
@@ -2705,43 +2660,40 @@ impl GpuDevice for HipDevice {
         let buf = self.core.buffer(buffer)?;
         let offset = checked_range(offset, data.len() as u64, buf.size, "write")?;
         if data.is_empty() {
-            return Ok(Box::new(CompletedSubmission::new(cycle_id)));
+            return Ok(Box::new(CompletedSubmission));
         }
         self.core.activate()?;
         let lease = self.core.pinned.lease(data.len())?;
         let staging = lease.ptr();
         let touched = [(buf.ptr as usize, true)];
         let lane = self.core.write_lane(buf.ptr as usize)?;
-        let sub = self
-            .core
-            .record(cycle_id, lane, Some(lease), &touched, |core| {
-                let stream = core.lane_stream(lane);
-                for (i, chunk) in data.chunks(STAGE_CHUNK).enumerate() {
-                    let at = i * STAGE_CHUNK;
-                    unsafe {
-                        // SAFETY: the lease holds `data.len()` bytes, and this
-                        let src = staging.add(at);
-                        ptr::copy_nonoverlapping(chunk.as_ptr(), src, chunk.len());
-                        core.check(
-                            hipMemcpyAsync(
-                                (buf.ptr as *mut u8).add(offset + at) as *mut c_void,
-                                src as *const c_void,
-                                chunk.len(),
-                                buf.copy_kind(HIP_MEMCPY_H2D),
-                                stream,
-                            ),
-                            "hipMemcpyAsync H→D",
-                        )?;
-                    }
+        let sub = self.core.record(lane, Some(lease), &touched, |core| {
+            let stream = core.lane_stream(lane);
+            for (i, chunk) in data.chunks(STAGE_CHUNK).enumerate() {
+                let at = i * STAGE_CHUNK;
+                unsafe {
+                    // SAFETY: the lease holds `data.len()` bytes, and this
+                    let src = staging.add(at);
+                    ptr::copy_nonoverlapping(chunk.as_ptr(), src, chunk.len());
+                    core.check(
+                        hipMemcpyAsync(
+                            (buf.ptr as *mut u8).add(offset + at) as *mut c_void,
+                            src as *const c_void,
+                            chunk.len(),
+                            buf.copy_kind(HIP_MEMCPY_H2D),
+                            stream,
+                        ),
+                        "hipMemcpyAsync H→D",
+                    )?;
                 }
-                Ok(())
-            })?;
+            }
+            Ok(())
+        })?;
         Ok(Box::new(sub))
     }
 
     fn submit_read_buffer(
         &self,
-        cycle_id: u64,
         buffer: BufferHandle,
         offset: u64,
         len: u64,
@@ -2756,18 +2708,15 @@ impl GpuDevice for HipDevice {
         let offset = checked_range(offset, len, buf.size, "read")?;
         let len = len as usize;
         if len == 0 {
-            return Ok(Box::new(CompletedReadback::new(cycle_id, Vec::new())));
+            return Ok(Box::new(CompletedReadback::new(Vec::new())));
         }
         self.core.activate()?;
         let lease = self.core.pinned.lease(len)?;
         let dst = lease.ptr();
         let touched = [(buf.ptr as usize, false)];
-        let sub = self.core.record(
-            cycle_id,
-            Lane::Download,
-            Some(lease),
-            &touched,
-            |core| unsafe {
+        let sub = self
+            .core
+            .record(Lane::Download, Some(lease), &touched, |core| unsafe {
                 core.check(
                     hipMemcpyAsync(
                         dst as *mut c_void,
@@ -2778,8 +2727,7 @@ impl GpuDevice for HipDevice {
                     ),
                     "hipMemcpyAsync D→H",
                 )
-            },
-        )?;
+            })?;
         Ok(Box::new(HipReadback { sub, len }))
     }
 }
@@ -3044,13 +2992,13 @@ extern "C" __global__ __launch_bounds__(256) void spill(float* out) {
             })
         };
 
-        let main = device.submit_compute_ops(1, &[op(&ab_c)]).unwrap();
+        let main = device.submit_compute_ops(&[op(&ab_c)]).unwrap();
         let after_main = device.signal_ticket().unwrap();
         let (async_sub, after_async) = device
-            .submit_compute_async(2, &[op(&cc_d)], &[after_main])
+            .submit_compute_async(&[op(&cc_d)], &[after_main])
             .unwrap();
         let last = device
-            .submit_compute_ops_after(3, &[op(&db_e)], &[after_async])
+            .submit_compute_ops_after(&[op(&db_e)], &[after_async])
             .unwrap();
         device.wait_ticket(after_async, Duration::MAX).unwrap();
         assert_eq!(
@@ -3693,8 +3641,7 @@ extern "C" __global__ void fill(unsigned int* out, unsigned int value, unsigned 
                 len: u64::from(N) * 4,
             }),
         ];
-        let submission = device.submit_compute_ops(42, &ops).unwrap();
-        assert_eq!(submission.cycle_id(), 42);
+        let submission = device.submit_compute_ops(&ops).unwrap();
         device.destroy_pipeline(pipeline);
         device.destroy_shader(shader);
         device.destroy_buffer(src);
@@ -3988,7 +3935,7 @@ extern "C" __global__ void spin(unsigned int ticks) {
         );
         let mut host = device.allocate_host_buffer(bytes).unwrap();
         host.as_bytes_mut().fill(0x5a);
-        host = device.upload(0, buf, 0, host).unwrap().into_host().unwrap();
+        host = device.upload(buf, 0, host).unwrap().into_host().unwrap();
         let shader = device.create_shader(ShaderDesc::hip(SPIN)).unwrap();
         let pipeline = device
             .create_compute_pipeline(ComputePipelineDesc {
@@ -4003,29 +3950,21 @@ extern "C" __global__ void spin(unsigned int ticks) {
             ..Default::default()
         };
         device.dispatch(pipeline, bindings, [1, 1, 1]).unwrap();
-        host = device
-            .download(0, buf, 0, host)
-            .unwrap()
-            .into_host()
-            .unwrap();
+        host = device.download(buf, 0, host).unwrap().into_host().unwrap();
         let mut copies = Vec::new();
         let mut kernels = Vec::new();
         let mut totals = Vec::new();
         for _ in 0..7 {
             let start = Instant::now();
-            host = device
-                .download(0, buf, 0, host)
-                .unwrap()
-                .into_host()
-                .unwrap();
+            host = device.download(buf, 0, host).unwrap().into_host().unwrap();
             copies.push(start.elapsed().as_secs_f64());
             let start = Instant::now();
             device.dispatch(pipeline, bindings, [1, 1, 1]).unwrap();
             kernels.push(start.elapsed().as_secs_f64());
             let start = Instant::now();
             // Capture earlier compute first, then run later independent compute beside the copy.
-            let copy = device.download(0, buf, 0, host).unwrap();
-            let compute = device.submit(0, pipeline, bindings, [1, 1, 1]).unwrap();
+            let copy = device.download(buf, 0, host).unwrap();
+            let compute = device.submit(pipeline, bindings, [1, 1, 1]).unwrap();
             let first_ticket = device.signal_ticket().unwrap();
             compute.wait(Duration::from_secs(10)).unwrap();
             host = copy.into_host().unwrap();
@@ -4082,7 +4021,6 @@ extern "C" __global__ void spin(unsigned int ticks) {
         let work = || {
             device
                 .submit(
-                    0,
                     pipeline,
                     Bindings {
                         scalars: &ticks,
@@ -4138,7 +4076,7 @@ extern "C" __global__ void increment(unsigned int* out) {
         host.as_bytes_mut()
             .copy_from_slice(&41u32.to_ne_bytes().repeat(64));
         let original = host.as_bytes().as_ptr() as usize;
-        let upload = device.upload(71, buf, 0, host).unwrap();
+        let upload = device.upload(buf, 0, host).unwrap();
         let shader = device.create_shader(ShaderDesc::hip(INCREMENT)).unwrap();
         let pipeline = device
             .create_compute_pipeline(ComputePipelineDesc {
@@ -4152,15 +4090,14 @@ extern "C" __global__ void increment(unsigned int* out) {
             buffers: &slots,
             ..Default::default()
         };
-        let first = device.submit(72, pipeline, bindings, [1, 1, 1]).unwrap();
+        let first = device.submit(pipeline, bindings, [1, 1, 1]).unwrap();
         let ticket = device.signal_ticket().unwrap();
         let host = upload.into_host().unwrap();
         assert_eq!(host.as_bytes().as_ptr() as usize, original);
-        let download = device.download(73, buf, 0, host).unwrap();
+        let download = device.download(buf, 0, host).unwrap();
         // The later write must wait for the download to finish reading the buffer.
         let (later, _) = device
             .submit_compute_async(
-                74,
                 &[ComputeOp::Dispatch(DispatchOp {
                     pipeline,
                     bindings,
@@ -4172,7 +4109,6 @@ extern "C" __global__ void increment(unsigned int* out) {
         device.destroy_buffer(buf);
         device.destroy_pipeline(pipeline);
         device.destroy_shader(shader);
-        assert_eq!(download.cycle_id(), 73);
         download.wait(Duration::from_secs(10)).unwrap();
         assert_eq!(download.poll().unwrap(), SubmissionStatus::Complete);
         let host = download.into_host().unwrap();
@@ -4197,36 +4133,32 @@ extern "C" __global__ void increment(unsigned int* out) {
         );
         let storage = buffer(device.as_ref(), 16, BufferUsage::STORAGE);
         let host = || device.allocate_host_buffer(4).unwrap();
-        assert!(device.upload(0, buf, 13, host()).is_err());
-        assert!(device.download(0, buf, u64::MAX, host()).is_err());
-        assert!(device.download(0, storage, 0, host()).is_err());
+        assert!(device.upload(buf, 13, host()).is_err());
+        assert!(device.download(buf, u64::MAX, host()).is_err());
+        assert!(device.download(storage, 0, host()).is_err());
         assert!(device.allocate_host_buffer(usize::MAX).is_err());
         let empty = device.allocate_host_buffer(0).unwrap();
+        let empty = device.upload(buf, 16, empty).unwrap().into_host().unwrap();
         let empty = device
-            .upload(0, buf, 16, empty)
-            .unwrap()
-            .into_host()
-            .unwrap();
-        let empty = device
-            .download(0, buf, 16, empty)
+            .download(buf, 16, empty)
             .unwrap()
             .into_host()
             .unwrap();
         assert!(empty.as_bytes().is_empty());
         let ordinary: HostBuffer = Box::new(vec![7u8; 4]);
         let ordinary = device
-            .upload(0, buf, 4, ordinary)
+            .upload(buf, 4, ordinary)
             .unwrap()
             .into_host()
             .unwrap();
         let ordinary = device
-            .download(0, buf, 4, ordinary)
+            .download(buf, 4, ordinary)
             .unwrap()
             .into_host()
             .unwrap();
         assert_eq!(ordinary.as_bytes(), [7; 4]);
         device.destroy_buffer(buf);
-        assert!(device.download(0, buf, 0, host()).is_err());
+        assert!(device.download(buf, 0, host()).is_err());
         device.destroy_buffer(storage);
     }
 
@@ -4288,7 +4220,7 @@ extern "C" __global__ void increment(unsigned int* out) {
                     .unwrap()
                     .is_some()
             );
-            let read = dst_dev.submit_read_buffer(0, dst, 0, bytes as u64).unwrap();
+            let read = dst_dev.submit_read_buffer(dst, 0, bytes as u64).unwrap();
             if iteration % 2 == 0 {
                 src_dev.destroy_buffer(src);
                 dst_dev.destroy_buffer(dst);
@@ -4362,12 +4294,12 @@ extern "C" __global__ void increment(unsigned int* out) {
         ];
         assert_eq!(device.read_timestamp_pool(pool).unwrap(), None);
         device
-            .submit_compute_ops(1, &ops)
+            .submit_compute_ops(&ops)
             .unwrap()
             .wait(Duration::from_secs(30))
             .unwrap();
         let host_start = Instant::now();
-        let submission = device.submit_compute_ops(1, &ops).unwrap();
+        let submission = device.submit_compute_ops(&ops).unwrap();
         submission.wait(Duration::from_secs(30)).unwrap();
         let host_ns = host_start.elapsed().as_nanos() as u64;
         let ticks = device.read_timestamp_pool(pool).unwrap().unwrap();
@@ -4386,13 +4318,10 @@ extern "C" __global__ void increment(unsigned int* out) {
         let out_of_range = device.create_timestamp_pool(1).unwrap();
         assert!(
             device
-                .submit_compute_ops(
-                    2,
-                    &[ComputeOp::Timestamp {
-                        pool: out_of_range,
-                        index: 1
-                    }]
-                )
+                .submit_compute_ops(&[ComputeOp::Timestamp {
+                    pool: out_of_range,
+                    index: 1
+                }])
                 .is_err()
         );
         device.destroy_timestamp_pool(out_of_range);
@@ -4445,7 +4374,6 @@ extern "C" __global__ void increment(unsigned int* out) {
             let started = Instant::now();
             let (copy, ticket) = dst_dev
                 .submit_copy_from_peer(
-                    1,
                     peer_copy(dst, 0, src, 0, bytes as u64),
                     src_dev.as_ref(),
                     &[],
@@ -4464,7 +4392,7 @@ extern "C" __global__ void increment(unsigned int* out) {
                 len: bytes as u64,
             });
             let follow = dst_dev
-                .submit_compute_ops_after(2, &[wait_for_copy], &[ticket])
+                .submit_compute_ops_after(&[wait_for_copy], &[ticket])
                 .unwrap();
             follow.wait(Duration::from_secs(60)).unwrap();
             assert_eq!(copy.poll().unwrap(), SubmissionStatus::Complete);
@@ -4480,7 +4408,6 @@ extern "C" __global__ void increment(unsigned int* out) {
         src_dev.write_buffer(src, 0, &fresh).unwrap();
         let (copy, _) = dst_dev
             .submit_copy_from_peer(
-                3,
                 peer_copy(dst, 0, src, 0, bytes as u64),
                 src_dev.as_ref(),
                 &[],
@@ -4490,12 +4417,7 @@ extern "C" __global__ void increment(unsigned int* out) {
         drop(copy);
         let len = 3 << 20;
         let (part, _) = dst_dev
-            .submit_copy_from_peer(
-                5,
-                peer_copy(dst, 777, src, 12345, len),
-                src_dev.as_ref(),
-                &[],
-            )
+            .submit_copy_from_peer(peer_copy(dst, 777, src, 12345, len), src_dev.as_ref(), &[])
             .unwrap();
         part.wait(Duration::from_secs(30)).unwrap();
         let moved = dst_dev.read_buffer(dst, 0, bytes as u64).unwrap();
@@ -4507,7 +4429,6 @@ extern "C" __global__ void increment(unsigned int* out) {
         assert!(
             dst_dev
                 .submit_copy_from_peer(
-                    4,
                     peer_copy(dst, 0, src, 0, bytes as u64 + 1),
                     src_dev.as_ref(),
                     &[]
@@ -4541,13 +4462,13 @@ extern "C" __global__ void increment(unsigned int* out) {
             dst_offset: 0,
             len: bytes as u64,
         };
-        let (first, t1) = device.submit_copy_async(1, &[copy(a, b)], &[]).unwrap();
-        let (second, t2) = device.submit_copy_async(2, &[copy(b, c)], &[t1]).unwrap();
+        let (first, t1) = device.submit_copy_async(&[copy(a, b)], &[]).unwrap();
+        let (second, t2) = device.submit_copy_async(&[copy(b, c)], &[t1]).unwrap();
         device.wait_ticket(t2, Duration::from_secs(30)).unwrap();
         assert_eq!(second.poll().unwrap(), SubmissionStatus::Complete);
         assert_eq!(first.poll().unwrap(), SubmissionStatus::Complete);
         assert!(device.read_buffer(c, 0, bytes as u64).unwrap() == data);
-        let (none, ticket) = device.submit_copy_async(3, &[], &[]).unwrap();
+        let (none, ticket) = device.submit_copy_async(&[], &[]).unwrap();
         assert_eq!(none.poll().unwrap(), SubmissionStatus::Complete);
         assert_eq!(ticket, QueueTicket::COMPLETE);
         for handle in [a, b, c] {
@@ -4649,7 +4570,7 @@ extern "C" __global__ void increment(unsigned int* out) {
             },
             grid: [n.div_ceil(64), 1, 1],
         };
-        device.submit_batch(0, from_ref(&op)).unwrap()
+        device.submit_batch(from_ref(&op)).unwrap()
     }
 
     fn floats(bytes: &[u8]) -> Vec<f32> {
@@ -4738,7 +4659,7 @@ extern "C" __global__ void slow_copy(const float* in, float* out, unsigned int n
         let (slow_shader, slow) = kernel(device, COPY_SRC, "slow_copy");
 
         let first = float_bytes((0..N).map(|i| i as f32));
-        let write = device.submit_write_buffer(1, x, 0, &first).unwrap();
+        let write = device.submit_write_buffer(x, 0, &first).unwrap();
         let add = dispatch(
             device,
             copy,
@@ -4746,7 +4667,7 @@ extern "C" __global__ void slow_copy(const float* in, float* out, unsigned int n
             &[Scalar::F32(2.0), Scalar::U32(N as u32)],
             N as u32,
         );
-        let read = device.submit_read_buffer(2, y, 0, size).unwrap();
+        let read = device.submit_read_buffer(y, 0, size).unwrap();
         let want: Vec<f32> = (0..N).map(|i| i as f32 + 2.0).collect();
         assert_eq!(floats(&read.into_bytes().unwrap()), want);
 
@@ -4758,10 +4679,10 @@ extern "C" __global__ void slow_copy(const float* in, float* out, unsigned int n
             N as u32,
         );
         let second = float_bytes((0..N).map(|i| -(i as f32)));
-        let rewrite = device.submit_write_buffer(3, x, 0, &second).unwrap();
-        let copied = device.submit_read_buffer(4, y, 0, size).unwrap();
+        let rewrite = device.submit_write_buffer(x, 0, &second).unwrap();
+        let copied = device.submit_read_buffer(y, 0, size).unwrap();
         assert_eq!(floats(&copied.into_bytes().unwrap()), floats(&first));
-        let now = device.submit_read_buffer(5, x, 0, size).unwrap();
+        let now = device.submit_read_buffer(x, 0, size).unwrap();
         assert_eq!(now.into_bytes().unwrap(), second);
         for sub in [write, add, spin, rewrite] {
             sub.wait(Duration::from_secs(10)).unwrap();
@@ -4870,13 +4791,13 @@ extern "C" __global__ void touch(unsigned int* out, unsigned int v) {
         println!("hip: batched launch             {:?}", per_iter(t, N));
 
         let t = Instant::now();
-        let sub = dev.submit_batch(0, &ops).unwrap();
+        let sub = dev.submit_batch(&ops).unwrap();
         println!("hip: enqueue N dispatches (CPU) {:?}", per_iter(t, N));
         sub.wait(Duration::from_secs(10)).unwrap();
 
         let t = Instant::now();
         for _ in 0..N {
-            let sub = dev.submit(0, pipeline, bindings, [1, 1, 1]).unwrap();
+            let sub = dev.submit(pipeline, bindings, [1, 1, 1]).unwrap();
             sub.wait(Duration::from_secs(10)).unwrap();
         }
         println!("hip: submit + wait              {:?}", per_iter(t, N));
@@ -4978,7 +4899,7 @@ extern "C" __global__ void spin(unsigned int ticks) {
         let blocking = (wall.elapsed().as_secs_f64(), thread_cpu_seconds() - cpu);
 
         let (wall, cpu) = (Instant::now(), thread_cpu_seconds());
-        let sub = dev.submit(0, pipeline, bindings, [1, 1, 1]).unwrap();
+        let sub = dev.submit(pipeline, bindings, [1, 1, 1]).unwrap();
         sub.wait(Duration::from_secs(30)).unwrap();
         let bounded = (wall.elapsed().as_secs_f64(), thread_cpu_seconds() - cpu);
 
@@ -5041,11 +4962,11 @@ extern "C" __global__ void spin(unsigned int ticks) {
         };
         let (long, short) = (Scalar::U32(30_000_000), Scalar::U32(0));
 
-        let slow = a.submit(0, pipes[0].1, spin(&long), [1, 1, 1]).unwrap();
+        let slow = a.submit(pipes[0].1, spin(&long), [1, 1, 1]).unwrap();
         let fence = a.signal_fence().unwrap();
         b.wait_fence(fence.as_ref()).unwrap();
         let t = Instant::now();
-        let after = b.submit(0, pipes[1].1, spin(&short), [1, 1, 1]).unwrap();
+        let after = b.submit(pipes[1].1, spin(&short), [1, 1, 1]).unwrap();
         after.wait(Duration::MAX).unwrap();
         let waited = t.elapsed();
         assert_eq!(slow.poll().unwrap(), SubmissionStatus::Complete);

@@ -424,33 +424,19 @@ impl Drop for DepthTarget {
 /// Dropping one never waits.
 pub(crate) struct MetalSubmission {
     inner: Arc<Inner>,
-    cycle_id: u64,
     cmds: Vec<CommandBuffer>,
 }
 
 impl MetalSubmission {
     pub(crate) fn boxed(inner: &Arc<Inner>, cmds: Vec<CommandBuffer>) -> Submission {
-        Self::boxed_cycle(inner, 0, cmds)
-    }
-
-    pub(crate) fn boxed_cycle(
-        inner: &Arc<Inner>,
-        cycle_id: u64,
-        cmds: Vec<CommandBuffer>,
-    ) -> Submission {
         Box::new(Self {
             inner: Arc::clone(inner),
-            cycle_id,
             cmds,
         })
     }
 }
 
 impl GpuSubmission for MetalSubmission {
-    fn cycle_id(&self) -> u64 {
-        self.cycle_id
-    }
-
     fn poll(&self) -> Result<SubmissionStatus> {
         let mut status = SubmissionStatus::Complete;
         for cmd in &self.cmds {
@@ -1423,14 +1409,13 @@ impl GpuDevice for MetalDevice {
 
     fn submit_write_buffer(
         &self,
-        cycle_id: u64,
         buffer: BufferHandle,
         offset: u64,
         data: &[u8],
     ) -> Result<Submission> {
         self.wait_for_slot(buffer.index())?;
         self.write_buffer(buffer, offset, data)?;
-        Ok(Box::new(zengpu_hal::CompletedSubmission::new(cycle_id)))
+        Ok(Box::new(zengpu_hal::CompletedSubmission))
     }
 
     fn write_buffer(&self, buffer: BufferHandle, offset: u64, data: &[u8]) -> Result<()> {
@@ -2053,12 +2038,12 @@ impl GpuDevice for MetalDevice {
         self.inner.wait_for(&cmd)
     }
 
-    fn submit_batch(&self, cycle_id: u64, ops: &[DispatchOp<'_>]) -> Result<Submission> {
+    fn submit_batch(&self, ops: &[DispatchOp<'_>]) -> Result<Submission> {
         let ops: Vec<ComputeOp<'_>> = ops.iter().copied().map(ComputeOp::Dispatch).collect();
-        self.submit_compute_ops(cycle_id, &ops)
+        self.submit_compute_ops(&ops)
     }
 
-    fn submit_compute_ops(&self, cycle_id: u64, ops: &[ComputeOp<'_>]) -> Result<Submission> {
+    fn submit_compute_ops(&self, ops: &[ComputeOp<'_>]) -> Result<Submission> {
         let cmd = self.commit_ops(ops)?;
         let slots = ops
             .iter()
@@ -2074,11 +2059,7 @@ impl GpuDevice for MetalDevice {
             })
             .collect();
         lock(&self.inner.in_flight)?.push((cmd.clone(), slots));
-        Ok(MetalSubmission::boxed_cycle(
-            &self.inner,
-            cycle_id,
-            vec![cmd],
-        ))
+        Ok(MetalSubmission::boxed(&self.inner, vec![cmd]))
     }
 }
 

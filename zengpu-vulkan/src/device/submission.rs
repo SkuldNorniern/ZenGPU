@@ -245,7 +245,6 @@ impl VulkanLifetimeState {
 /// Fence-backed submission. Completion releases its fence and command buffer once. After a
 /// timed-out wait this handle still owns both, so a later poll or wait is safe.
 pub(super) struct VulkanSubmission {
-    pub(super) cycle_id: u64,
     pub(super) serial: u64,
     pub(super) lane: Lane,
     pub(super) inner: Arc<VulkanDeviceInner>,
@@ -307,10 +306,6 @@ impl VulkanSubmission {
 }
 
 impl GpuSubmission for VulkanSubmission {
-    fn cycle_id(&self) -> u64 {
-        self.cycle_id
-    }
-
     fn poll(&self) -> Result<SubmissionStatus> {
         let mut state = self.state.lock().unwrap();
         let Some(fence) = state.fence else {
@@ -387,7 +382,6 @@ impl VulkanSubmission {
     /// Copy of this submission holding `state`, outlives the original.
     fn orphan(&self, state: VulkanSubmissionState) -> Self {
         Self {
-            cycle_id: self.cycle_id,
             serial: self.serial,
             lane: self.lane,
             inner: Arc::clone(&self.inner),

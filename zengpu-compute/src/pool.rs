@@ -433,7 +433,7 @@ mod tests {
         ops.validate_array(&a).unwrap();
         let stale = a.clone();
         pool.free(a);
-        assert!(ops.submit(pool.device(), 1).is_err());
+        assert!(ops.submit(pool.device()).is_err());
         assert!(ops.run(pool.device()).is_err());
         drop(stale);
     }
@@ -445,7 +445,7 @@ mod tests {
         let a = pool.alloc(vec![8], DType::F32).unwrap();
         let buffer = a.buffer;
         ops.validate_array(&a).unwrap();
-        let submission = ops.submit(pool.device(), 1).unwrap();
+        let submission = ops.submit(pool.device()).unwrap();
         pool.free(a);
 
         let b = pool.alloc(vec![8], DType::F32).unwrap();

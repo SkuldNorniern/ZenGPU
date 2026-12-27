@@ -35,11 +35,10 @@ impl Device {
     /// `submit_batch` with GPU times; see [`TimedBatch`]. Fails as `submit_batch` does.
     pub fn submit_batch_timed(
         &self,
-        cycle_id: u64,
         ops: &[DispatchOp<'_>],
         detail: TimingDetail,
     ) -> Result<TimedBatch<'_>> {
-        self.inner.submit_batch_timed(cycle_id, ops, detail)
+        self.inner.submit_batch_timed(ops, detail)
     }
 
     /// See [`GpuDevice::adopt_host`].
@@ -141,8 +140,8 @@ forward! {
     fn format_caps(&self, format: Format) -> FormatCaps;
     fn memory_budget(&self) -> Option<MemoryBudget>;
     fn image_codec_caps(&self, codec: ImageCodec) -> ImageCodecCaps;
-    fn decode_image(&self, cycle_id: u64, request: ImageDecodeRequest<'_>) -> Result<Submission>;
-    fn encode_image(&self, cycle_id: u64, request: ImageEncodeRequest) -> Result<ReadSubmission>;
+    fn decode_image(&self, request: ImageDecodeRequest<'_>) -> Result<Submission>;
+    fn encode_image(&self, request: ImageEncodeRequest) -> Result<ReadSubmission>;
     fn video_decode_caps(&self, codec: VideoCodec) -> Option<VideoDecodeCaps>;
     fn create_video_decoder(
         &self,
@@ -170,28 +169,24 @@ forward! {
     fn allocate_host_buffer(&self, size: usize) -> Result<HostBuffer>;
     fn upload(
         &self,
-        cycle_id: u64,
         buffer: BufferHandle,
         offset: u64,
         host: HostBuffer,
     ) -> Result<HostTransfer>;
     fn download(
         &self,
-        cycle_id: u64,
         buffer: BufferHandle,
         offset: u64,
         host: HostBuffer,
     ) -> Result<HostTransfer>;
     fn submit_write_buffer(
         &self,
-        cycle_id: u64,
         buffer: BufferHandle,
         offset: u64,
         data: &[u8],
     ) -> Result<Submission>;
     fn submit_read_buffer(
         &self,
-        cycle_id: u64,
         buffer: BufferHandle,
         offset: u64,
         len: u64,
@@ -286,22 +281,19 @@ forward! {
     fn dispatch_batch(&self, ops: &[DispatchOp<'_>]) -> Result<()>;
     fn submit(
         &self,
-        cycle_id: u64,
         pipeline: PipelineHandle,
         bindings: Bindings<'_>,
         grid: [u32; 3],
     ) -> Result<Submission>;
-    fn submit_batch(&self, cycle_id: u64, ops: &[DispatchOp<'_>]) -> Result<Submission>;
-    fn submit_compute_ops(&self, cycle_id: u64, ops: &[ComputeOp<'_>]) -> Result<Submission>;
+    fn submit_batch(&self, ops: &[DispatchOp<'_>]) -> Result<Submission>;
+    fn submit_compute_ops(&self, ops: &[ComputeOp<'_>]) -> Result<Submission>;
     fn submit_compute_async(
         &self,
-        cycle_id: u64,
         ops: &[ComputeOp<'_>],
         waits: &[QueueTicket],
     ) -> Result<(Submission, QueueTicket)>;
     fn submit_compute_ops_after(
         &self,
-        cycle_id: u64,
         ops: &[ComputeOp<'_>],
         waits: &[QueueTicket],
     ) -> Result<Submission>;
@@ -310,13 +302,11 @@ forward! {
     fn wait_ticket(&self, ticket: QueueTicket, timeout: Duration) -> Result<()>;
     fn submit_copy_async(
         &self,
-        cycle_id: u64,
         copies: &[BufferCopyOp],
         waits: &[QueueTicket],
     ) -> Result<(Submission, QueueTicket)>;
     fn submit_copy_from_peer(
         &self,
-        cycle_id: u64,
         copy: PeerCopyOp,
         src_device: &dyn GpuDevice,
         waits: &[QueueTicket],
@@ -365,18 +355,18 @@ mod tests {
             caps.encode = codec == ImageCodec::Png;
             caps
         }
-        fn decode_image(&self, cycle: u64, request: ImageDecodeRequest<'_>) -> Result<Submission> {
+        fn decode_image(&self, request: ImageDecodeRequest<'_>) -> Result<Submission> {
             assert_eq!(request.codec, ImageCodec::Png);
             assert_eq!(request.encoded, b"encoded");
             assert_eq!(request.destination.index(), 3);
             assert_eq!(request.max_decoded_bytes, 64);
-            Ok(Box::new(CompletedSubmission::new(cycle)))
+            Ok(Box::new(CompletedSubmission))
         }
-        fn encode_image(&self, cycle: u64, request: ImageEncodeRequest) -> Result<ReadSubmission> {
+        fn encode_image(&self, request: ImageEncodeRequest) -> Result<ReadSubmission> {
             assert_eq!(request.codec, ImageCodec::Png);
             assert_eq!(request.source.index(), 4);
             assert_eq!(request.max_encoded_bytes, 16);
-            Ok(Box::new(CompletedReadback::new(cycle, vec![1, 2, 3])))
+            Ok(Box::new(CompletedReadback::new(vec![1, 2, 3])))
         }
         fn as_any(&self) -> &dyn Any {
             self
@@ -411,54 +401,36 @@ mod tests {
         fn allocate_host_buffer(&self, size: usize) -> Result<HostBuffer> {
             Ok(Box::new(vec![9; size]))
         }
-        fn upload(
-            &self,
-            cycle: u64,
-            _: BufferHandle,
-            offset: u64,
-            host: HostBuffer,
-        ) -> Result<HostTransfer> {
+        fn upload(&self, _: BufferHandle, offset: u64, host: HostBuffer) -> Result<HostTransfer> {
             assert_eq!(offset, 3);
             assert_eq!(host.as_bytes(), [1, 2]);
-            Ok(HostTransfer::new(
-                Box::new(CompletedSubmission::new(cycle)),
-                host,
-            ))
+            Ok(HostTransfer::new(Box::new(CompletedSubmission), host))
         }
         fn download(
             &self,
-            cycle: u64,
             _: BufferHandle,
             offset: u64,
             mut host: HostBuffer,
         ) -> Result<HostTransfer> {
             assert_eq!(offset, 5);
             host.as_bytes_mut().copy_from_slice(&[4, 5]);
-            Ok(HostTransfer::new(
-                Box::new(CompletedSubmission::new(cycle)),
-                host,
-            ))
+            Ok(HostTransfer::new(Box::new(CompletedSubmission), host))
         }
         fn submit_compute_async(
             &self,
-            cycle: u64,
             _: &[ComputeOp<'_>],
             waits: &[QueueTicket],
         ) -> Result<(Submission, QueueTicket)> {
             assert_eq!(waits, [QueueTicket::new(19)]);
-            Ok((
-                Box::new(CompletedSubmission::new(cycle)),
-                QueueTicket::new(19),
-            ))
+            Ok((Box::new(CompletedSubmission), QueueTicket::new(19)))
         }
         fn submit_compute_ops_after(
             &self,
-            cycle: u64,
             _: &[ComputeOp<'_>],
             waits: &[QueueTicket],
         ) -> Result<Submission> {
             assert_eq!(waits, [QueueTicket::new(19)]);
-            Ok(Box::new(CompletedSubmission::new(cycle)))
+            Ok(Box::new(CompletedSubmission))
         }
         fn signal_ticket(&self) -> Result<QueueTicket> {
             Ok(QueueTicket::new(19))
@@ -473,24 +445,22 @@ mod tests {
         }
         fn submit_write_buffer(
             &self,
-            cycle: u64,
             _: BufferHandle,
             offset: u64,
             data: &[u8],
         ) -> Result<Submission> {
             assert_eq!(offset, 3);
             assert_eq!(data, [1, 2]);
-            Ok(Box::new(CompletedSubmission::new(cycle)))
+            Ok(Box::new(CompletedSubmission))
         }
         fn submit_read_buffer(
             &self,
-            cycle: u64,
             _: BufferHandle,
             offset: u64,
             len: u64,
         ) -> Result<ReadSubmission> {
             assert_eq!((offset, len), (5, 2));
-            Ok(Box::new(CompletedReadback::new(cycle, vec![4, 5])))
+            Ok(Box::new(CompletedReadback::new(vec![4, 5])))
         }
     }
 
@@ -503,13 +473,9 @@ mod tests {
         let mut host = device.allocate_host_buffer(2).unwrap();
         assert_eq!(host.as_bytes(), [9, 9]);
         host.as_bytes_mut().copy_from_slice(&[1, 2]);
+        let host = device.upload(buffer, 3, host).unwrap().into_host().unwrap();
         let host = device
-            .upload(11, buffer, 3, host)
-            .unwrap()
-            .into_host()
-            .unwrap();
-        let host = device
-            .download(12, buffer, 5, host)
+            .download(buffer, 5, host)
             .unwrap()
             .into_host()
             .unwrap();
@@ -524,29 +490,15 @@ mod tests {
             Err(GpuError::Timeout)
         ));
         assert_eq!(
-            device.submit_compute_async(13, &[], &[ticket]).unwrap().1,
+            device.submit_compute_async(&[], &[ticket]).unwrap().1,
             ticket
         );
-        assert_eq!(
-            device
-                .submit_compute_ops_after(14, &[], &[ticket])
-                .unwrap()
-                .cycle_id(),
-            14
-        );
+        device.submit_compute_ops_after(&[], &[ticket]).unwrap();
         let hal: &dyn GpuDevice = &device;
         let mut host = hal.allocate_host_buffer(2).unwrap();
         host.as_bytes_mut().copy_from_slice(&[1, 2]);
-        let host = hal
-            .upload(15, buffer, 3, host)
-            .unwrap()
-            .into_host()
-            .unwrap();
-        let host = hal
-            .download(16, buffer, 5, host)
-            .unwrap()
-            .into_host()
-            .unwrap();
+        let host = hal.upload(buffer, 3, host).unwrap().into_host().unwrap();
+        let host = hal.download(buffer, 5, host).unwrap().into_host().unwrap();
         assert_eq!(host.as_bytes(), [4, 5]);
         assert_eq!(hal.signal_ticket().unwrap(), ticket);
         assert_eq!(hal.poll_ticket(ticket).unwrap(), SubmissionStatus::Pending);
@@ -554,16 +506,8 @@ mod tests {
             hal.wait_ticket(ticket, Duration::ZERO),
             Err(GpuError::Timeout)
         ));
-        assert_eq!(
-            hal.submit_compute_async(17, &[], &[ticket]).unwrap().1,
-            ticket
-        );
-        assert_eq!(
-            hal.submit_compute_ops_after(18, &[], &[ticket])
-                .unwrap()
-                .cycle_id(),
-            18
-        );
+        assert_eq!(hal.submit_compute_async(&[], &[ticket]).unwrap().1, ticket);
+        hal.submit_compute_ops_after(&[], &[ticket]).unwrap();
     }
 
     #[cfg(feature = "cpu")]
@@ -588,14 +532,14 @@ mod tests {
         let mut host = device.allocate_host_buffer(4).unwrap();
         assert!(!host.is_pinned());
         host.as_bytes_mut().copy_from_slice(&[1, 2, 3, 4]);
-        let upload = device.upload(0, buf, 8, host).unwrap();
+        let upload = device.upload(buf, 8, host).unwrap();
         assert_eq!(upload.poll().unwrap(), SubmissionStatus::Complete);
         let mut host = upload.into_host().unwrap();
         host.as_bytes_mut().fill(0);
-        let download = device.download(0, buf, 8, host).unwrap();
+        let download = device.download(buf, 8, host).unwrap();
         assert_eq!(download.poll().unwrap(), SubmissionStatus::Complete);
         assert_eq!(download.into_host().unwrap().as_bytes(), [1, 2, 3, 4]);
-        assert!(device.upload(0, buf, 13, Box::new(vec![0; 4])).is_err());
+        assert!(device.upload(buf, 13, Box::new(vec![0; 4])).is_err());
         device.destroy_buffer(buf);
     }
 
@@ -630,15 +574,13 @@ mod tests {
         let encode = ImageEncodeRequest::new(ImageCodec::Png, TextureHandle::from_parts(4, 0), 16);
         assert!(device.image_codec_caps(ImageCodec::Png).decode);
         assert!(!device.image_codec_caps(ImageCodec::Jpeg).encode);
-        assert_eq!(device.decode_image(1, decode).unwrap().cycle_id(), 1);
-        let read = device.encode_image(2, encode).unwrap();
-        assert_eq!(read.cycle_id(), 2);
+        device.decode_image(decode).unwrap();
+        let read = device.encode_image(encode).unwrap();
         assert_eq!(read.into_bytes().unwrap(), [1, 2, 3]);
         let hal: &dyn GpuDevice = &device;
         assert!(hal.image_codec_caps(ImageCodec::Png).encode);
-        assert_eq!(hal.decode_image(3, decode).unwrap().cycle_id(), 3);
-        let read = hal.encode_image(4, encode).unwrap();
-        assert_eq!(read.cycle_id(), 4);
+        hal.decode_image(decode).unwrap();
+        let read = hal.encode_image(encode).unwrap();
         assert_eq!(read.into_bytes().unwrap(), [1, 2, 3]);
     }
 
@@ -664,11 +606,11 @@ mod tests {
             assert_eq!(device.image_codec_caps(codec), ImageCodecCaps::default());
             let texture = TextureHandle::from_parts(0, 0);
             assert!(matches!(
-                device.decode_image(1, ImageDecodeRequest::new(codec, b"image", texture, 64)),
+                device.decode_image(ImageDecodeRequest::new(codec, b"image", texture, 64)),
                 Err(GpuError::Unsupported(_))
             ));
             assert!(matches!(
-                device.encode_image(2, ImageEncodeRequest::new(codec, texture, 64)),
+                device.encode_image(ImageEncodeRequest::new(codec, texture, 64)),
                 Err(GpuError::Unsupported(_))
             ));
         }
@@ -682,30 +624,18 @@ mod tests {
         let mut buffers = SlotMap::<marker::Buffer, ()>::new();
         let buffer = buffers.insert(());
         assert_eq!(device.buffer_size(buffer).expect("capacity"), 64);
-        assert_eq!(
-            device
-                .submit_write_buffer(7, buffer, 3, &[1, 2])
-                .expect("async upload")
-                .cycle_id(),
-            7
-        );
-        let read = device
-            .submit_read_buffer(8, buffer, 5, 2)
-            .expect("async read");
-        assert_eq!(read.cycle_id(), 8);
+        device
+            .submit_write_buffer(buffer, 3, &[1, 2])
+            .expect("async upload");
+        let read = device.submit_read_buffer(buffer, 5, 2).expect("async read");
         assert_eq!(read.into_bytes().expect("bytes"), [4, 5]);
         let hal: &dyn GpuDevice = &device;
         assert_eq!(hal.buffer_size(buffer).expect("HAL capacity"), 64);
-        assert_eq!(
-            hal.submit_write_buffer(9, buffer, 3, &[1, 2])
-                .expect("HAL async upload")
-                .cycle_id(),
-            9
-        );
+        hal.submit_write_buffer(buffer, 3, &[1, 2])
+            .expect("HAL async upload");
         let read = hal
-            .submit_read_buffer(10, buffer, 5, 2)
+            .submit_read_buffer(buffer, 5, 2)
             .expect("HAL async read");
-        assert_eq!(read.cycle_id(), 10);
         assert_eq!(read.into_bytes().expect("HAL bytes"), [4, 5]);
     }
 }

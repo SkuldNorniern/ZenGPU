@@ -214,10 +214,6 @@ struct VulkanTextureReadback {
 }
 
 impl GpuSubmission for VulkanTextureReadback {
-    fn cycle_id(&self) -> u64 {
-        self.work.cycle_id()
-    }
-
     fn poll(&self) -> Result<SubmissionStatus> {
         self.work.poll()
     }
@@ -371,7 +367,7 @@ impl VulkanDevice {
 
         let graphics = self.inner.graphics;
         self.read_pool.submits.fetch_add(1, Ordering::Relaxed);
-        let submitted = self.one_shot_submit_tracked_inner(0, &[], None, |dev, cmd| {
+        let submitted = self.one_shot_submit_tracked_inner(&[], None, |dev, cmd| {
             let wide = vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE;
             let before: Vec<_> = sources
                 .iter()
@@ -738,7 +734,7 @@ mod tests {
             grid: [2, 2, 1],
         };
         let batch = dev
-            .submit_batch_timed(0, &[op, op], TimingDetail::PerDispatch)
+            .submit_batch_timed(&[op, op], TimingDetail::PerDispatch)
             .unwrap();
         // not waited on: the read has to order itself after the dispatch
         let read = dev
@@ -758,14 +754,12 @@ mod tests {
             let sum: u64 = times.dispatch_ns.iter().sum();
             assert!(sum.abs_diff(times.total_ns) <= 2, "{times:?}");
         }
-        let whole = dev
-            .submit_batch_timed(0, &[op], TimingDetail::Batch)
-            .unwrap();
+        let whole = dev.submit_batch_timed(&[op], TimingDetail::Batch).unwrap();
         whole.wait(Duration::MAX).unwrap();
         if let Some(times) = whole.times().unwrap() {
             assert!(times.dispatch_ns.is_empty());
         }
-        let empty = dev.submit_batch_timed(0, &[], TimingDetail::Batch).unwrap();
+        let empty = dev.submit_batch_timed(&[], TimingDetail::Batch).unwrap();
         assert_eq!(empty.times().unwrap(), None);
         drop((batch, whole, empty));
         dev.destroy_pipeline(pipeline);

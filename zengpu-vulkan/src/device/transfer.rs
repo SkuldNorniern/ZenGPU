@@ -417,7 +417,7 @@ impl VulkanDevice {
             .unwrap()
             .submits
             .fetch_add(1, Ordering::Relaxed);
-        let submitted = self.one_shot_submit_tracked(0, &uses, |dev, cmd| {
+        let submitted = self.one_shot_submit_tracked(&uses, |dev, cmd| {
             for (buffer, placed) in &recorded {
                 record_buffer_to_images(dev, cmd, *buffer, placed, graphics);
             }
@@ -470,7 +470,7 @@ impl VulkanDevice {
             .unwrap()
             .submits
             .fetch_add(1, Ordering::Relaxed);
-        self.one_shot_submit_tracked(0, &[staging.index()], |dev, cmd| {
+        self.one_shot_submit_tracked(&[staging.index()], |dev, cmd| {
             record_buffer_to_images(dev, cmd, staging_vk, &placed, graphics);
             Ok(())
         })
@@ -503,7 +503,7 @@ impl VulkanDevice {
         }];
         let vk_buffer = self.vk_buffer(buffer)?;
         let graphics = self.inner.graphics;
-        let (submission, _) = self.one_shot_submit_tracked(0, &[buffer.index()], |dev, cmd| {
+        let (submission, _) = self.one_shot_submit_tracked(&[buffer.index()], |dev, cmd| {
             let staged = barrier::buffer(
                 vk_buffer,
                 offset,
@@ -549,7 +549,7 @@ impl VulkanDevice {
         let was_ready = self.is_ready(texture, region);
         let vk_buffer = self.vk_buffer(buffer)?;
         let graphics = self.inner.graphics;
-        let (submission, _) = self.one_shot_submit_tracked(0, &[buffer.index()], |dev, cmd| {
+        let (submission, _) = self.one_shot_submit_tracked(&[buffer.index()], |dev, cmd| {
             let from = if was_ready {
                 resting
             } else {
@@ -677,7 +677,7 @@ impl VulkanDevice {
             layer_count: layers,
         };
         let graphics = self.inner.graphics;
-        let (submission, _) = self.one_shot_submit_tracked(0, &[], |dev, cmd| {
+        let (submission, _) = self.one_shot_submit_tracked(&[], |dev, cmd| {
             let wide = vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE;
             let before = [
                 barrier::image(

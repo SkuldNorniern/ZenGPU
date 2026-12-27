@@ -33,9 +33,6 @@ struct VulkanReadback {
 }
 
 impl GpuSubmission for VulkanReadback {
-    fn cycle_id(&self) -> u64 {
-        self.work.cycle_id()
-    }
     fn poll(&self) -> Result<SubmissionStatus> {
         self.work.poll()
     }
@@ -105,7 +102,6 @@ impl VulkanDevice {
     /// waiting. A buffer the host maps is written straight away. Later submits see the data.
     pub(super) fn submit_write_buffer_impl(
         &self,
-        cycle: u64,
         target: BufferHandle,
         offset: u64,
         data: &[u8],
@@ -130,7 +126,7 @@ impl VulkanDevice {
         // a busy mapped target takes the queued copy, which runs after the work still reading it
         if data.is_empty() || (mapped && !self.slot_busy(target.index())) {
             self.write_buffer(target, offset, data)?;
-            return Ok(Box::new(zengpu_hal::CompletedSubmission::new(cycle)));
+            return Ok(Box::new(zengpu_hal::CompletedSubmission));
         }
         let staging = self.create_buffer(BufferDesc {
             size: data.len() as u64,
@@ -165,7 +161,6 @@ impl VulkanDevice {
         let graphics = self.inner.graphics;
         let len = data.len() as u64;
         let (work, _) = self.one_shot_submit_tracked_inner(
-            cycle,
             &[target.index()],
             Some(Arc::clone(&storage)),
             |device, cmd| {
@@ -220,7 +215,6 @@ impl VulkanDevice {
 
     pub(super) fn submit_read_buffer_impl(
         &self,
-        cycle: u64,
         source: BufferHandle,
         offset: u64,
         len: u64,
@@ -241,7 +235,7 @@ impl VulkanDevice {
             };
         let (start, span, skip) = validate(&self.buffers.lock().unwrap())?;
         if len == 0 {
-            return Ok(Box::new(CompletedReadback::new(cycle, Vec::new())));
+            return Ok(Box::new(CompletedReadback::new(Vec::new())));
         }
         let staging = self.create_buffer(BufferDesc {
             size: span,
@@ -268,7 +262,6 @@ impl VulkanDevice {
         let input = buffers.get(source).expect("source was validated").buffer;
         let output = storage.buffer.buffer;
         let (work, _) = self.one_shot_submit_tracked_inner(
-            cycle,
             &[source.index()],
             Some(Arc::clone(&storage)),
             |device, cmd| {
@@ -398,26 +391,25 @@ mod tests {
         let data: Vec<u8> = (0..17).collect();
         device.write_buffer(source, 0, &data).unwrap();
         for (offset, len) in [(0u64, 17u64), (3, 5), (16, 1), (17, 0)] {
-            let read = device.submit_read_buffer(7, source, offset, len).unwrap();
-            assert_eq!(read.cycle_id(), 7);
+            let read = device.submit_read_buffer(source, offset, len).unwrap();
             assert_eq!(
                 read.into_bytes().unwrap(),
                 data[offset as usize..(offset + len) as usize]
             );
         }
-        let read = device.submit_read_buffer(8, source, 1, 3).unwrap();
+        let read = device.submit_read_buffer(source, 1, 3).unwrap();
         let mut bytes = [0; 3];
         read.read_into(&mut bytes).unwrap();
         assert_eq!(bytes, [1, 2, 3]);
-        assert!(device.submit_read_buffer(0, source, 16, 2).is_err());
-        assert!(device.submit_read_buffer(0, source, u64::MAX, 1).is_err());
-        let read = device.submit_read_buffer(0, source, 0, 4).unwrap();
+        assert!(device.submit_read_buffer(source, 16, 2).is_err());
+        assert!(device.submit_read_buffer(source, u64::MAX, 1).is_err());
+        let read = device.submit_read_buffer(source, 0, 4).unwrap();
         assert!(read.read_into(&mut [0; 3]).is_err());
         let forbidden = buffer(&*device, 4, BufferUsage::STORAGE, MemoryUsage::Upload);
-        assert!(device.submit_read_buffer(0, forbidden, 0, 4).is_err());
+        assert!(device.submit_read_buffer(forbidden, 0, 4).is_err());
         device.destroy_buffer(forbidden);
         device.destroy_buffer(source);
-        assert!(device.submit_read_buffer(0, source, 0, 0).is_err());
+        assert!(device.submit_read_buffer(source, 0, 0).is_err());
     }
 
     #[test]
@@ -434,23 +426,19 @@ mod tests {
         let data: Vec<u8> = (40..56).collect();
         device.write_buffer(input, 0, &data).unwrap();
         let producer = device
-            .submit_compute_ops(
-                11,
-                &[ComputeOp::CopyBuffer(BufferCopyOp {
-                    src: input,
-                    dst: output,
-                    src_offset: 0,
-                    dst_offset: 0,
-                    len: 16,
-                })],
-            )
+            .submit_compute_ops(&[ComputeOp::CopyBuffer(BufferCopyOp {
+                src: input,
+                dst: output,
+                src_offset: 0,
+                dst_offset: 0,
+                len: 16,
+            })])
             .unwrap();
         // Do not poll/wait for the producer. A synchronous read currently rejects
         // this busy handle; the async path must enqueue after its GPU write.
-        let read = device.submit_read_buffer(12, output, 3, 9).unwrap();
+        let read = device.submit_read_buffer(output, 3, 9).unwrap();
         device.destroy_buffer(input);
         device.destroy_buffer(output);
-        assert_eq!(read.cycle_id(), 12);
         assert_eq!(read.into_bytes().unwrap(), data[3..12]);
         drop(producer);
     }
@@ -461,7 +449,7 @@ mod tests {
         let Some(device) = device() else { return };
         let source = buffer(&*device, 4, BufferUsage::READBACK, MemoryUsage::Upload);
         device.write_buffer(source, 0, &[1, 2, 3, 4]).unwrap();
-        let read = device.submit_read_buffer(14, source, 0, 4).unwrap();
+        let read = device.submit_read_buffer(source, 0, 4).unwrap();
         let native = device.as_any().downcast_ref::<VulkanDevice>().unwrap();
         *FORCED_FENCE_STATUS_ERROR.lock().unwrap() = Some(vk::Result::ERROR_OUT_OF_HOST_MEMORY);
         drop(read);
@@ -489,11 +477,7 @@ mod tests {
             MemoryUsage::GpuOnly,
         );
         for _ in 0..16 {
-            drop(
-                device
-                    .submit_read_buffer(13, source, 1, (4 << 20) - 2)
-                    .unwrap(),
-            );
+            drop(device.submit_read_buffer(source, 1, (4 << 20) - 2).unwrap());
         }
         device.destroy_buffer(source);
         let native = device.as_any().downcast_ref::<VulkanDevice>().unwrap();

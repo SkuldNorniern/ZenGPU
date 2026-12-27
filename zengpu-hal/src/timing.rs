@@ -35,7 +35,7 @@ pub struct BatchTimes {
 /// # use core::time::Duration;
 /// # use zengpu_hal::{DispatchOp, GpuDevice, GpuSubmission, Result, TimingDetail};
 /// # fn example(dev: &dyn GpuDevice, ops: &[DispatchOp<'_>]) -> Result<()> {
-/// let batch = dev.submit_batch_timed(0, ops, TimingDetail::PerDispatch)?;
+/// let batch = dev.submit_batch_timed(ops, TimingDetail::PerDispatch)?;
 /// batch.wait(Duration::MAX)?;
 /// if let Some(times) = batch.times()? {
 ///     println!("{} ns, {:?}", times.total_ns, times.dispatch_ns);
@@ -73,10 +73,6 @@ impl TimedBatch<'_> {
 }
 
 impl GpuSubmission for TimedBatch<'_> {
-    fn cycle_id(&self) -> u64 {
-        self.work.cycle_id()
-    }
-
     fn poll(&self) -> Result<SubmissionStatus> {
         self.work.poll()
     }
@@ -99,14 +95,13 @@ impl dyn GpuDevice + '_ {
     /// time, the batch still runs and reports `None`. Fails as `submit_batch` does.
     pub fn submit_batch_timed(
         &self,
-        cycle_id: u64,
         ops: &[DispatchOp<'_>],
         detail: TimingDetail,
     ) -> Result<TimedBatch<'_>> {
         let untimed = || {
             Ok(TimedBatch {
                 device: self,
-                work: self.submit_batch(cycle_id, ops)?,
+                work: self.submit_batch(ops)?,
                 pool: None,
                 detail,
             })
@@ -142,7 +137,7 @@ impl dyn GpuDevice + '_ {
         if detail == TimingDetail::Batch {
             stamp(&mut timed);
         }
-        match self.submit_compute_ops(cycle_id, &timed) {
+        match self.submit_compute_ops(&timed) {
             Ok(work) => Ok(TimedBatch {
                 device: self,
                 work,

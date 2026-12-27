@@ -61,7 +61,6 @@ impl HipDevice {
 
     pub(crate) fn peer_copy_async(
         &self,
-        cycle_id: u64,
         src_device: &HipDevice,
         copy: PeerCopyOp,
         waits: &[QueueTicket],
@@ -86,10 +85,10 @@ impl HipDevice {
                 dst_offset,
                 len: bytes,
             });
-            return self.submit_compute_on(Lane::Copy, cycle_id, &[copy], waits);
+            return self.submit_compute_on(Lane::Copy, &[copy], waits);
         }
         if bytes == 0 && waits.is_empty() {
-            return Ok((Box::new(CompletedSubmission::new(cycle_id)), None));
+            return Ok((Box::new(CompletedSubmission), None));
         }
         let bytes = bytes as usize;
         let wait_events = dst_core.resolve_tickets(waits)?;
@@ -98,7 +97,7 @@ impl HipDevice {
 
         let sub = if u32::try_from(src_ordinal).is_ok_and(|peer| self.can_peer(peer)) {
             let src_events = src_core.pending_writes(src_ptr)?;
-            let sub = dst_core.record(cycle_id, Lane::Copy, None, &[(dst_ptr, true)], |core| {
+            let sub = dst_core.record(Lane::Copy, None, &[(dst_ptr, true)], |core| {
                 core.wait_events(&wait_events)?;
                 core.wait_events(&src_events)?;
                 unsafe {
@@ -117,10 +116,9 @@ impl HipDevice {
             })?;
             let done = lock(&sub.event)?.clone();
             if let Some(done) = done {
-                let source =
-                    src_core.record(cycle_id, Lane::Copy, None, &[(src_ptr, false)], |core| {
-                        core.wait_events(&[done])
-                    })?;
+                let source = src_core.record(Lane::Copy, None, &[(src_ptr, false)], |core| {
+                    core.wait_events(&[done])
+                })?;
                 lock(&sub.peers)?.push(source);
             }
             sub
@@ -129,31 +127,28 @@ impl HipDevice {
             let lease = dst_core.pinned.lease(bytes)?;
             let host = lease.ptr();
             let mut reads = Vec::new();
-            let source =
-                src_core.record(cycle_id, Lane::Copy, None, &[(src_ptr, false)], |core| {
-                    for start in (0..bytes).step_by(peer::CHUNK) {
-                        let len = peer::CHUNK.min(bytes - start);
-                        unsafe {
-                            core.check(
-                                hipMemcpyAsync(
-                                    host.add(start).cast(),
-                                    (src_buf.ptr as *const u8).add(src_at + start).cast(),
-                                    len,
-                                    src_buf.copy_kind(HIP_MEMCPY_D2H),
-                                    core.copy,
-                                ),
-                                "hipMemcpyAsync peer D→H",
-                            )?;
-                        }
-                        let event = core.events.take(core)?;
-                        unsafe {
-                            core.check(hipEventRecord(event.raw, core.copy), "hipEventRecord")?
-                        };
-                        reads.push(event);
+            let source = src_core.record(Lane::Copy, None, &[(src_ptr, false)], |core| {
+                for start in (0..bytes).step_by(peer::CHUNK) {
+                    let len = peer::CHUNK.min(bytes - start);
+                    unsafe {
+                        core.check(
+                            hipMemcpyAsync(
+                                host.add(start).cast(),
+                                (src_buf.ptr as *const u8).add(src_at + start).cast(),
+                                len,
+                                src_buf.copy_kind(HIP_MEMCPY_D2H),
+                                core.copy,
+                            ),
+                            "hipMemcpyAsync peer D→H",
+                        )?;
                     }
-                    Ok(())
-                })?;
-            let written = dst_core.record(cycle_id, Lane::Copy, None, &[(dst_ptr, true)], |core| {
+                    let event = core.events.take(core)?;
+                    unsafe { core.check(hipEventRecord(event.raw, core.copy), "hipEventRecord")? };
+                    reads.push(event);
+                }
+                Ok(())
+            })?;
+            let written = dst_core.record(Lane::Copy, None, &[(dst_ptr, true)], |core| {
                 core.wait_events(&wait_events)?;
                 for (read, start) in reads.iter().zip((0..bytes).step_by(peer::CHUNK)) {
                     let len = peer::CHUNK.min(bytes - start);

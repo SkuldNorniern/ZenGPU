@@ -78,10 +78,6 @@ struct MetalTextureReadback {
 }
 
 impl GpuSubmission for MetalTextureReadback {
-    fn cycle_id(&self) -> u64 {
-        self.work.cycle_id()
-    }
-
     fn poll(&self) -> Result<SubmissionStatus> {
         self.work.poll()
     }

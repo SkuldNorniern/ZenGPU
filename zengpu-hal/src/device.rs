@@ -69,7 +69,7 @@ pub trait GpuDevice: Send + Sync {
     /// `image_codec_caps` first. An implementing backend must stage borrowed
     /// encoded bytes before returning and retain resources until completion.
     /// The default refuses; it never invokes a CPU decoder.
-    fn decode_image(&self, _cycle_id: u64, _request: ImageDecodeRequest<'_>) -> Result<Submission> {
+    fn decode_image(&self, _request: ImageDecodeRequest<'_>) -> Result<Submission> {
         Err(GpuError::Unsupported("GPU image decoding".into()))
     }
 
@@ -77,7 +77,7 @@ pub trait GpuDevice: Send + Sync {
     /// its compressed bytes. `into_bytes`/`read_into` can wait, as for any other
     /// readback; starting this operation must not wait for GPU completion.
     /// The default refuses; it never invokes a CPU encoder.
-    fn encode_image(&self, _cycle_id: u64, _request: ImageEncodeRequest) -> Result<ReadSubmission> {
+    fn encode_image(&self, _request: ImageEncodeRequest) -> Result<ReadSubmission> {
         Err(GpuError::Unsupported("GPU image encoding".into()))
     }
 
@@ -218,34 +218,21 @@ pub trait GpuDevice: Send + Sync {
     /// after a main-compute event and earlier accesses to `buffer`, without a host wait.
     /// Subsequent compute using `buffer` waits for this upload. Other backends may block.
     /// Take the original allocation back through `HostTransfer::into_host` before reusing it.
-    fn upload(
-        &self,
-        cycle_id: u64,
-        buffer: BufferHandle,
-        offset: u64,
-        host: HostBuffer,
-    ) -> Result<HostTransfer> {
+    fn upload(&self, buffer: BufferHandle, offset: u64, host: HostBuffer) -> Result<HostTransfer> {
         self.write_buffer(buffer, offset, host.as_bytes())?;
-        Ok(HostTransfer::new(
-            Box::new(CompletedSubmission::new(cycle_id)),
-            host,
-        ))
+        Ok(HostTransfer::new(Box::new(CompletedSubmission), host))
     }
 
     /// Downloads into the whole caller-provided host allocation. Requires `READBACK`.
     /// Ordering and ownership follow `upload`; read the bytes after `into_host` returns.
     fn download(
         &self,
-        cycle_id: u64,
         buffer: BufferHandle,
         offset: u64,
         mut host: HostBuffer,
     ) -> Result<HostTransfer> {
         self.read_buffer_into(buffer, offset, host.as_bytes_mut())?;
-        Ok(HostTransfer::new(
-            Box::new(CompletedSubmission::new(cycle_id)),
-            host,
-        ))
+        Ok(HostTransfer::new(Box::new(CompletedSubmission), host))
     }
 
     /// Starts an async write of `data` into `buffer`. Returns before the copy finishes. `data` is
@@ -255,13 +242,12 @@ pub trait GpuDevice: Send + Sync {
     /// The default calls `write_buffer` and returns a completed handle.
     fn submit_write_buffer(
         &self,
-        cycle_id: u64,
         buffer: BufferHandle,
         offset: u64,
         data: &[u8],
     ) -> Result<Submission> {
         self.write_buffer(buffer, offset, data)?;
-        Ok(Box::new(CompletedSubmission::new(cycle_id)))
+        Ok(Box::new(CompletedSubmission))
     }
 
     /// Starts an async read of `buffer`. Requires `READBACK`. The read observes every earlier write
@@ -270,13 +256,12 @@ pub trait GpuDevice: Send + Sync {
     /// The default calls `read_buffer` and returns a completed handle.
     fn submit_read_buffer(
         &self,
-        cycle_id: u64,
         buffer: BufferHandle,
         offset: u64,
         len: u64,
     ) -> Result<ReadSubmission> {
         let bytes = self.read_buffer(buffer, offset, len)?;
-        Ok(Box::new(CompletedReadback::new(cycle_id, bytes)))
+        Ok(Box::new(CompletedReadback::new(bytes)))
     }
 
     /// Starts an async read into `dst` from `offset`. Requires `READBACK`, and the range is
@@ -662,41 +647,36 @@ pub trait GpuDevice: Send + Sync {
         Ok(())
     }
 
-    /// Starts a dispatch and returns its submission. `cycle_id` is opaque backend metadata, used to
-    /// reject late completions.
+    /// Starts a dispatch and returns its submission.
     ///
     /// The default dispatches synchronously and returns a completed handle.
     fn submit(
         &self,
-        cycle_id: u64,
         pipeline: PipelineHandle,
         bindings: Bindings<'_>,
         grid: [u32; 3],
     ) -> Result<Submission> {
-        self.submit_batch(
-            cycle_id,
-            &[DispatchOp {
-                pipeline,
-                bindings,
-                grid,
-            }],
-        )
+        self.submit_batch(&[DispatchOp {
+            pipeline,
+            bindings,
+            grid,
+        }])
     }
 
     /// Starts a batch of dispatches as one submission and returns it. Keep the handle and all
     /// referenced resources until it completes.
     ///
     /// The default has no async submission and runs synchronously.
-    fn submit_batch(&self, cycle_id: u64, ops: &[DispatchOp<'_>]) -> Result<Submission> {
+    fn submit_batch(&self, ops: &[DispatchOp<'_>]) -> Result<Submission> {
         self.dispatch_batch(ops)?;
-        Ok(Box::new(CompletedSubmission::new(cycle_id)))
+        Ok(Box::new(CompletedSubmission))
     }
 
     /// Runs a mixed batch of ordered copies and dispatches as one unit, so later ops see
     /// earlier writes.
     ///
     /// There is no native mixing, so the default runs synchronously.
-    fn submit_compute_ops(&self, cycle_id: u64, ops: &[ComputeOp<'_>]) -> Result<Submission> {
+    fn submit_compute_ops(&self, ops: &[ComputeOp<'_>]) -> Result<Submission> {
         for op in ops {
             match op {
                 ComputeOp::CopyBuffer(copy) => self.copy_buffer(
@@ -717,7 +697,7 @@ pub trait GpuDevice: Send + Sync {
                 ComputeOp::Timestamp { .. } => {}
             }
         }
-        Ok(Box::new(CompletedSubmission::new(cycle_id)))
+        Ok(Box::new(CompletedSubmission))
     }
 
     /// Runs `ops` on the async compute queue once each `waits` ticket completes. Returns the
@@ -726,11 +706,10 @@ pub trait GpuDevice: Send + Sync {
     /// The default runs synchronously, so the ticket is already complete.
     fn submit_compute_async(
         &self,
-        cycle_id: u64,
         ops: &[ComputeOp<'_>],
         waits: &[QueueTicket],
     ) -> Result<(Submission, QueueTicket)> {
-        let submission = self.submit_compute_ops_after(cycle_id, ops, waits)?;
+        let submission = self.submit_compute_ops_after(ops, waits)?;
         Ok((submission, QueueTicket::COMPLETE))
     }
 
@@ -739,14 +718,13 @@ pub trait GpuDevice: Send + Sync {
     /// The default blocks on the host for each ticket first.
     fn submit_compute_ops_after(
         &self,
-        cycle_id: u64,
         ops: &[ComputeOp<'_>],
         waits: &[QueueTicket],
     ) -> Result<Submission> {
         for &ticket in waits {
             self.wait_ticket(ticket, Duration::MAX)?;
         }
-        self.submit_compute_ops(cycle_id, ops)
+        self.submit_compute_ops(ops)
     }
 
     /// Records completion of compute work queued on the main queue so far. Use `poll_ticket`
@@ -775,7 +753,6 @@ pub trait GpuDevice: Send + Sync {
     /// The default returns `GpuError::Unsupported`.
     fn submit_copy_async(
         &self,
-        _cycle_id: u64,
         _copies: &[BufferCopyOp],
         _waits: &[QueueTicket],
     ) -> Result<(Submission, QueueTicket)> {
@@ -790,7 +767,6 @@ pub trait GpuDevice: Send + Sync {
     /// The default returns `GpuError::Unsupported`.
     fn submit_copy_from_peer(
         &self,
-        _cycle_id: u64,
         _copy: PeerCopyOp,
         _src_device: &dyn GpuDevice,
         _waits: &[QueueTicket],

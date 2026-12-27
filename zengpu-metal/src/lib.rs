@@ -327,7 +327,7 @@ mod tests {
             }),
             ComputeOp::Timestamp { pool, index: 1 },
         ];
-        dev.submit_compute_ops(1, &ops)
+        dev.submit_compute_ops(&ops)
             .unwrap()
             .wait(Duration::from_secs(10))
             .unwrap();
@@ -393,35 +393,32 @@ mod tests {
         let args = buffer(BufferUsage::STORAGE | BufferUsage::INDIRECT);
         let counter = buffer(BufferUsage::STORAGE | BufferUsage::TRANSFER_SRC);
         let readback = buffer(BufferUsage::TRANSFER_DST | BufferUsage::READBACK);
-        dev.submit_compute_ops(
-            7,
-            &[
-                ComputeOp::Dispatch(DispatchOp {
-                    pipeline: write,
-                    bindings: Bindings {
-                        buffers: &[args.index()],
-                        ..Default::default()
-                    },
-                    grid: [1, 1, 1],
-                }),
-                ComputeOp::DispatchIndirect(IndirectDispatchOp {
-                    pipeline: count,
-                    bindings: Bindings {
-                        buffers: &[counter.index()],
-                        ..Default::default()
-                    },
-                    args,
-                    offset: 0,
-                }),
-                ComputeOp::CopyBuffer(BufferCopyOp {
-                    src: counter,
-                    src_offset: 0,
-                    dst: readback,
-                    dst_offset: 0,
-                    len: 4,
-                }),
-            ],
-        )
+        dev.submit_compute_ops(&[
+            ComputeOp::Dispatch(DispatchOp {
+                pipeline: write,
+                bindings: Bindings {
+                    buffers: &[args.index()],
+                    ..Default::default()
+                },
+                grid: [1, 1, 1],
+            }),
+            ComputeOp::DispatchIndirect(IndirectDispatchOp {
+                pipeline: count,
+                bindings: Bindings {
+                    buffers: &[counter.index()],
+                    ..Default::default()
+                },
+                args,
+                offset: 0,
+            }),
+            ComputeOp::CopyBuffer(BufferCopyOp {
+                src: counter,
+                src_offset: 0,
+                dst: readback,
+                dst_offset: 0,
+                len: 4,
+            }),
+        ])
         .unwrap()
         .wait(Duration::from_secs(5))
         .unwrap();
@@ -438,7 +435,7 @@ mod tests {
                 args: from,
                 offset,
             });
-            assert!(dev.submit_compute_ops(8, &[op]).is_err(), "{offset}");
+            assert!(dev.submit_compute_ops(&[op]).is_err(), "{offset}");
         }
     }
 
@@ -1308,8 +1305,7 @@ mod tests {
             len: desc.size,
         }));
         let other = dev.create_buffer(desc).unwrap();
-        let sub = dev.submit_compute_ops(7, &ops).unwrap();
-        assert_eq!(sub.cycle_id(), 7);
+        let sub = dev.submit_compute_ops(&ops).unwrap();
         dev.write_buffer(other, 0, &[1; 4]).unwrap();
         if dev.read_buffer(copy, 0, 4).is_ok() {
             assert_eq!(sub.poll().unwrap(), SubmissionStatus::Complete);
@@ -2588,7 +2584,7 @@ mod graphics_tests {
                 grid: [1, 1, 1],
             }),
         ];
-        dev.submit_compute_ops(1, &ops).unwrap();
+        dev.submit_compute_ops(&ops).unwrap();
         for (i, (got, src)) in pixels(&dev, out, w, h)
             .iter()
             .zip(texels.as_chunks::<4>().0.iter())

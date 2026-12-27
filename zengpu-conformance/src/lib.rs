@@ -1010,7 +1010,7 @@ mod devarray_elementwise_tests {
             ops.run(&*cpu).is_err(),
             "slot reuse must not hide a stale generation"
         );
-        assert!(ops.submit(&*cpu, 7).is_err());
+        assert!(ops.submit(&*cpu).is_err());
         ops.clear();
         pool.free(replacement);
         pool.free(output);
@@ -1040,7 +1040,7 @@ mod devarray_elementwise_tests {
         assert_eq!(other.buffer, written);
         cpu.write_buffer(other.buffer, 0, &[9; 256]).unwrap();
         assert!(ops.run(&*cpu).is_err());
-        assert!(ops.submit(&*cpu, 1).is_err());
+        assert!(ops.submit(&*cpu).is_err());
         assert_eq!(cpu.read_buffer(other.buffer, 0, 256).unwrap(), [9; 256]);
         ops.clear();
         pool.free(taken);
@@ -1068,7 +1068,7 @@ mod devarray_elementwise_tests {
         assert_eq!(input.buffer.index(), canary.buffer.index());
         assert_eq!(output.buffer.index(), target.buffer.index());
         assert!(ops.run(&*second).is_err());
-        assert!(ops.submit(&*second, 1).is_err());
+        assert!(ops.submit(&*second).is_err());
         assert_eq!(second.read_buffer(target.buffer, 0, 256).unwrap(), [9; 256]);
         pool.free(input);
         pool.free(output);

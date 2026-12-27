@@ -59,10 +59,6 @@ impl HostTransfer {
 }
 
 impl GpuSubmission for HostTransfer {
-    fn cycle_id(&self) -> u64 {
-        self.submission.cycle_id()
-    }
-
     fn poll(&self) -> Result<SubmissionStatus> {
         self.poll()
     }
@@ -111,9 +107,6 @@ mod tests {
 
     struct Pending(Arc<AtomicUsize>, bool);
     impl GpuSubmission for Pending {
-        fn cycle_id(&self) -> u64 {
-            7
-        }
         fn poll(&self) -> Result<SubmissionStatus> {
             Ok(if self.0.load(Ordering::SeqCst) == 0 {
                 SubmissionStatus::Pending

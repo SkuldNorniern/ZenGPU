@@ -1933,7 +1933,6 @@ unsafe impl Send for CudaDevice {}
 unsafe impl Sync for CudaDevice {}
 
 struct CudaSubmission {
-    cycle_id: u64,
     shared: Arc<CudaShared>,
     event: Mutex<Option<Arc<OwnedEvent>>>,
     /// Pinned block of an async transfer. Held until this submission drops, so a readback's bytes
@@ -1982,10 +1981,6 @@ impl CudaSubmission {
 }
 
 impl GpuSubmission for CudaSubmission {
-    fn cycle_id(&self) -> u64 {
-        self.cycle_id
-    }
-
     fn poll(&self) -> Result<SubmissionStatus> {
         self.query()
     }
@@ -2045,10 +2040,6 @@ struct CudaReadback {
 }
 
 impl GpuSubmission for CudaReadback {
-    fn cycle_id(&self) -> u64 {
-        self.sub.cycle_id()
-    }
-
     fn poll(&self) -> Result<SubmissionStatus> {
         self.sub.poll()
     }
@@ -2526,14 +2517,8 @@ impl CudaDevice {
         last.ok_or_else(|| GpuError::Backend("cuda: empty upload".into()))
     }
 
-    fn transfer_submission(
-        &self,
-        cycle_id: u64,
-        event: Arc<OwnedEvent>,
-        lease: PinnedLease,
-    ) -> CudaSubmission {
+    fn transfer_submission(&self, event: Arc<OwnedEvent>, lease: PinnedLease) -> CudaSubmission {
         CudaSubmission {
-            cycle_id,
             shared: Arc::clone(&self.shared),
             event: Mutex::new(Some(event)),
             lease: Some(lease),
@@ -2562,7 +2547,6 @@ impl CudaDevice {
 impl GpuDevice for CudaDevice {
     fn submit_copy_async(
         &self,
-        _cycle_id: u64,
         _copies: &[BufferCopyOp],
         _waits: &[QueueTicket],
     ) -> Result<(Submission, QueueTicket)> {
@@ -2573,7 +2557,6 @@ impl GpuDevice for CudaDevice {
 
     fn submit_copy_from_peer(
         &self,
-        _cycle_id: u64,
         _copy: PeerCopyOp,
         _src_device: &dyn GpuDevice,
         _waits: &[QueueTicket],
@@ -2750,7 +2733,7 @@ impl GpuDevice for CudaDevice {
 
     // Like HIP: ordered behind pending work on `buffer` by its hazard events, not refused.
     fn write_buffer(&self, buffer: BufferHandle, offset: u64, data: &[u8]) -> Result<()> {
-        self.submit_write_buffer(0, buffer, offset, data)?
+        self.submit_write_buffer(buffer, offset, data)?
             .wait(Duration::MAX)
     }
 
@@ -2776,7 +2759,7 @@ impl GpuDevice for CudaDevice {
     }
 
     fn read_buffer_into(&self, buffer: BufferHandle, offset: u64, dst: &mut [u8]) -> Result<()> {
-        self.submit_read_buffer(0, buffer, offset, dst.len() as u64)?
+        self.submit_read_buffer(buffer, offset, dst.len() as u64)?
             .read_into(dst)
     }
 
@@ -2788,16 +2771,13 @@ impl GpuDevice for CudaDevice {
         dst_offset: u64,
         len: u64,
     ) -> Result<()> {
-        self.submit_compute_ops(
-            0,
-            &[ComputeOp::CopyBuffer(BufferCopyOp {
-                src,
-                src_offset,
-                dst,
-                dst_offset,
-                len,
-            })],
-        )?
+        self.submit_compute_ops(&[ComputeOp::CopyBuffer(BufferCopyOp {
+            src,
+            src_offset,
+            dst,
+            dst_offset,
+            len,
+        })])?
         .wait(Duration::MAX)
     }
 
@@ -3003,16 +2983,12 @@ impl GpuDevice for CudaDevice {
     }
 
     fn dispatch_batch(&self, ops: &[zengpu_hal::DispatchOp<'_>]) -> Result<()> {
-        self.submit_batch(0, ops)?.wait(Duration::MAX)
+        self.submit_batch(ops)?.wait(Duration::MAX)
     }
 
-    fn submit_batch(
-        &self,
-        cycle_id: u64,
-        ops: &[zengpu_hal::DispatchOp<'_>],
-    ) -> Result<Submission> {
+    fn submit_batch(&self, ops: &[zengpu_hal::DispatchOp<'_>]) -> Result<Submission> {
         if ops.is_empty() {
-            return Ok(Box::new(zengpu_hal::CompletedSubmission::new(cycle_id)));
+            return Ok(Box::new(zengpu_hal::CompletedSubmission));
         }
 
         self.begin_submission()?;
@@ -3022,7 +2998,6 @@ impl GpuDevice for CudaDevice {
         });
         match event {
             Ok(event) => Ok(Box::new(CudaSubmission {
-                cycle_id,
                 shared: Arc::clone(&self.shared),
                 event: Mutex::new(Some(event)),
                 lease: None,
@@ -3035,9 +3010,9 @@ impl GpuDevice for CudaDevice {
         }
     }
 
-    fn submit_compute_ops(&self, cycle_id: u64, ops: &[ComputeOp<'_>]) -> Result<Submission> {
+    fn submit_compute_ops(&self, ops: &[ComputeOp<'_>]) -> Result<Submission> {
         if ops.is_empty() {
-            return Ok(Box::new(zengpu_hal::CompletedSubmission::new(cycle_id)));
+            return Ok(Box::new(zengpu_hal::CompletedSubmission));
         }
 
         self.begin_submission()?;
@@ -3054,7 +3029,6 @@ impl GpuDevice for CudaDevice {
         });
         match event {
             Ok(event) => Ok(Box::new(CudaSubmission {
-                cycle_id,
                 shared: Arc::clone(&self.shared),
                 event: Mutex::new(Some(event)),
                 lease: None,
@@ -3069,14 +3043,13 @@ impl GpuDevice for CudaDevice {
 
     fn submit_write_buffer(
         &self,
-        cycle_id: u64,
         buffer: BufferHandle,
         offset: u64,
         data: &[u8],
     ) -> Result<Submission> {
         if data.is_empty() {
             self.transfer_target(buffer, offset, 0)?;
-            return Ok(Box::new(CompletedSubmission::new(cycle_id)));
+            return Ok(Box::new(CompletedSubmission));
         }
         let cb = self.transfer_target(buffer, offset, data.len() as u64)?;
         let stream = self.shared.stream(Lane::Upload);
@@ -3098,14 +3071,13 @@ impl GpuDevice for CudaDevice {
             Ok((event, lease))
         });
         match queued {
-            Ok((event, lease)) => Ok(Box::new(self.transfer_submission(cycle_id, event, lease))),
+            Ok((event, lease)) => Ok(Box::new(self.transfer_submission(event, lease))),
             Err(error) => Err(self.fail_submission(Lane::Upload, error)),
         }
     }
 
     fn submit_read_buffer(
         &self,
-        cycle_id: u64,
         buffer: BufferHandle,
         offset: u64,
         len: u64,
@@ -3123,7 +3095,7 @@ impl GpuDevice for CudaDevice {
             ))
         })?;
         if len_bytes == 0 {
-            return Ok(Box::new(CompletedReadback::new(cycle_id, Vec::new())));
+            return Ok(Box::new(CompletedReadback::new(Vec::new())));
         }
         let stream = self.shared.stream(Lane::Download);
         self.begin_submission()?;
@@ -3154,7 +3126,7 @@ impl GpuDevice for CudaDevice {
         });
         match queued {
             Ok((event, lease)) => Ok(Box::new(CudaReadback {
-                sub: self.transfer_submission(cycle_id, event, lease),
+                sub: self.transfer_submission(event, lease),
                 len: len_bytes,
             })),
             Err(error) => Err(self.fail_submission(Lane::Download, error)),
@@ -4142,13 +4114,13 @@ mod tests {
         ];
         assert_eq!(device.read_timestamp_pool(pool).unwrap(), None);
         device
-            .submit_compute_ops(1, &ops)
+            .submit_compute_ops(&ops)
             .unwrap()
             .wait(Duration::from_secs(30))
             .unwrap();
         let host_start = Instant::now();
         device
-            .submit_compute_ops(1, &ops)
+            .submit_compute_ops(&ops)
             .unwrap()
             .wait(Duration::from_secs(30))
             .unwrap();
@@ -4164,13 +4136,10 @@ mod tests {
         let small = device.create_timestamp_pool(1).unwrap();
         assert!(
             device
-                .submit_compute_ops(
-                    2,
-                    &[ComputeOp::Timestamp {
-                        pool: small,
-                        index: 1
-                    }]
-                )
+                .submit_compute_ops(&[ComputeOp::Timestamp {
+                    pool: small,
+                    index: 1
+                }])
                 .is_err()
         );
         device.destroy_timestamp_pool(small);
@@ -4235,32 +4204,28 @@ mod tests {
             })
         };
         let submission = device
-            .submit_compute_ops(
-                0x4d_49_58_45_44,
-                &[
-                    copy_to(a),
-                    copy_to(b),
-                    ComputeOp::Dispatch(zengpu_hal::DispatchOp {
-                        pipeline,
-                        bindings: Bindings {
-                            buffers: &[a.index(), b.index(), output.index()],
-                            scalars: &[Scalar::U32(N as u32)],
-                            textures: &[],
-                            images: &[],
-                        },
-                        grid: [1, 1, 1],
-                    }),
-                    ComputeOp::CopyBuffer(zengpu_hal::BufferCopyOp {
-                        src: output,
-                        src_offset: 0,
-                        dst: readback,
-                        dst_offset: 0,
-                        len: size,
-                    }),
-                ],
-            )
+            .submit_compute_ops(&[
+                copy_to(a),
+                copy_to(b),
+                ComputeOp::Dispatch(zengpu_hal::DispatchOp {
+                    pipeline,
+                    bindings: Bindings {
+                        buffers: &[a.index(), b.index(), output.index()],
+                        scalars: &[Scalar::U32(N as u32)],
+                        textures: &[],
+                        images: &[],
+                    },
+                    grid: [1, 1, 1],
+                }),
+                ComputeOp::CopyBuffer(zengpu_hal::BufferCopyOp {
+                    src: output,
+                    src_offset: 0,
+                    dst: readback,
+                    dst_offset: 0,
+                    len: size,
+                }),
+            ])
             .unwrap();
-        assert_eq!(submission.cycle_id(), 0x4d_49_58_45_44);
         submission.wait(Duration::from_secs(5)).unwrap();
         let actual = device.read_buffer(readback, 0, size).unwrap();
         for (index, bytes) in actual.as_chunks::<4>().0.iter().enumerate() {
@@ -4294,7 +4259,7 @@ mod tests {
                 memory: zengpu_hal::MemoryUsage::GpuOnly,
             })
             .expect("create_buffer failed");
-        let write = device.submit_write_buffer(1, buf, 0, &[7u8; 256]).unwrap();
+        let write = device.submit_write_buffer(buf, 0, &[7u8; 256]).unwrap();
         let shared = Arc::clone(&device.shared);
         let (locked, held) = mpsc::channel();
         let holder = thread::spawn(move || {
@@ -4347,37 +4312,32 @@ mod tests {
 
         let grid = [(N as u32).div_ceil(256), 1, 1];
         let submission = device
-            .submit_batch(
-                77,
-                &[
-                    zengpu_hal::DispatchOp {
-                        pipeline,
-                        bindings: Bindings {
-                            buffers: &[buf_a.index(), buf_b.index(), buf_sum.index()],
-                            scalars: &[Scalar::U32(N as u32)],
-                            textures: &[],
-                            images: &[],
-                        },
-                        grid,
+            .submit_batch(&[
+                zengpu_hal::DispatchOp {
+                    pipeline,
+                    bindings: Bindings {
+                        buffers: &[buf_a.index(), buf_b.index(), buf_sum.index()],
+                        scalars: &[Scalar::U32(N as u32)],
+                        textures: &[],
+                        images: &[],
                     },
-                    zengpu_hal::DispatchOp {
-                        pipeline,
-                        bindings: Bindings {
-                            buffers: &[buf_sum.index(), buf_sum.index(), buf_out.index()],
-                            scalars: &[Scalar::U32(N as u32)],
-                            textures: &[],
-                            images: &[],
-                        },
-                        grid,
+                    grid,
+                },
+                zengpu_hal::DispatchOp {
+                    pipeline,
+                    bindings: Bindings {
+                        buffers: &[buf_sum.index(), buf_sum.index(), buf_out.index()],
+                        scalars: &[Scalar::U32(N as u32)],
+                        textures: &[],
+                        images: &[],
                     },
-                ],
-            )
+                    grid,
+                },
+            ])
             .expect("submit_batch");
-        assert_eq!(submission.cycle_id(), 77);
         let second_out = device.create_buffer(gpu(size)).unwrap();
         let second_submission = device
             .submit(
-                78,
                 pipeline,
                 Bindings {
                     buffers: &[buf_a.index(), buf_b.index(), second_out.index()],
@@ -4857,7 +4817,7 @@ extern "C" __global__ void fill(float* out, float v, unsigned int n) {
             })
             .collect();
         device
-            .submit_batch(0, &ops)
+            .submit_batch(&ops)
             .unwrap()
             .wait(Duration::from_secs(5))
             .unwrap();
@@ -5014,7 +4974,7 @@ extern "C" __global__ void fill(float* out, float v, unsigned int n) {
         let expected: Vec<f32> = (0..N).map(|i| i as f32 + 6.0).collect();
         for _ in 0..3 {
             device
-                .submit_compute_ops(0, &ops)
+                .submit_compute_ops(&ops)
                 .unwrap()
                 .wait(Duration::from_secs(5))
                 .unwrap();
@@ -5104,7 +5064,7 @@ extern "C" __global__ void fill(float* out, float v, unsigned int n) {
             ops.push(ComputeOp::Timestamp { pool, index: 4 });
             assert!(ops.len() >= GRAPH_MIN_OPS);
             device
-                .submit_compute_ops(1, &ops)
+                .submit_compute_ops(&ops)
                 .unwrap()
                 .wait(Duration::from_secs(30))
                 .unwrap();
@@ -5234,7 +5194,7 @@ extern "C" __global__ void fill(float* out, float v, unsigned int n) {
                 })
             }));
             device
-                .submit_compute_ops(0, &ops)
+                .submit_compute_ops(&ops)
                 .unwrap()
                 .wait(Duration::from_secs(5))
                 .unwrap();
@@ -5409,7 +5369,7 @@ void trig(
                 .map(|k| graph_op(pipeline, &slots[k], &adds[k], N as u32))
                 .collect();
             device
-                .submit_compute_ops(0, &ops)
+                .submit_compute_ops(&ops)
                 .unwrap()
                 .wait(Duration::from_secs(5))
                 .unwrap();
@@ -5473,7 +5433,7 @@ void trig(
                 graph_op(copy, &y_to_w, &zero, N as u32),
             ];
             device
-                .submit_compute_ops(0, &ops)
+                .submit_compute_ops(&ops)
                 .unwrap()
                 .wait(Duration::from_secs(5))
                 .unwrap();
@@ -5529,7 +5489,7 @@ void trig(
                 .map(|k| graph_op(pipeline, &slots[k], &adds[k], N as u32))
                 .collect();
             device
-                .submit_compute_ops(0, &ops)
+                .submit_compute_ops(&ops)
                 .unwrap()
                 .wait(Duration::from_secs(5))
                 .unwrap();
@@ -5612,7 +5572,7 @@ extern "C" __global__ void slow_copy(const float* in, float* out, unsigned int n
             grid: [n.div_ceil(64), 1, 1],
         };
         device
-            .submit_batch(0, slice::from_ref(&op))
+            .submit_batch(slice::from_ref(&op))
             .expect("submit failed")
     }
 
@@ -5626,7 +5586,7 @@ extern "C" __global__ void slow_copy(const float* in, float* out, unsigned int n
         let (shader, pipeline) = pipeline_for(&*device, COPY_FILL_CUDA, "copy_add");
         let data = f32_bytes((0..N).map(|i| i as f32));
 
-        let write = device.submit_write_buffer(1, input, 0, &data).unwrap();
+        let write = device.submit_write_buffer(input, 0, &data).unwrap();
         let kernel = submit_one(
             &*device,
             pipeline,
@@ -5634,8 +5594,7 @@ extern "C" __global__ void slow_copy(const float* in, float* out, unsigned int n
             &[Scalar::F32(2.0), Scalar::U32(N as u32)],
             N as u32,
         );
-        let readback = device.submit_read_buffer(2, output, 0, size).unwrap();
-        assert_eq!(readback.cycle_id(), 2);
+        let readback = device.submit_read_buffer(output, 0, size).unwrap();
         let got = f32_values(&readback.into_bytes().unwrap());
         let expected: Vec<f32> = (0..N).map(|i| i as f32 + 2.0).collect();
         assert_eq!(got, expected);
@@ -5661,11 +5620,7 @@ extern "C" __global__ void slow_copy(const float* in, float* out, unsigned int n
         for round in 0..ROUNDS {
             let (src, dst) = (bufs[round % 2], bufs[(round + 1) % 2]);
             let data = f32_bytes((0..N).map(|i| (round * 1000 + i) as f32));
-            pending.push(
-                device
-                    .submit_write_buffer(round as u64, src, 0, &data)
-                    .unwrap(),
-            );
+            pending.push(device.submit_write_buffer(src, 0, &data).unwrap());
             pending.push(submit_one(
                 &*device,
                 pipeline,
@@ -5673,11 +5628,7 @@ extern "C" __global__ void slow_copy(const float* in, float* out, unsigned int n
                 &[Scalar::F32(1.0), Scalar::U32(N as u32)],
                 N as u32,
             ));
-            readbacks.push(
-                device
-                    .submit_read_buffer(round as u64, dst, 0, size)
-                    .unwrap(),
-            );
+            readbacks.push(device.submit_read_buffer(dst, 0, size).unwrap());
         }
         for (round, readback) in readbacks.into_iter().enumerate() {
             let got = f32_values(&readback.into_bytes().unwrap());
@@ -5715,14 +5666,14 @@ extern "C" __global__ void slow_copy(const float* in, float* out, unsigned int n
             N as u32,
         );
         let write = device
-            .submit_write_buffer(1, x, 0, &f32_bytes(new.iter().copied()))
+            .submit_write_buffer(x, 0, &f32_bytes(new.iter().copied()))
             .unwrap();
-        let readback = device.submit_read_buffer(2, y, 0, size).unwrap();
+        let readback = device.submit_read_buffer(y, 0, size).unwrap();
         assert_eq!(f32_values(&readback.into_bytes().unwrap()), old);
         kernel.wait(Duration::from_secs(10)).unwrap();
         write.wait(Duration::from_secs(10)).unwrap();
 
-        let check = device.submit_read_buffer(3, x, 0, size).unwrap();
+        let check = device.submit_read_buffer(x, 0, size).unwrap();
         assert_eq!(f32_values(&check.into_bytes().unwrap()), new);
 
         device.destroy_pipeline(pipeline);
@@ -5765,11 +5716,11 @@ extern "C" __global__ void slow_copy(const float* in, float* out, unsigned int n
         // Likely reuses x's memory; the write must land after the kernel's read.
         let z = graph_buffer(&*device, size);
         let write = device
-            .submit_write_buffer(1, z, 0, &f32_bytes((0..N).map(|_| -1.0)))
+            .submit_write_buffer(z, 0, &f32_bytes((0..N).map(|_| -1.0)))
             .unwrap();
         kernel.wait(Duration::from_secs(10)).unwrap();
         write.wait(Duration::from_secs(10)).unwrap();
-        let readback = device.submit_read_buffer(2, y, 0, size).unwrap();
+        let readback = device.submit_read_buffer(y, 0, size).unwrap();
         assert_eq!(f32_values(&readback.into_bytes().unwrap()), old);
 
         device.destroy_pipeline(pipeline);
@@ -5792,8 +5743,8 @@ extern "C" __global__ void slow_copy(const float* in, float* out, unsigned int n
         let data: Vec<u8> = (0..SIZE)
             .map(|i| (i.wrapping_mul(31) % 251) as u8)
             .collect();
-        let write = device.submit_write_buffer(0, buf, 0, &data).unwrap();
-        let readback = device.submit_read_buffer(0, buf, 0, SIZE as u64).unwrap();
+        let write = device.submit_write_buffer(buf, 0, &data).unwrap();
+        let readback = device.submit_read_buffer(buf, 0, SIZE as u64).unwrap();
         assert!(readback.into_bytes().unwrap() == data);
         write.wait(Duration::from_secs(10)).unwrap();
         device.destroy_buffer(buf);
@@ -5817,10 +5768,10 @@ extern "C" __global__ void slow_copy(const float* in, float* out, unsigned int n
         device.write_buffer(buf, 0, &vec![0xEEu8; SIZE]).unwrap();
         let data: Vec<u8> = (0..LEN).map(|i| (i % 253) as u8).collect();
         let write = device
-            .submit_write_buffer(0, buf, OFFSET as u64, &data)
+            .submit_write_buffer(buf, OFFSET as u64, &data)
             .unwrap();
         let back = device
-            .submit_read_buffer(0, buf, 0, SIZE as u64)
+            .submit_read_buffer(buf, 0, SIZE as u64)
             .unwrap()
             .into_bytes()
             .unwrap();
@@ -5847,11 +5798,11 @@ extern "C" __global__ void slow_copy(const float* in, float* out, unsigned int n
         let buf = graph_buffer(&*device, SIZE as u64);
         let mut data: Vec<u8> = (0..SIZE).map(|i| (i % 253) as u8).collect();
         let expected = data.clone();
-        let write = device.submit_write_buffer(0, buf, 0, &data).unwrap();
+        let write = device.submit_write_buffer(buf, 0, &data).unwrap();
         data.fill(0);
         let mut got = vec![0u8; SIZE];
         device
-            .submit_read_buffer(0, buf, 0, SIZE as u64)
+            .submit_read_buffer(buf, 0, SIZE as u64)
             .unwrap()
             .read_into(&mut got)
             .unwrap();

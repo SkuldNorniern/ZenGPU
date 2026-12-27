@@ -233,7 +233,7 @@ impl VulkanDevice {
             vk::AccessFlags::TRANSFER_READ,
             vk::AccessFlags::TRANSFER_WRITE,
         );
-        let (submission, ..) = self.submit_on(Lane::Main, 0, &[], None, after, |dev, cmd| {
+        let (submission, ..) = self.submit_on(Lane::Main, &[], None, after, |dev, cmd| {
             let undefined = vk::ImageLayout::UNDEFINED;
             let mut before = vec![barrier::image(
                 source.image,

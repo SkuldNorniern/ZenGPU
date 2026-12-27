@@ -52,10 +52,6 @@ pub struct OpList<'p> {
 struct Shared(Arc<Submission>, Arc<Leases>);
 
 impl GpuSubmission for Shared {
-    fn cycle_id(&self) -> u64 {
-        self.0.cycle_id()
-    }
-
     fn poll(&self) -> Result<SubmissionStatus> {
         let status = self.0.poll()?;
         if matches!(status, SubmissionStatus::Complete) {
@@ -209,9 +205,9 @@ impl<'p> OpList<'p> {
     /// Submit as one batch without waiting. The list keeps the submission too, so a clear or drop
     /// waits for it before scratch goes back to the pool. Pooled arrays stay out of reuse, even if
     /// freed meanwhile, until the submission completes.
-    pub fn submit(&self, device: &dyn GpuDevice, cycle_id: u64) -> Result<Submission> {
+    pub fn submit(&self, device: &dyn GpuDevice) -> Result<Submission> {
         let leases = Arc::new(Leases::new(self.validate_and_lease(device)?));
-        let submission = Arc::new(self.with_ops(|ops| device.submit_batch(cycle_id, ops))?);
+        let submission = Arc::new(self.with_ops(|ops| device.submit_batch(ops))?);
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         // finished ones let go, so a list submitted every frame stays small
         pending.retain(|(s, held)| {

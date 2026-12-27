@@ -398,18 +398,17 @@ impl VulkanDevice {
     }
 
     /// The submission owns the fence and command buffer until it completes.
-    fn one_shot_submit_async<F>(&self, cycle_id: u64, uses: &[u32], record: F) -> Result<Submission>
+    fn one_shot_submit_async<F>(&self, uses: &[u32], record: F) -> Result<Submission>
     where
         F: FnOnce(&Device, vk::CommandBuffer) -> Result<()>,
     {
         // Compute callers already reaped before taking their resource-table locks.
-        self.one_shot_submit_tracked_inner(cycle_id, uses, None, record)
+        self.one_shot_submit_tracked_inner(uses, None, record)
             .map(|(submission, _)| submission)
     }
 
     pub(crate) fn one_shot_submit_tracked<F>(
         &self,
-        cycle_id: u64,
         uses: &[u32],
         record: F,
     ) -> Result<(Submission, u64)>
@@ -417,12 +416,11 @@ impl VulkanDevice {
         F: FnOnce(&Device, vk::CommandBuffer) -> Result<()>,
     {
         self.reap_orphans();
-        self.one_shot_submit_tracked_inner(cycle_id, uses, None, record)
+        self.one_shot_submit_tracked_inner(uses, None, record)
     }
 
     pub(super) fn one_shot_submit_tracked_inner<F>(
         &self,
-        cycle_id: u64,
         uses: &[u32],
         retained: Option<Arc<buffer_transfer::AsyncBuffer>>,
         record: F,
@@ -430,14 +428,8 @@ impl VulkanDevice {
     where
         F: FnOnce(&Device, vk::CommandBuffer) -> Result<()>,
     {
-        let (submission, serial, _) = self.submit_on(
-            Lane::Main,
-            cycle_id,
-            uses,
-            retained,
-            After::default(),
-            record,
-        )?;
+        let (submission, serial, _) =
+            self.submit_on(Lane::Main, uses, retained, After::default(), record)?;
         Ok((submission, serial))
     }
 
@@ -446,7 +438,6 @@ impl VulkanDevice {
     pub(super) fn submit_on<F>(
         &self,
         lane: Lane,
-        cycle_id: u64,
         uses: &[u32],
         retained: Option<Arc<buffer_transfer::AsyncBuffer>>,
         after: After<'_>,
@@ -552,7 +543,6 @@ impl VulkanDevice {
         self.lifetime.lock().unwrap().mark_used(uses, serial);
 
         let submission: Submission = Box::new(VulkanSubmission {
-            cycle_id,
             serial,
             lane,
             inner: Arc::clone(&self.inner),
@@ -814,19 +804,14 @@ impl VulkanDevice {
         self.inner.memory_properties.memory_types[type_index as usize].property_flags
     }
 
-    pub(super) fn submit_mixed_compute_async(
-        &self,
-        cycle_id: u64,
-        ops: &[ComputeOp<'_>],
-    ) -> Result<Submission> {
-        self.submit_mixed_compute_on(Lane::Main, cycle_id, ops, &[])
+    pub(super) fn submit_mixed_compute_async(&self, ops: &[ComputeOp<'_>]) -> Result<Submission> {
+        self.submit_mixed_compute_on(Lane::Main, ops, &[])
             .map(|(submission, _)| submission)
     }
 
     pub(super) fn submit_mixed_compute_on(
         &self,
         lane: Lane,
-        cycle_id: u64,
         ops: &[ComputeOp<'_>],
         waits: &[QueueTicket],
     ) -> Result<(Submission, QueueTicket)> {
@@ -834,7 +819,7 @@ impl VulkanDevice {
         self.reap_orphans();
         if ops.is_empty() && lane == Lane::Main && waits.is_empty() {
             return Ok((
-                Box::new(zengpu_hal::CompletedSubmission::new(cycle_id)),
+                Box::new(zengpu_hal::CompletedSubmission),
                 QueueTicket::COMPLETE,
             ));
         }
@@ -1040,7 +1025,7 @@ impl VulkanDevice {
             tickets: waits,
             link: None,
         };
-        let submission = self.submit_on(lane, cycle_id, &uses, None, after, move |dev, cmd| {
+        let submission = self.submit_on(lane, &uses, None, after, move |dev, cmd| {
             let barrier = vk::MemoryBarrier {
                 src_access_mask: vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE,
                 dst_access_mask: vk::AccessFlags::SHADER_READ
@@ -1139,15 +1124,11 @@ impl VulkanDevice {
         submission.map(|(submission, _, ticket)| (submission, ticket))
     }
 
-    pub(super) fn submit_compute_batch_async(
-        &self,
-        cycle_id: u64,
-        ops: &[DispatchOp<'_>],
-    ) -> Result<Submission> {
+    pub(super) fn submit_compute_batch_async(&self, ops: &[DispatchOp<'_>]) -> Result<Submission> {
         self.flush_queued_writes()?;
         self.reap_orphans();
         if ops.is_empty() {
-            return Ok(Box::new(zengpu_hal::CompletedSubmission::new(cycle_id)));
+            return Ok(Box::new(zengpu_hal::CompletedSubmission));
         }
 
         let buffers = self.buffers.lock().unwrap();
@@ -1229,7 +1210,7 @@ impl VulkanDevice {
             .collect();
         let bindless_set = self.bindless.set;
         let last = resolved.len() - 1;
-        let submission = self.one_shot_submit_async(cycle_id, &uses, move |dev, cmd| {
+        let submission = self.one_shot_submit_async(&uses, move |dev, cmd| {
             let barrier = vk::MemoryBarrier {
                 src_access_mask: vk::AccessFlags::SHADER_WRITE,
                 dst_access_mask: vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
