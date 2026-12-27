@@ -288,6 +288,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         })
         .ok_or("no GPU adapter")?;
     let info = adapter.info();
+    let mut failed = 0usize;
     eprintln!("device: {} ({:?})\n", info.name, info.backend);
     let device = adapter.open(DeviceRequest::default())?;
 
@@ -390,12 +391,16 @@ fn main() -> Result<(), Box<dyn Error>> {
                 let want: f32 = (0..k).map(|i| a[row * k + i] * b[i * n + col]).sum();
                 let got = out[row * n + col];
                 let err = ((got - want).abs() / want.abs().max(1.0)) as f64;
-                if err > worst {
-                    worst = err;
-                }
+                // A NaN counts as the worst error, not none.
+                worst = worst.max(if err.is_nan() { f64::INFINITY } else { err });
             }
             let bound = if half { 0.05 } else { 0.01 };
-            let ok = if worst < bound { "ok" } else { "MISMATCH" };
+            let ok = if worst < bound {
+                "ok"
+            } else {
+                failed += 1;
+                "MISMATCH"
+            };
             eprintln!("  {what}  {label:<14} {ms:7.2} ms {gf:8.1} GFLOP/s  {ok} (err {worst:.1e})");
             device.destroy_pipeline(pipeline);
             device.destroy_shader(shader);
@@ -406,6 +411,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         device.destroy_buffer(bc);
         device.destroy_buffer(bah);
         device.destroy_buffer(bbh);
+    }
+    if failed > 0 {
+        return Err(format!("{failed} gemm runs gave wrong results").into());
     }
     Ok(())
 }

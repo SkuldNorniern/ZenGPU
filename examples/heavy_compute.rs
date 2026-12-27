@@ -172,7 +172,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             .map(|i| a_data[row * k + i] * b_data[i * n + col])
             .sum();
         let got = out[row * n + col];
-        if (got - expected).abs() / expected.abs().max(1.0) > 0.01 {
+        let err = (got - expected).abs() / expected.abs().max(1.0);
+        if err.is_nan() || err > 0.01 {
             return Err(
                 format!("SGEMM mismatch [{row},{col}]: got {got}, expected {expected}").into(),
             );
