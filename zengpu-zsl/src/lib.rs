@@ -11,11 +11,11 @@ use std::fs::read_to_string;
 use std::path::Path;
 
 use zengpu_zslc::frontend::parser::Shader;
-use zengpu_zslc::ir::Backend;
 use zengpu_zslc::ir::arena::TypeArena;
 use zengpu_zslc::ir::layout::LayoutKind;
 use zengpu_zslc::ir::reflection::{ModuleReflection, reflect_compute, reflect_graphics};
 use zengpu_zslc::ir::types::TypeId;
+use zengpu_zslc::ir::{Backend, EntryKind};
 use zengpu_zslc::{backend, frontend};
 
 /// Derives `to_scalars()` for a push struct: fields `u32`, `i32` or `f32` only, in declaration
@@ -375,6 +375,14 @@ fn compile_zsl_all(src: &str) -> Result<TokenStream, String> {
         s.push_str(": ");
         push_str_lit(&mut s, outcome.as_ref().map_or("", |(_, entry)| entry));
     }
+    let block = match &shader {
+        Shader::Compute(m) => match m.entry.kind {
+            EntryKind::Compute { local_size, .. } => local_size,
+            _ => return Err("ZSL: entry point without a workgroup size".into()),
+        },
+        Shader::Graphics(_) => [0; 3],
+    };
+    s.push_str(&format!(", block: {block:?}"));
     s.push_str(", reflection: ");
     s.push_str(&reflection_to_slice_str(&reflection, types));
     s.push_str(" }");

@@ -73,7 +73,8 @@ use std::fmt::{Display, Formatter, Result as FmtResult};
 use std::slice;
 
 use zengpu_hal::{
-    BackendPreference, GpuDevice, GpuError, MathMode, Result as HalResult, ShaderDesc, ShaderHandle,
+    BackendPreference, ComputePipelineDesc, GpuDevice, GpuError, MathMode, PipelineHandle,
+    Result as HalResult, ShaderDesc, ShaderHandle,
 };
 
 #[cfg(test)]
@@ -152,6 +153,8 @@ pub struct ZslShader {
     pub hip_entry: &'static str,
     /// CUDA kernel symbol, `zsl_<name>` for `kernel <name>`.
     pub cuda_entry: &'static str,
+    /// `@workgroup_size` of a kernel, zeros for graphics.
+    pub block: [u32; 3],
     /// Push-constant layout and binding metadata. Compute: buffer params, then scalars. Graphics:
     /// scalars, then buffer params.
     pub reflection: &'static [ParamLayout],
@@ -191,6 +194,24 @@ impl ZslShader {
     ) -> HalResult<(ShaderHandle, &'static str)> {
         let (desc, entry) = self.for_backend(device.backend())?;
         Ok((device.create_shader(desc.with_math(math))?, entry))
+    }
+
+    /// The kernel as a pipeline ready to dispatch on `device`, with its own entry point and
+    /// workgroup size. Destroy it with [`GpuDevice::destroy_pipeline`]; no shader is left behind.
+    pub fn compute_pipeline(&self, device: &dyn GpuDevice) -> HalResult<PipelineHandle> {
+        if self.block.contains(&0) {
+            return Err(GpuError::PipelineCreation(
+                "zsl: a graphics shader has no compute pipeline".into(),
+            ));
+        }
+        let (shader, entry) = self.create(device)?;
+        let pipeline = device.create_compute_pipeline(ComputePipelineDesc {
+            shader,
+            entry,
+            block: self.block,
+        });
+        device.destroy_shader(shader);
+        pipeline
     }
 
     /// Convenience: SPIR-V [`ShaderDesc`] for Vulkan-only callers.
@@ -390,9 +411,28 @@ mod zsl_native_tests {
     //! Native ZSL syntax through the `zsl!` macro (no syn/quote in the pipeline).
 
     use crate::{ZslShader, zsl};
-    use zengpu_hal::{BackendPreference, GpuError};
+    use zengpu_cpu::CpuDevice;
+    use zengpu_hal::{BackendPreference, GpuDevice, GpuError};
 
     const SPIRV_MAGIC: u32 = 0x0723_0203;
+
+    #[test]
+    fn only_a_kernel_becomes_a_compute_pipeline() {
+        const KERNEL: ZslShader = zsl!(
+            @workgroup_size(8, 4)
+            kernel clear(x: device mut buffer<f32>, id: global_id) { x[id.x] = 0.0 }
+        );
+        const FRAGMENT: ZslShader = zsl!(
+            fragment fs(@location(0) color: f32x3) -> f32x4 { color.extend(1.0) }
+        );
+        let device = CpuDevice::new();
+        assert_eq!(KERNEL.block, [8, 4, 1]);
+        device.destroy_pipeline(KERNEL.compute_pipeline(&device).unwrap());
+        assert!(matches!(
+            FRAGMENT.compute_pipeline(&device),
+            Err(GpuError::PipelineCreation(_))
+        ));
+    }
 
     #[test]
     fn native_saxpy_compiles_to_spirv() {
