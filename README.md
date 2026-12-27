@@ -43,7 +43,7 @@ One `zsl!` gives SPIR-V, HIP, CUDA and MSL, and `ZslShader::for_backend` picks o
 `compute` (default) adds device arrays, pooling and elementwise kernels. GEMM and other BLAS
 routines are in ZenBLAS.
 
-- **Video:** Vulkan and Metal (VideoToolbox) decode H.264 (progressive, 8-bit), VP9 and AV1 (8 and 10-bit) on the GPU (`Features::VIDEO_DECODE`).
+- **Video:** Vulkan and Metal (VideoToolbox) decode H.264 (progressive, 8-bit), VP9 and AV1 (8 and 10-bit) on the GPU (`Features::VIDEO_DECODE`). Each codec is a feature (`h264`, `vp9`, `av1`, all in `video`, default), and a build without one leaves its code out.
 - **HIP:** needs ROCm 5.0 or newer at run time, none to build. Its switches are in the
   `zengpu-hip` docs.
 - **ZSL:** compute, vertex and fragment shaders, with subgroups, atomics, `f16`, `bf16`, `f64` and
