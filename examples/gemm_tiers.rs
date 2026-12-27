@@ -6,16 +6,13 @@
 //! ```bash
 //! cargo run --release --example gemm_tiers --features vulkan
 //! ```
-#![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::error::Error;
-use std::mem::size_of_val;
-use std::slice::from_raw_parts;
 use std::time::Instant;
 
 use zengpu::{
-    AdapterRequest, BackendPreference, Bindings, BufferDesc, BufferUsage, ComputePipelineDesc,
-    DeviceRequest, Instance, MemoryUsage, PowerPreference, Scalar, ZslShader, zsl,
+    AdapterRequest, BackendPreference, BufferDesc, BufferUsage, CheckedBindings, Instance,
+    MemoryUsage, PowerPreference, ZslShader, as_bytes, as_bytes_mut, zsl,
 };
 
 /// 16x16 threads, one output each: 16x16 per workgroup.
@@ -238,10 +235,6 @@ const REG_F16: ZslShader = zsl!(
     }
 );
 
-fn bytes(s: &[f32]) -> &[u8] {
-    unsafe { from_raw_parts(s.as_ptr() as *const u8, size_of_val(s)) }
-}
-
 fn f16_bits(v: f32) -> u16 {
     let b = v.to_bits();
     let sign = ((b >> 16) & 0x8000) as u16;
@@ -258,14 +251,6 @@ fn f16_bits(v: f32) -> u16 {
 
 fn f16_bytes(s: &[f32]) -> Vec<u8> {
     s.iter().flat_map(|v| f16_bits(*v).to_le_bytes()).collect()
-}
-
-fn f32_of(b: &[u8]) -> Vec<f32> {
-    b.as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| f32::from_le_bytes(*c))
-        .collect()
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -290,7 +275,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let info = adapter.info();
     let mut failed = 0usize;
     eprintln!("device: {} ({:?})\n", info.name, info.backend);
-    let device = adapter.open(DeviceRequest::default())?;
+    let device = adapter.open_default()?;
 
     for (m, k, n, what) in [
         (4096usize, 768usize, 2304usize, "Wqkv/Wi  4096tok"),
@@ -320,8 +305,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             usage: st,
             memory: MemoryUsage::GpuOnly,
         })?;
-        device.write_buffer(ba, 0, bytes(&a))?;
-        device.write_buffer(bb, 0, bytes(&b))?;
+        device.write_buffer(ba, 0, as_bytes(&a))?;
+        device.write_buffer(bb, 0, as_bytes(&b))?;
 
         // f16 copies of the same inputs, for the kernel that reads them half width.
         let ah = f16_bytes(&a);
@@ -345,32 +330,21 @@ fn main() -> Result<(), Box<dyn Error>> {
             (&REG_F16, 64, "reg   4x4 f16", true),
         ];
         for (shader_src, per_group, label, half) in runs {
-            let (desc, entry) = shader_src.for_backend(info.backend)?;
-            let shader = device.create_shader(desc)?;
-            let pipeline = device.create_compute_pipeline(ComputePipelineDesc {
-                shader,
-                entry,
-                block: [16, 16, 1],
-            })?;
+            let pipeline = shader_src.compute_pipeline(&device)?;
             let grid = [
                 (n as u32).div_ceil(per_group),
                 (m as u32).div_ceil(per_group),
                 1,
             ];
-            let bind = Bindings {
-                buffers: if half {
-                    &[bah.index(), bbh.index(), bc.index()]
-                } else {
-                    &[ba.index(), bb.index(), bc.index()]
-                },
-                textures: &[],
-                images: &[],
-                scalars: &[
-                    Scalar::U32(m as u32),
-                    Scalar::U32(n as u32),
-                    Scalar::U32(k as u32),
-                ],
-            };
+            let (lhs, rhs) = if half { (bah, bbh) } else { (ba, bb) };
+            let bind = CheckedBindings::new()
+                .buffer(lhs)
+                .buffer(rhs)
+                .buffer(bc)
+                .scalar(m as u32)
+                .scalar(n as u32)
+                .scalar(k as u32);
+            let bind = bind.check(&device)?;
             device.dispatch(pipeline, bind, grid)?;
             let reps = 5;
             let t = Instant::now();
@@ -380,7 +354,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             let ms = t.elapsed().as_secs_f64() * 1000.0 / reps as f64;
             let gf = 2.0 * m as f64 * n as f64 * k as f64 / (ms * 1e6);
 
-            let out = f32_of(&device.read_buffer(bc, 0, (m * n * 4) as u64)?);
+            let mut out = vec![0.0f32; m * n];
+            device.read_buffer_into(bc, 0, as_bytes_mut(&mut out))?;
             let mut worst = 0.0f64;
             for (row, col) in [
                 (0usize, 0usize),
@@ -403,7 +378,6 @@ fn main() -> Result<(), Box<dyn Error>> {
             };
             eprintln!("  {what}  {label:<14} {ms:7.2} ms {gf:8.1} GFLOP/s  {ok} (err {worst:.1e})");
             device.destroy_pipeline(pipeline);
-            device.destroy_shader(shader);
         }
         eprintln!();
         device.destroy_buffer(ba);

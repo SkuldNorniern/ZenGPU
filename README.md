@@ -27,7 +27,16 @@ const SCALE: ZslShader = zsl!(
 );
 ```
 
-One `zsl!` gives SPIR-V, HIP, CUDA and MSL, and `ZslShader::for_backend` picks one.
+One `zsl!` gives SPIR-V, HIP, CUDA and MSL, and the device picks one:
+
+```rust,ignore
+let pipeline = SCALE.compute_pipeline(&device)?;
+device.write_buffer(src, 0, as_bytes(&input))?;
+let bindings = CheckedBindings::new().buffer(src).buffer(dst).scalar(n).scalar(2.0f32);
+device.dispatch(pipeline, bindings.check(&device)?, [n.div_ceil(64), 1, 1])?;
+device.read_buffer_into(dst, 0, as_bytes_mut(&mut output))?;
+```
+
 `zengpu::native` is the platform's graphics backend.
 
 ## Backends

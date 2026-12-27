@@ -1,14 +1,10 @@
-#![allow(clippy::unwrap_used, clippy::expect_used)]
-
 use std::env::var;
 use std::error::Error;
-use std::mem::size_of_val;
-use std::slice::from_raw_parts;
 use std::time::Instant;
 
 use zengpu::{
-    AdapterRequest, BackendPreference, Bindings, BufferDesc, BufferUsage, ComputePipelineDesc,
-    DeviceRequest, Instance, MemoryUsage, PowerPreference, Scalar, ZslShader, zsl,
+    AdapterRequest, BackendPreference, BufferDesc, BufferUsage, CheckedBindings, Instance,
+    MemoryUsage, PowerPreference, ZslShader, as_bytes, as_bytes_mut, zsl,
 };
 
 /// Naive f32 SGEMM, one thread per output, 16x16 workgroup.
@@ -35,18 +31,6 @@ const SGEMM: ZslShader = zsl!(
         }
     }
 );
-
-fn as_bytes_f32(s: &[f32]) -> &[u8] {
-    unsafe { from_raw_parts(s.as_ptr() as *const u8, size_of_val(s)) }
-}
-
-fn from_bytes_f32(b: &[u8]) -> Vec<f32> {
-    b.as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| f32::from_le_bytes(*c))
-        .collect()
-}
 
 fn env_u32(name: &str, default: u32) -> u32 {
     var(name)
@@ -95,7 +79,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let info = adapter.info();
     eprintln!("ZenGPU heavy_compute: {} ({:?})", info.name, info.backend);
 
-    let device = adapter.open(DeviceRequest::default())?;
+    let device = adapter.open_default()?;
 
     let m = dim as usize;
     let n = dim as usize;
@@ -126,28 +110,20 @@ fn main() -> Result<(), Box<dyn Error>> {
         usage: st,
         memory: MemoryUsage::GpuOnly,
     })?;
-    device.write_buffer(ba, 0, as_bytes_f32(&a_data))?;
-    device.write_buffer(bb, 0, as_bytes_f32(&b_data))?;
+    device.write_buffer(ba, 0, as_bytes(&a_data))?;
+    device.write_buffer(bb, 0, as_bytes(&b_data))?;
 
-    let (shader_desc, entry) = SGEMM.for_backend(info.backend)?;
-    let shader = device.create_shader(shader_desc)?;
-    let pipeline = device.create_compute_pipeline(ComputePipelineDesc {
-        shader,
-        entry,
-        block: [16, 16, 1],
-    })?;
-
-    let grid = [(n as u32).div_ceil(16), (m as u32).div_ceil(16), 1];
-    let bindings = Bindings {
-        buffers: &[ba.index(), bb.index(), bc.index()],
-        textures: &[],
-        images: &[],
-        scalars: &[
-            Scalar::U32(m as u32),
-            Scalar::U32(n as u32),
-            Scalar::U32(k as u32),
-        ],
-    };
+    let pipeline = SGEMM.compute_pipeline(&device)?;
+    let [bx, by, _] = SGEMM.block;
+    let grid = [(n as u32).div_ceil(bx), (m as u32).div_ceil(by), 1];
+    let bindings = CheckedBindings::new()
+        .buffer(ba)
+        .buffer(bb)
+        .buffer(bc)
+        .scalar(m as u32)
+        .scalar(n as u32)
+        .scalar(k as u32);
+    let bindings = bindings.check(&device)?;
 
     device.dispatch(pipeline, bindings, grid)?;
 
@@ -164,7 +140,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     let elapsed = start.elapsed();
 
-    let out = from_bytes_f32(&device.read_buffer(bc, 0, (m * n * 4) as u64)?);
+    let mut out = vec![0.0f32; m * n];
+    device.read_buffer_into(bc, 0, as_bytes_mut(&mut out))?;
 
     let samples = [(0, 0), (m / 3, n / 3), (m / 2, n / 2), (m - 1, n - 1)];
     for (row, col) in samples {
@@ -186,7 +163,6 @@ fn main() -> Result<(), Box<dyn Error>> {
     );
 
     device.destroy_pipeline(pipeline);
-    device.destroy_shader(shader);
     device.destroy_buffer(ba);
     device.destroy_buffer(bb);
     device.destroy_buffer(bc);

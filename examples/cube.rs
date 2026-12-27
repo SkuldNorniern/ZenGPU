@@ -5,8 +5,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use core::array::from_fn;
-use std::mem::{size_of, size_of_val};
-use std::slice::from_raw_parts;
+use std::mem::size_of;
 use std::time::Instant;
 
 use winit::application::ApplicationHandler;
@@ -18,9 +17,10 @@ use zengpu::native::{NativeDepthTarget, NativeDevice, NativeInstance, NativeSurf
 use zengpu::{
     Acquire, Bindings, BufferDesc, BufferHandle, BufferUsage, ColorAttachment, ColorTargetState,
     DepthAttachment, DepthState, DeviceRequest, Format, Frame, GpuDevice, GraphicsDevice,
-    GraphicsPipelineDesc, LoadOp, MemoryUsage, PipelineHandle, PresentMode, PrimitiveTopology,
+    GraphicsPipelineDesc, LoadOp, MemoryUsage, PipelineHandle, Pod, PresentMode, PrimitiveTopology,
     Rect, RenderCommands, RenderPassDesc, Scalar, Surface, SurfaceConfig, TargetHandle,
-    VertexAttribute, VertexFormat, VertexLayout, Viewport, ViewportScissor, WindowHandles, zsl,
+    VertexAttribute, VertexFormat, VertexLayout, Viewport, ViewportScissor, WindowHandles,
+    as_bytes, zsl,
 };
 
 /// Converts a winit window to `zen-window-handle` types. Libraries depend only on that crate.
@@ -59,6 +59,9 @@ struct Vertex3d {
     pos: [f32; 3],
     color: [f32; 3],
 }
+
+// SAFETY: `repr(C)` with only f32 arrays, so no padding.
+unsafe impl Pod for Vertex3d {}
 
 fn cube_vertices() -> [Vertex3d; 8] {
     let v = |x: f32, y: f32, z: f32| Vertex3d {
@@ -166,10 +169,6 @@ const FRAG_ZSL: ZslShader = zsl!(
         v_color.extend(1.0)
     }
 );
-
-fn as_bytes<T: Copy>(slice: &[T]) -> &[u8] {
-    unsafe { from_raw_parts(slice.as_ptr() as *const u8, size_of_val(slice)) }
-}
 
 struct CubeRenderState {
     surface: NativeSurface,

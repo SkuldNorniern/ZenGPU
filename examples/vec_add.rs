@@ -1,17 +1,10 @@
 //! Vector add via bindless compute: upload, dispatch, read back.
-//!
-//! Push constants: `Bindings.buffers[0..2] = [a_idx, b_idx, out_idx]` in the first three u32s,
-//! `Bindings.scalars[0] = len`.
-
-#![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::error::Error;
-use std::mem::size_of_val;
-use std::slice::from_raw_parts;
 
 use zengpu::{
-    AdapterRequest, Bindings, BufferDesc, BufferUsage, ComputePipelineDesc, DeviceRequest,
-    GpuInstance, MemoryUsage, Scalar, VulkanInstance, ZslShader, zsl,
+    AdapterRequest, BufferDesc, BufferUsage, CheckedBindings, Instance, MemoryUsage, ZslShader,
+    as_bytes, as_bytes_mut, zsl,
 };
 
 const SHADER: ZslShader = zsl!(
@@ -25,26 +18,14 @@ const SHADER: ZslShader = zsl!(
     }
 );
 
-fn as_bytes<T>(s: &[T]) -> &[u8] {
-    unsafe { from_raw_parts(s.as_ptr() as *const u8, size_of_val(s)) }
-}
-
-fn from_bytes_f32(b: &[u8]) -> Vec<f32> {
-    b.as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| f32::from_le_bytes(*c))
-        .collect()
-}
-
 fn main() -> Result<(), Box<dyn Error>> {
-    let inst = VulkanInstance::new()?;
+    let inst = Instance::builder().vulkan()?.build();
     let adapter = inst
         .request_adapter(AdapterRequest::default())
         .ok_or("no Vulkan adapter")?;
     eprintln!("ZenGPU compute: {}", adapter.info().name);
 
-    let device = adapter.open(DeviceRequest::default())?;
+    let device = adapter.open_default()?;
 
     const N: u32 = 1024;
     let size = (N as u64) * 4;
@@ -63,27 +44,18 @@ fn main() -> Result<(), Box<dyn Error>> {
     device.write_buffer(ha, 0, as_bytes(&a_data))?;
     device.write_buffer(hb, 0, as_bytes(&b_data))?;
 
-    let shader = device.create_shader(SHADER.spirv_desc().unwrap())?;
-    let pipeline = device.create_compute_pipeline(ComputePipelineDesc {
-        shader,
-        entry: "main",
-        block: [256, 1, 1],
-    })?;
+    let pipeline = SHADER.compute_pipeline(&device)?;
+    let groups = N.div_ceil(SHADER.block[0]);
+    // params in the order the kernel declares them
+    let bindings = CheckedBindings::new()
+        .buffer(ha)
+        .buffer(hb)
+        .buffer(hout)
+        .scalar(N);
+    device.dispatch(pipeline, bindings.check(&device)?, [groups, 1, 1])?;
 
-    let groups = N.div_ceil(256);
-    device.dispatch(
-        pipeline,
-        Bindings {
-            buffers: &[ha.index(), hb.index(), hout.index()],
-            scalars: &[Scalar::U32(N)],
-            textures: &[],
-            images: &[],
-        },
-        [groups, 1, 1],
-    )?;
-
-    let out_bytes = device.read_buffer(hout, 0, size)?;
-    let out = from_bytes_f32(&out_bytes);
+    let mut out = vec![0.0f32; N as usize];
+    device.read_buffer_into(hout, 0, as_bytes_mut(&mut out))?;
 
     let mut errors = 0usize;
     for i in 0..N as usize {
@@ -106,7 +78,6 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
 
     device.destroy_pipeline(pipeline);
-    device.destroy_shader(shader);
     device.destroy_buffer(ha);
     device.destroy_buffer(hb);
     device.destroy_buffer(hout);
