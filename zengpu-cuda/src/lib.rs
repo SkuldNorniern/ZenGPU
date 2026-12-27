@@ -1430,12 +1430,17 @@ impl CudaShared {
     }
 
     /// Keeps the unified memory at `ptr` in host memory, mapped for the device to read in
-    /// place. The context must be current.
+    /// place. The context must be current. Without concurrent managed access (WSL) the driver
+    /// takes no advice and pages move on use.
     fn keep_on_host(&self, ptr: u64, len: usize) -> Result<()> {
         let mut device: sys::CUdevice = 0;
+        // SAFETY: context is current; writes one device.
+        cu(unsafe { sys::cuCtxGetDevice(&mut device) })?;
+        if device_attribute(device, sys::CU_DEVICE_ATTRIBUTE_CONCURRENT_MANAGED_ACCESS)? == 0 {
+            return Ok(());
+        }
         // SAFETY: context is current; the calls set the range's policy only.
         unsafe {
-            cu(sys::cuCtxGetDevice(&mut device))?;
             cu(sys::cuMemAdvise(
                 ptr,
                 len,
