@@ -35,6 +35,9 @@ authors = ["Skuld Norniern <skuldnorniern@gmail.com>"]
 keywords = ["gpu", "vulkan", "compute", "graphics", "rendering"]
 categories = ["graphics", "rendering", "hardware-support", "science"]
 
+[workspace.lints.rust]
+unnameable_types = "warn"
+
 [workspace.lints.clippy]
 absolute_paths = "deny"
 result_large_err = "deny"

@@ -9,7 +9,7 @@ use zengpu_hal::{GpuError, Result};
 
 pub use dpb::{Dpb, Reference};
 pub use params::{ParameterSets, PicOrder, Pps, ScalingLists, Sps};
-pub use slice::SliceHeader;
+pub use slice::{Mark, Marking, SliceHeader};
 
 /// NAL unit types a decoder acts on.
 pub mod nal {
