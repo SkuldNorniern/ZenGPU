@@ -655,19 +655,42 @@ struct CudaBuffer {
     host: bool,
 }
 
-struct CudaShader {
-    module: sys::CUmodule,
+/// Loaded module, unloaded once its shader and every pipeline made from it are gone. Dropping
+/// it takes `ctx_lock`.
+struct CudaModule {
+    raw: sys::CUmodule,
+    shared: Arc<CudaShared>,
     _image: Arc<ModuleImage>,
+}
+
+// SAFETY: CUmodule is opaque; all access goes through ctx_lock.
+unsafe impl Send for CudaModule {}
+unsafe impl Sync for CudaModule {}
+
+impl Drop for CudaModule {
+    fn drop(&mut self) {
+        let _ = self.shared.with_current(|| {
+            self.shared.clear_graphs();
+            // SAFETY: loaded once by `load_module`, and no kernel of it is reachable any more.
+            cu(unsafe { sys::cuModuleUnload(self.raw) })
+        });
+    }
+}
+
+struct CudaShader {
+    module: Arc<CudaModule>,
     /// CUDA C++ source, read for kernel signatures.
     source: Option<String>,
 }
 
-// SAFETY: CUmodule is opaque; all access goes through ctx_lock.
-unsafe impl Send for CudaShader {}
-unsafe impl Sync for CudaShader {}
+struct CudaPipeline {
+    kernel: CudaKernel,
+    /// `kernel.func` belongs to it.
+    _module: Arc<CudaModule>,
+}
 
 #[derive(Clone, Copy)]
-struct CudaPipeline {
+struct CudaKernel {
     func: sys::CUfunction,
     block: [u32; 3],
     /// Dynamic shared memory bytes, from the source's marker.
@@ -679,15 +702,15 @@ struct CudaPipeline {
 }
 
 // SAFETY: CUfunction is opaque; all access goes through ctx_lock.
-unsafe impl Send for CudaPipeline {}
-unsafe impl Sync for CudaPipeline {}
+unsafe impl Send for CudaKernel {}
+unsafe impl Sync for CudaKernel {}
 
 enum DeferredCudaResource {
     Buffer(u32, CudaBuffer),
     /// Slot of a buffer whose memory was already freed in stream order.
     BufferSlot(u32),
     Shader(u32, CudaShader),
-    Pipeline(u32),
+    Pipeline(u32, CudaPipeline),
 }
 
 /// Last accesses to a buffer, by base device pointer. Each event covers all earlier accesses, so
@@ -2099,13 +2122,11 @@ fn release_cuda_in_flight(
                 buffers.lock().unwrap().release_retired(index);
             }
             DeferredCudaResource::Shader(index, shader) => {
-                let _ = shared.with_current(|| {
-                    shared.clear_graphs();
-                    cu(unsafe { sys::cuModuleUnload(shader.module) })
-                });
+                drop(shader);
                 shaders.lock().unwrap().release_retired(index);
             }
-            DeferredCudaResource::Pipeline(index) => {
+            DeferredCudaResource::Pipeline(index, pipeline) => {
+                drop(pipeline);
                 pipelines.lock().unwrap().release_retired(index);
             }
         }
@@ -2138,12 +2159,10 @@ impl Drop for CudaDevice {
                 // SAFETY: ptr came from alloc_buffer, freed once here, after the stream syncs.
                 let _ = unsafe { sys::cuMemFree_v2(cb.ptr) };
             }
-            let _ = pipelines;
-            for cs in shaders {
-                let _ = unsafe { sys::cuModuleUnload(cs.module) };
-            }
             Ok(())
         });
+        // after the stream syncs, and outside `ctx_lock`, which unloading a module takes
+        drop((pipelines, shaders));
     }
 }
 
@@ -2202,7 +2221,7 @@ impl CudaDevice {
             .lock()
             .map_err(|_| GpuError::DeviceLost)?
             .get(op.pipeline)
-            .copied()
+            .map(|pipeline| pipeline.kernel)
             .ok_or_else(|| GpuError::Backend("cuda: invalid pipeline handle".into()))?;
 
         let mut params = [[0u8; 8]; MAX_PARAMS];
@@ -2365,8 +2384,11 @@ impl CudaDevice {
             .lock()
             .map_err(|_| GpuError::DeviceLost)?
             .insert(CudaShader {
-                module,
-                _image: image,
+                module: Arc::new(CudaModule {
+                    raw: module,
+                    shared: Arc::clone(&self.shared),
+                    _image: image,
+                }),
                 source,
             }))
     }
@@ -2855,7 +2877,7 @@ impl GpuDevice for CudaDevice {
     }
 
     fn destroy_shader(&self, shader: ShaderHandle) {
-        let cs = {
+        let removed = {
             let mut shaders = match self.shaders.lock() {
                 Ok(guard) => guard,
                 Err(_) => return,
@@ -2875,12 +2897,7 @@ impl GpuDevice for CudaDevice {
                 shaders.remove(shader)
             }
         };
-        if let Some(cs) = cs {
-            let _ = self.shared.with_current(|| {
-                self.shared.clear_graphs();
-                cu(unsafe { sys::cuModuleUnload(cs.module) })
-            });
-        }
+        drop(removed);
     }
 
     fn create_compute_pipeline(&self, desc: ComputePipelineDesc<'_>) -> Result<PipelineHandle> {
@@ -2893,7 +2910,7 @@ impl GpuDevice for CudaDevice {
                 let src = s.source.as_deref();
                 let signature = src.and_then(|src| kernel_pointer_writes(src, desc.entry));
                 let shared = src.map_or(0, |src| dynamic_shared(src, desc.entry));
-                (s.module, signature, shared)
+                (Arc::clone(&s.module), signature, shared)
             })
             .ok_or_else(|| GpuError::Backend("cuda: invalid shader handle".into()))?;
 
@@ -2902,7 +2919,7 @@ impl GpuDevice for CudaDevice {
 
         let func = self.shared.with_current(|| {
             let mut f: sys::CUfunction = ptr::null_mut();
-            cu(unsafe { sys::cuModuleGetFunction(&mut f, module, entry.as_ptr()) })?;
+            cu(unsafe { sys::cuModuleGetFunction(&mut f, module.raw, entry.as_ptr()) })?;
             if shared > 0 {
                 let bytes = i32::try_from(shared).unwrap_or(i32::MAX);
                 // SAFETY: `f` is a live function of a loaded module; sets one attribute.
@@ -2935,11 +2952,14 @@ impl GpuDevice for CudaDevice {
             .lock()
             .map_err(|_| GpuError::DeviceLost)?
             .insert(CudaPipeline {
-                func,
-                block,
-                shared,
-                ptr_params,
-                writes,
+                kernel: CudaKernel {
+                    func,
+                    block,
+                    shared,
+                    ptr_params,
+                    writes,
+                },
+                _module: module,
             });
         Ok(handle)
     }
@@ -2956,13 +2976,16 @@ impl GpuDevice for CudaDevice {
             return;
         };
         if lifetime.in_flight != 0 {
-            if pipelines.retire(pipeline).is_some() {
+            if let Some(retired) = pipelines.retire(pipeline) {
                 lifetime
                     .deferred
-                    .push(DeferredCudaResource::Pipeline(pipeline.index()));
+                    .push(DeferredCudaResource::Pipeline(pipeline.index(), retired));
             }
         } else {
-            pipelines.remove(pipeline);
+            let removed = pipelines.remove(pipeline);
+            drop(pipelines);
+            drop(lifetime);
+            drop(removed);
         }
     }
 
@@ -3573,6 +3596,48 @@ mod tests {
         device.destroy_buffer(buf_a);
         device.destroy_buffer(buf_b);
         device.destroy_buffer(buf_out);
+    }
+
+    #[test]
+    fn pipeline_runs_after_its_shader_is_destroyed() {
+        let Some(device) = cuda_device() else { return };
+        let bytes = 256 * size_of::<f32>() as u64;
+        let desc = BufferDesc {
+            size: bytes,
+            usage: zengpu_hal::BufferUsage::STORAGE | zengpu_hal::BufferUsage::READBACK,
+            memory: zengpu_hal::MemoryUsage::GpuOnly,
+        };
+        let a = device.create_buffer(desc).expect("create a");
+        let out = device.create_buffer(desc).expect("create output");
+        let ones: Vec<u8> = [1.0f32; 256].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let twos: Vec<u8> = [2.0f32; 256].iter().flat_map(|v| v.to_le_bytes()).collect();
+        device.write_buffer(a, 0, &ones).expect("upload");
+        let shader = device
+            .create_shader(ShaderDesc::ptx(VEC_ADD_PTX))
+            .expect("load PTX");
+        let pipeline = device
+            .create_compute_pipeline(ComputePipelineDesc {
+                shader,
+                entry: "vec_add_f32",
+                block: [256, 1, 1],
+            })
+            .expect("create pipeline");
+        device.destroy_shader(shader);
+        device
+            .dispatch(
+                pipeline,
+                Bindings {
+                    buffers: &[a.index(), a.index(), out.index()],
+                    scalars: &[Scalar::U32(256)],
+                    ..Default::default()
+                },
+                [1, 1, 1],
+            )
+            .expect("dispatch");
+        assert_eq!(device.read_buffer(out, 0, bytes).unwrap(), twos);
+        device.destroy_pipeline(pipeline);
+        device.destroy_buffer(a);
+        device.destroy_buffer(out);
     }
 
     #[test]
