@@ -2089,22 +2089,9 @@ impl GpuDevice for HipDevice {
             .read_into(dst)
     }
 
-    fn copy_buffer(
-        &self,
-        src: BufferHandle,
-        src_offset: u64,
-        dst: BufferHandle,
-        dst_offset: u64,
-        len: u64,
-    ) -> Result<()> {
-        self.submit_compute_ops(&[ComputeOp::CopyBuffer(BufferCopyOp {
-            src,
-            src_offset,
-            dst,
-            dst_offset,
-            len,
-        })])?
-        .wait(Duration::MAX)
+    fn copy_buffer(&self, copy: BufferCopyOp) -> Result<()> {
+        self.submit_compute_ops(&[ComputeOp::CopyBuffer(copy)])?
+            .wait(Duration::MAX)
     }
 
     fn device_ordinal(&self) -> Option<u32> {
@@ -3679,15 +3666,24 @@ extern "C" __global__ void fill(unsigned int* out, unsigned int value, unsigned 
         let data: Vec<u8> = (0..64).collect();
         device.write_buffer(src, 0, &data).unwrap();
         assert!(
-            device.copy_buffer(src, 0, src, 32, 16).is_err(),
+            device
+                .copy_buffer(BufferCopyOp {
+                    dst_offset: 32,
+                    ..BufferCopyOp::new(src, src, 16)
+                })
+                .is_err(),
             "same buffer"
         );
         assert!(
-            device.copy_buffer(dst, 0, src, 0, 16).is_err(),
+            device.copy_buffer(BufferCopyOp::new(dst, src, 16)).is_err(),
             "missing usage"
         );
-        assert!(device.copy_buffer(src, 60, dst, 0, 8).is_err(), "past end");
-        device.copy_buffer(src, 16, dst, 0, 32).unwrap();
+        let from = |src_offset, len| BufferCopyOp {
+            src_offset,
+            ..BufferCopyOp::new(src, dst, len)
+        };
+        assert!(device.copy_buffer(from(60, 8)).is_err(), "past end");
+        device.copy_buffer(from(16, 32)).unwrap();
         let mut out = [0u8; 32];
         device.read_buffer_into(dst, 0, &mut out).unwrap();
         assert_eq!(&out[..], &data[16..48]);
@@ -4514,8 +4510,13 @@ extern "C" __global__ void increment(unsigned int* out) {
         );
         a.write_buffer(src_a, 0, &[1u8; 4096]).unwrap();
         b.write_buffer(src_b, 0, &[2u8; 4096]).unwrap();
-        a.copy_buffer(src_a, 0, shared, 0, 4096).unwrap();
-        b.copy_buffer(src_b, 0, other, 4096, 4096).unwrap();
+        a.copy_buffer(BufferCopyOp::new(src_a, shared, 4096))
+            .unwrap();
+        b.copy_buffer(BufferCopyOp {
+            dst_offset: 4096,
+            ..BufferCopyOp::new(src_b, other, 4096)
+        })
+        .unwrap();
         // SAFETY: both copies are done and nothing else writes the buffer.
         let host = unsafe { from_raw_parts(ptr.as_ptr(), len) };
         assert!(host[..4096].iter().all(|&v| v == 1));

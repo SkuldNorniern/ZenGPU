@@ -2769,22 +2769,9 @@ impl GpuDevice for CudaDevice {
             .read_into(dst)
     }
 
-    fn copy_buffer(
-        &self,
-        src: BufferHandle,
-        src_offset: u64,
-        dst: BufferHandle,
-        dst_offset: u64,
-        len: u64,
-    ) -> Result<()> {
-        self.submit_compute_ops(&[ComputeOp::CopyBuffer(BufferCopyOp {
-            src,
-            src_offset,
-            dst,
-            dst_offset,
-            len,
-        })])?
-        .wait(Duration::MAX)
+    fn copy_buffer(&self, copy: BufferCopyOp) -> Result<()> {
+        self.submit_compute_ops(&[ComputeOp::CopyBuffer(copy)])?
+            .wait(Duration::MAX)
     }
 
     fn destroy_buffer(&self, buffer: BufferHandle) {
@@ -3377,7 +3364,10 @@ mod tests {
         device.write_buffer(host, 0, &data).expect("write");
         assert_eq!(device.read_buffer(host, 0, desc.size).expect("read"), data);
         device
-            .copy_buffer(host, 4096, local, 0, desc.size - 4096)
+            .copy_buffer(BufferCopyOp {
+                src_offset: 4096,
+                ..BufferCopyOp::new(host, local, desc.size - 4096)
+            })
             .expect("copy");
         let copied = device
             .read_buffer(local, 0, desc.size - 4096)
@@ -3479,7 +3469,8 @@ mod tests {
             .map(|i| (i as u32).wrapping_mul(17).wrapping_add(3) as u8)
             .collect();
         dev.write_buffer(src, 0, &data).unwrap();
-        dev.copy_buffer(src, 0, dst, 0, SIZE as u64).unwrap();
+        dev.copy_buffer(BufferCopyOp::new(src, dst, SIZE as u64))
+            .unwrap();
         assert_eq!(dev.read_buffer(dst, 0, SIZE as u64).unwrap(), data);
         dev.destroy_buffer(src);
         dev.destroy_buffer(dst);

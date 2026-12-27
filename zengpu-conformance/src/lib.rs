@@ -12,8 +12,8 @@ use std::mem;
 use std::slice;
 
 use zengpu_hal::{
-    Bindings, BufferDesc, BufferUsage, GpuDevice, GpuError, MemoryUsage, PipelineHandle, Scalar,
-    UsageError,
+    Bindings, BufferCopyOp, BufferDesc, BufferUsage, GpuDevice, GpuError, MemoryUsage,
+    PipelineHandle, Scalar, UsageError,
 };
 
 pub use video::run_video_suite;
@@ -167,7 +167,14 @@ fn buffer_copy_ranges(label: &str, dev: &dyn GpuDevice) {
     dev.write_buffer(src, 0, &(0u8..16).collect::<Vec<_>>())
         .unwrap();
     dev.write_buffer(dst, 0, &[0xA5; 16]).unwrap();
-    dev.copy_buffer(src, 3, dst, 7, 6).unwrap();
+    dev.copy_buffer(BufferCopyOp {
+        src,
+        src_offset: 3,
+        dst,
+        dst_offset: 7,
+        len: 6,
+    })
+    .unwrap();
     assert_eq!(
         dev.read_buffer(dst, 0, 16).unwrap(),
         [
@@ -188,7 +195,7 @@ fn buffer_copy_validates_usage(label: &str, dev: &dyn GpuDevice) {
         })
         .unwrap();
     let dst = dev.create_buffer(rw_desc(4)).unwrap();
-    let err = dev.copy_buffer(src, 0, dst, 0, 4).unwrap_err();
+    let err = dev.copy_buffer(BufferCopyOp::new(src, dst, 4)).unwrap_err();
     assert!(
         matches!(
             err,

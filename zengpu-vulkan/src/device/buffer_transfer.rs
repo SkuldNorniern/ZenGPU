@@ -369,9 +369,13 @@ mod tests {
         let vram = buffer(&*device, 1 << 20, both, MemoryUsage::GpuOnly);
         let data: Vec<u8> = (0..1u32 << 20).map(|i| (i * 7) as u8).collect();
         device.write_buffer(host, 0, &data).unwrap();
-        device.copy_buffer(host, 0, vram, 0, 1 << 20).unwrap();
+        device
+            .copy_buffer(BufferCopyOp::new(host, vram, 1 << 20))
+            .unwrap();
         device.write_buffer(host, 0, &vec![0; 1 << 20]).unwrap();
-        device.copy_buffer(vram, 0, host, 0, 1 << 20).unwrap();
+        device
+            .copy_buffer(BufferCopyOp::new(vram, host, 1 << 20))
+            .unwrap();
         assert_eq!(device.read_buffer(host, 0, 1 << 20).unwrap(), data);
         if let Some((at, len)) = device.host_address(host) {
             // SAFETY: the buffer is alive and no device work is pending on it.

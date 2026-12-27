@@ -14,11 +14,11 @@ use std::mem::take;
 use std::sync::Mutex;
 
 use zengpu_hal::{
-    AdapterInfo, AdapterRequest, BackendPreference, Bindings, BufferDesc, BufferHandle,
-    BufferUsage, ComputePipelineDesc, DeviceRequest, DeviceType, GpuAdapter, GpuDevice, GpuError,
-    GpuInstance, HalCapabilities, PipelineHandle, Result, SamplerDesc, SamplerHandle, Scalar,
-    ShaderDesc, ShaderHandle, ShaderSource, SlotMap, TextureDesc, TextureHandle, UsageError,
-    marker,
+    AdapterInfo, AdapterRequest, BackendPreference, Bindings, BufferCopyOp, BufferDesc,
+    BufferHandle, BufferUsage, ComputePipelineDesc, DeviceRequest, DeviceType, GpuAdapter,
+    GpuDevice, GpuError, GpuInstance, HalCapabilities, PipelineHandle, Result, SamplerDesc,
+    SamplerHandle, Scalar, ShaderDesc, ShaderHandle, ShaderSource, SlotMap, TextureDesc,
+    TextureHandle, UsageError, marker,
 };
 
 /// Args for a CPU kernel run by [`CpuDevice::dispatch`]. `buffers[i]` is the data for slot
@@ -177,14 +177,14 @@ impl GpuDevice for CpuDevice {
         Ok(())
     }
 
-    fn copy_buffer(
-        &self,
-        src: BufferHandle,
-        src_offset: u64,
-        dst: BufferHandle,
-        dst_offset: u64,
-        len: u64,
-    ) -> Result<()> {
+    fn copy_buffer(&self, copy: BufferCopyOp) -> Result<()> {
+        let BufferCopyOp {
+            src,
+            src_offset,
+            dst,
+            dst_offset,
+            len,
+        } = copy;
         let mut buffers = self.buffers.lock().unwrap();
         let src_buf = buffers.get(src).ok_or_else(|| stale(src, &buffers))?;
         if !src_buf.usage.contains(BufferUsage::TRANSFER_SRC) {

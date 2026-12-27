@@ -274,17 +274,10 @@ pub trait GpuDevice: Send + Sync {
         Ok(())
     }
 
-    /// Copies a range from `src` to `dst`, synchronously. Bytes are visible to later ops on return.
-    /// `src` needs `TRANSFER_SRC` and `dst` needs `TRANSFER_DST`. Same-buffer copies are rejected.
+    /// Runs one copy and waits for it. Bytes are visible to later ops on return. `copy.src` needs
+    /// `TRANSFER_SRC` and `copy.dst` needs `TRANSFER_DST`. Same-buffer copies are rejected.
     /// A zero length is a no-op after validation.
-    fn copy_buffer(
-        &self,
-        _src: BufferHandle,
-        _src_offset: u64,
-        _dst: BufferHandle,
-        _dst_offset: u64,
-        _len: u64,
-    ) -> Result<()> {
+    fn copy_buffer(&self, _copy: BufferCopyOp) -> Result<()> {
         Err(GpuError::Unsupported("buffer copy".into()))
     }
 
@@ -679,13 +672,7 @@ pub trait GpuDevice: Send + Sync {
     fn submit_compute_ops(&self, ops: &[ComputeOp<'_>]) -> Result<Submission> {
         for op in ops {
             match op {
-                ComputeOp::CopyBuffer(copy) => self.copy_buffer(
-                    copy.src,
-                    copy.src_offset,
-                    copy.dst,
-                    copy.dst_offset,
-                    copy.len,
-                )?,
+                ComputeOp::CopyBuffer(copy) => self.copy_buffer(*copy)?,
                 ComputeOp::Dispatch(dispatch) => {
                     self.dispatch(dispatch.pipeline, dispatch.bindings, dispatch.grid)?
                 }

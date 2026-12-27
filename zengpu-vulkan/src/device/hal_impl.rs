@@ -472,14 +472,14 @@ impl GpuDevice for VulkanDevice {
         Ok(())
     }
 
-    fn copy_buffer(
-        &self,
-        src: BufferHandle,
-        src_offset: u64,
-        dst: BufferHandle,
-        dst_offset: u64,
-        len: u64,
-    ) -> Result<()> {
+    fn copy_buffer(&self, copy: BufferCopyOp) -> Result<()> {
+        let BufferCopyOp {
+            src,
+            src_offset,
+            dst,
+            dst_offset,
+            len,
+        } = copy;
         let buffers = self.buffers.lock().unwrap();
         if self.slot_busy(src.index()) || self.slot_busy(dst.index()) {
             return Err(GpuError::InvalidUsage(UsageError::BindingMismatch(

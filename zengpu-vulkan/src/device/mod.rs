@@ -4235,8 +4235,10 @@ mod tests {
             .collect();
         dev.write_buffer(upload, 0, &data).unwrap();
         dev.write_buffer(gpu, 0, &[1]).unwrap();
-        dev.copy_buffer(upload, 0, gpu, 0, SIZE as u64).unwrap();
-        dev.copy_buffer(gpu, 0, readback, 0, SIZE as u64).unwrap();
+        dev.copy_buffer(zengpu_hal::BufferCopyOp::new(upload, gpu, SIZE as u64))
+            .unwrap();
+        dev.copy_buffer(zengpu_hal::BufferCopyOp::new(gpu, readback, SIZE as u64))
+            .unwrap();
         assert_eq!(dev.read_buffer(readback, 0, SIZE as u64).unwrap(), data);
 
         dev.destroy_buffer(upload);

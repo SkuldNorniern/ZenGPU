@@ -192,14 +192,7 @@ forward! {
         len: u64,
     ) -> Result<ReadSubmission>;
     fn read_buffer_into(&self, buffer: BufferHandle, offset: u64, dst: &mut [u8]) -> Result<()>;
-    fn copy_buffer(
-        &self,
-        src: BufferHandle,
-        src_offset: u64,
-        dst: BufferHandle,
-        dst_offset: u64,
-        len: u64,
-    ) -> Result<()>;
+    fn copy_buffer(&self, copy: BufferCopyOp) -> Result<()>;
     fn copy_texture_to_buffer(&self, texture: TextureHandle, buffer: BufferHandle) -> Result<()>;
     fn device_ordinal(&self) -> Option<u32>;
     fn can_peer(&self, peer_ordinal: u32) -> bool;

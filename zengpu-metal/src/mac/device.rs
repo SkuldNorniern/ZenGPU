@@ -1464,22 +1464,8 @@ impl GpuDevice for MetalDevice {
         Ok(())
     }
 
-    fn copy_buffer(
-        &self,
-        src: BufferHandle,
-        src_offset: u64,
-        dst: BufferHandle,
-        dst_offset: u64,
-        len: u64,
-    ) -> Result<()> {
-        let op = ComputeOp::CopyBuffer(BufferCopyOp {
-            src,
-            src_offset,
-            dst,
-            dst_offset,
-            len,
-        });
-        let cmd = self.commit_ops(&[op])?;
+    fn copy_buffer(&self, copy: BufferCopyOp) -> Result<()> {
+        let cmd = self.commit_ops(&[ComputeOp::CopyBuffer(copy)])?;
         self.inner.wait_for(&cmd)
     }
 

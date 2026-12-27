@@ -205,6 +205,19 @@ pub struct BufferCopyOp {
     pub len: u64,
 }
 
+impl BufferCopyOp {
+    /// `len` bytes from the start of `src` to the start of `dst`.
+    pub fn new(src: BufferHandle, dst: BufferHandle, len: u64) -> Self {
+        Self {
+            src,
+            src_offset: 0,
+            dst,
+            dst_offset: 0,
+            len,
+        }
+    }
+}
+
 /// A copy of `len` bytes between buffers of two devices of one backend.
 #[derive(Debug, Clone, Copy)]
 pub struct PeerCopyOp {
