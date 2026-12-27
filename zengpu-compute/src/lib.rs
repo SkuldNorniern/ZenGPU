@@ -27,9 +27,22 @@ pub struct DeviceArray {
 
 impl DeviceArray {
     /// Creates an array with contiguous row-major strides derived from `shape`.
+    ///
+    /// Never panics: a shape past u32 element or stride capacity gets saturated metadata, and
+    /// [`Self::validate_contiguous`] rejects it. Use [`Self::try_new`] to reject it here.
     pub fn new(buffer: BufferHandle, shape: Vec<u32>, dtype: DType) -> Self {
         let allocation_size = array_size_bytes(&shape, dtype);
         Self::with_allocation_size(buffer, shape, dtype, allocation_size)
+    }
+
+    /// [`Self::new`] that rejects a shape past u32 element or stride capacity.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the element count or a stride overflows u32.
+    pub fn try_new(buffer: BufferHandle, shape: Vec<u32>, dtype: DType) -> Result<Self> {
+        checked_len(&shape)?;
+        Ok(Self::new(buffer, shape, dtype))
     }
 
     pub(crate) fn with_allocation_size(
@@ -86,8 +99,12 @@ impl DeviceArray {
         self.pool_allocation.as_ref().is_none_or(Checkout::is_live)
     }
 
+    /// Element count, saturated at `u32::MAX`.
     pub fn len(&self) -> u32 {
-        self.shape.iter().product()
+        self.shape
+            .iter()
+            .try_fold(1u32, |n, &d| n.checked_mul(d))
+            .unwrap_or(if self.shape.contains(&0) { 0 } else { u32::MAX })
     }
 
     pub fn is_empty(&self) -> bool {
@@ -105,13 +122,18 @@ impl DeviceArray {
 }
 
 fn array_size_bytes(shape: &[u32], dtype: DType) -> u64 {
-    shape.iter().product::<u32>() as u64 * dtype.size_bytes() as u64
+    shape
+        .iter()
+        .try_fold(dtype.size_bytes() as u64, |n, &d| {
+            n.checked_mul(u64::from(d))
+        })
+        .unwrap_or(if shape.contains(&0) { 0 } else { u64::MAX })
 }
 
 fn contiguous_strides(shape: &[u32]) -> Vec<u32> {
     let mut stride = vec![1u32; shape.len()];
     for i in (0..shape.len().saturating_sub(1)).rev() {
-        stride[i] = stride[i + 1] * shape[i + 1];
+        stride[i] = stride[i + 1].saturating_mul(shape[i + 1]);
     }
     stride
 }
@@ -125,5 +147,25 @@ mod tests {
         assert_eq!(contiguous_strides(&[2, 3, 4]), vec![12, 4, 1]);
         assert_eq!(contiguous_strides(&[5]), vec![1]);
         assert_eq!(contiguous_strides(&[]), Vec::<u32>::new());
+    }
+
+    #[test]
+    fn oversized_shapes_saturate_and_try_new_rejects_them() {
+        let buffer = BufferHandle::from_parts(0, 0);
+        let big = DeviceArray::new(buffer, vec![65536, 65536], DType::F32);
+        assert_eq!((big.len(), big.size_bytes()), (u32::MAX, 1 << 34));
+        let empty = DeviceArray::new(buffer, vec![0, 65536, 65536], DType::F32);
+        assert_eq!((empty.len(), empty.size_bytes()), (0, 0));
+        assert_eq!(empty.stride, [u32::MAX, 65536, 1]);
+        for shape in [vec![65536, 65536], vec![0, 65536, 65536]] {
+            assert!(DeviceArray::try_new(buffer, shape, DType::F32).is_err());
+        }
+        let edge = DeviceArray::try_new(buffer, vec![65535, 65537], DType::U8).unwrap();
+        assert_eq!(edge.len(), u32::MAX);
+        assert!(
+            DeviceArray::try_new(buffer, vec![0, 7], DType::F32)
+                .unwrap()
+                .is_empty()
+        );
     }
 }
