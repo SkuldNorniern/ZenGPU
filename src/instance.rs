@@ -1,4 +1,6 @@
-use zengpu_hal::{AdapterRequest, BackendPreference, DeviceType, GpuInstance, WaitPolicy};
+use zengpu_hal::{
+    AdapterRequest, BackendPreference, DeviceType, GpuError, GpuInstance, Result, WaitPolicy,
+};
 
 use crate::adapter::Adapter;
 
@@ -6,6 +8,7 @@ use crate::adapter::Adapter;
 /// [`Instance::builder()`].
 pub struct Instance {
     backends: Vec<Box<dyn GpuInstance>>,
+    unavailable: Vec<(BackendPreference, GpuError)>,
 }
 
 impl Instance {
@@ -16,16 +19,23 @@ impl Instance {
     /// # use zengpu::Instance;
     /// # #[cfg(feature = "vulkan")] {
     /// let instance = Instance::builder()
-    ///     .vulkan_with_surface()?   // Err if Vulkan loader absent
+    ///     .vulkan_with_surface()
     ///     .build();
     /// # }
-    /// # Ok::<(), zengpu::GpuError>(())
     /// ```
     pub fn builder() -> InstanceBuilder {
         InstanceBuilder {
-            backends: Vec::new(),
+            instance: Instance {
+                backends: Vec::new(),
+                unavailable: Vec::new(),
+            },
             wait: WaitPolicy::default(),
         }
+    }
+
+    /// Backends that were added but could not load, and why.
+    pub fn unavailable(&self) -> &[(BackendPreference, GpuError)] {
+        &self.unavailable
     }
 
     /// Adapters from all backends, in registration order.
@@ -62,25 +72,20 @@ impl Instance {
 
 /// Builds an [`Instance`] by explicitly adding backends.
 ///
-/// Fallible methods (Vulkan, HIP) return `Result<Self>`, so the caller decides whether a missing
-/// backend is an error or a graceful skip:
+/// Every backend is added the same way and in order of preference. One that can't load here, for
+/// lack of a driver say, is left out, and [`Instance::unavailable`] tells why:
 ///
 /// ```no_run
 /// # use zengpu::Instance;
 /// # #[cfg(feature = "vulkan")] {
-/// // Error on Vulkan absence:
-/// let inst = Instance::builder().vulkan_with_surface()?.build();
-///
-/// // Graceful skip (try_vulkan_with_surface consumes self either way):
-/// let b = match Instance::builder().try_vulkan_with_surface() {
-///     Ok(b) | Err(b) => b,
-/// };
-/// let inst = b.build();
+/// let instance = Instance::builder().vulkan().build();
+/// for (backend, error) in instance.unavailable() {
+///     eprintln!("{backend:?}: {error}");
+/// }
 /// # }
-/// # Ok::<(), zengpu::GpuError>(())
 /// ```
 pub struct InstanceBuilder {
-    backends: Vec<Box<dyn GpuInstance>>,
+    instance: Instance,
     wait: WaitPolicy,
 }
 
@@ -91,121 +96,72 @@ impl InstanceBuilder {
         self
     }
 
-    /// Adds Vulkan with surface and swapchain extensions.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the Vulkan loader or an extension is missing.
-    ///
-    /// For windowed apps. Headless compute uses [`vulkan`].
-    ///
-    /// [`vulkan`]: InstanceBuilder::vulkan
+    /// Vulkan with surface and swapchain extensions, for windowed apps. Headless compute uses
+    /// [`Self::vulkan`].
     #[cfg(feature = "vulkan")]
-    pub fn vulkan_with_surface(mut self) -> zengpu_hal::Result<Self> {
-        let inst = zengpu_vulkan::VulkanInstance::new_with_surface()?;
-        self.backends.push(Box::new(inst));
-        Ok(self)
+    pub fn vulkan_with_surface(self) -> Self {
+        self.add(
+            BackendPreference::Vulkan,
+            zengpu_vulkan::VulkanInstance::new_with_surface(),
+        )
     }
 
-    /// Adds headless Vulkan (no surface extensions).
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the Vulkan loader is absent.
+    /// Headless Vulkan.
     #[cfg(feature = "vulkan")]
-    pub fn vulkan(mut self) -> zengpu_hal::Result<Self> {
-        let inst = zengpu_vulkan::VulkanInstance::new()?;
-        self.backends.push(Box::new(inst));
-        Ok(self)
+    pub fn vulkan(self) -> Self {
+        self.add(
+            BackendPreference::Vulkan,
+            zengpu_vulkan::VulkanInstance::new(),
+        )
     }
 
-    /// Vulkan with surface extensions if available, otherwise `self` unchanged.
-    #[cfg(feature = "vulkan")]
-    pub fn try_vulkan_with_surface(self) -> Result<Self, Self> {
-        match zengpu_vulkan::VulkanInstance::new_with_surface() {
-            Ok(inst) => {
-                let mut s = self;
-                s.backends.push(Box::new(inst));
-                Ok(s)
-            }
-            Err(e) => {
-                log::debug!("zengpu: Vulkan (with surface) unavailable: {e}");
-                Err(self)
-            }
-        }
-    }
-
-    /// Headless Vulkan if available, otherwise `self` unchanged.
-    #[cfg(feature = "vulkan")]
-    pub fn try_vulkan(self) -> Result<Self, Self> {
-        match zengpu_vulkan::VulkanInstance::new() {
-            Ok(inst) => {
-                let mut s = self;
-                s.backends.push(Box::new(inst));
-                Ok(s)
-            }
-            Err(e) => {
-                log::debug!("zengpu: Vulkan unavailable: {e}");
-                Err(self)
-            }
-        }
-    }
-
-    /// Add CUDA. Never fails here. Without CUDA at runtime it yields no adapters.
+    /// CUDA. Without a driver it has no adapters.
     #[cfg(feature = "cuda")]
-    pub fn cuda(mut self) -> Self {
-        self.backends
-            .push(Box::new(zengpu_cuda::CudaInstance::with_wait(self.wait)));
-        self
+    pub fn cuda(self) -> Self {
+        let instance = zengpu_cuda::CudaInstance::with_wait(self.wait);
+        self.add(BackendPreference::Cuda, Ok(instance))
     }
 
-    /// Add Metal. Never fails here. Yields no adapters off Apple platforms.
+    /// Metal. Has no adapters off Apple platforms.
     #[cfg(feature = "metal")]
-    pub fn metal(mut self) -> Self {
-        self.backends
-            .push(Box::new(zengpu_metal::MetalInstance::new()));
-        self
+    pub fn metal(self) -> Self {
+        self.add(
+            BackendPreference::Metal,
+            Ok(zengpu_metal::MetalInstance::new()),
+        )
     }
 
-    /// Adds HIP (ROCm).
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the HIP runtime is absent or fails to initialize.
+    /// HIP (ROCm).
     #[cfg(feature = "hip")]
-    pub fn hip(mut self) -> zengpu_hal::Result<Self> {
-        let inst = zengpu_hip::HipInstance::with_wait(self.wait)?;
-        self.backends.push(Box::new(inst));
-        Ok(self)
+    pub fn hip(self) -> Self {
+        let instance = zengpu_hip::HipInstance::with_wait(self.wait);
+        self.add(BackendPreference::Hip, instance)
     }
 
-    /// Add HIP if available, otherwise `self` unchanged.
-    #[cfg(feature = "hip")]
-    pub fn try_hip(self) -> Result<Self, Self> {
-        match zengpu_hip::HipInstance::with_wait(self.wait) {
-            Ok(inst) => {
-                let mut s = self;
-                s.backends.push(Box::new(inst));
-                Ok(s)
-            }
-            Err(e) => {
-                log::debug!("zengpu: HIP unavailable: {e}");
-                Err(self)
+    /// The CPU reference backend.
+    #[cfg(feature = "cpu")]
+    pub fn cpu(self) -> Self {
+        self.add(BackendPreference::Cpu, Ok(zengpu_cpu::CpuInstance))
+    }
+
+    #[allow(dead_code)] // no backend feature, nothing to add
+    fn add(
+        mut self,
+        backend: BackendPreference,
+        loaded: Result<impl GpuInstance + 'static>,
+    ) -> Self {
+        match loaded {
+            Ok(instance) => self.instance.backends.push(Box::new(instance)),
+            Err(error) => {
+                log::debug!("zengpu: {backend:?} unavailable: {error}");
+                self.instance.unavailable.push((backend, error));
             }
         }
-    }
-
-    /// Add the CPU reference backend. Never fails.
-    #[cfg(feature = "cpu")]
-    pub fn cpu(mut self) -> Self {
-        self.backends.push(Box::new(zengpu_cpu::CpuInstance));
         self
     }
 
     pub fn build(self) -> Instance {
-        Instance {
-            backends: self.backends,
-        }
+        self.instance
     }
 }
 

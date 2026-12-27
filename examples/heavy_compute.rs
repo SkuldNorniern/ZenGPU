@@ -47,13 +47,13 @@ fn main() -> Result<(), Box<dyn Error>> {
     let inst = {
         let b = Instance::builder();
         #[cfg(feature = "vulkan")]
-        let b = b.try_vulkan().unwrap_or_else(|b| b);
+        let b = b.vulkan();
         #[cfg(feature = "cuda")]
         let b = b.cuda();
         #[cfg(feature = "metal")]
         let b = b.metal();
         #[cfg(feature = "hip")]
-        let b = b.try_hip().unwrap_or_else(|b| b);
+        let b = b.hip();
         b.build()
     };
 

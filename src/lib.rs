@@ -27,8 +27,7 @@
 //! # #[cfg(feature = "vulkan")] {
 //! // Explicitly opt in to the backends you need.
 //! let instance = Instance::builder()
-//!     .vulkan_with_surface()          // Err if Vulkan loader absent
-//!     .expect("Vulkan unavailable")
+//!     .vulkan_with_surface()
 //!     .build();
 //!
 //! let adapter = instance

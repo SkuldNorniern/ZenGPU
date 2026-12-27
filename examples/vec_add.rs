@@ -3,8 +3,8 @@
 use std::error::Error;
 
 use zengpu::{
-    AdapterRequest, BufferDesc, BufferUsage, CheckedBindings, Instance, MemoryUsage, ZslShader,
-    as_bytes, as_bytes_mut, zsl,
+    AdapterRequest, BufferDesc, BufferUsage, CheckedBindings, Instance, MemoryUsage, Owned,
+    ZslShader, as_bytes, as_bytes_mut, zsl,
 };
 
 const SHADER: ZslShader = zsl!(
@@ -19,7 +19,7 @@ const SHADER: ZslShader = zsl!(
 );
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let inst = Instance::builder().vulkan()?.build();
+    let inst = Instance::builder().vulkan().build();
     let adapter = inst
         .request_adapter(AdapterRequest::default())
         .ok_or("no Vulkan adapter")?;
@@ -35,27 +35,27 @@ fn main() -> Result<(), Box<dyn Error>> {
         memory: MemoryUsage::Upload,
     };
 
-    let ha = device.create_buffer(buf_desc)?;
-    let hb = device.create_buffer(buf_desc)?;
-    let hout = device.create_buffer(buf_desc)?;
+    let ha = Owned::new(&device, device.create_buffer(buf_desc)?);
+    let hb = Owned::new(&device, device.create_buffer(buf_desc)?);
+    let hout = Owned::new(&device, device.create_buffer(buf_desc)?);
 
     let a_data: Vec<f32> = (0..N).map(|i| i as f32).collect();
     let b_data: Vec<f32> = (0..N).map(|i| 100.0 * i as f32).collect();
-    device.write_buffer(ha, 0, as_bytes(&a_data))?;
-    device.write_buffer(hb, 0, as_bytes(&b_data))?;
+    device.write_buffer(*ha, 0, as_bytes(&a_data))?;
+    device.write_buffer(*hb, 0, as_bytes(&b_data))?;
 
-    let pipeline = SHADER.compute_pipeline(&device)?;
+    let pipeline = Owned::new(&device, SHADER.compute_pipeline(&device)?);
     let groups = N.div_ceil(SHADER.block[0]);
     // params in the order the kernel declares them
     let bindings = CheckedBindings::new()
-        .buffer(ha)
-        .buffer(hb)
-        .buffer(hout)
+        .buffer(*ha)
+        .buffer(*hb)
+        .buffer(*hout)
         .scalar(N);
-    device.dispatch(pipeline, bindings.check(&device)?, [groups, 1, 1])?;
+    device.dispatch(*pipeline, bindings.check(&device)?, [groups, 1, 1])?;
 
     let mut out = vec![0.0f32; N as usize];
-    device.read_buffer_into(hout, 0, as_bytes_mut(&mut out))?;
+    device.read_buffer_into(*hout, 0, as_bytes_mut(&mut out))?;
 
     let mut errors = 0usize;
     for i in 0..N as usize {
@@ -76,11 +76,6 @@ fn main() -> Result<(), Box<dyn Error>> {
     } else {
         return Err(format!("{errors} mismatches").into());
     }
-
-    device.destroy_pipeline(pipeline);
-    device.destroy_buffer(ha);
-    device.destroy_buffer(hb);
-    device.destroy_buffer(hout);
 
     Ok(())
 }
