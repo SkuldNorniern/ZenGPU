@@ -2,6 +2,7 @@ use zengpu_hal::{AdapterInfo, GpuInstance};
 
 /// A backend with at least one usable device at runtime.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct BackendAvailability {
     /// Short identifier matching the Cargo feature name: `"vulkan"`, `"cuda"`, `"metal"`, `"hip"`,
     /// `"cpu"`.

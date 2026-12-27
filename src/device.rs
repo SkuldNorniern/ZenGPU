@@ -920,11 +920,10 @@ mod tests {
             caps
         }
         fn pipeline_stats(&self, pipeline: PipelineHandle) -> Option<PipelineStats> {
-            (pipeline.index() == 7).then_some(PipelineStats {
-                vgprs: 24,
-                max_threads: 256,
-                ..Default::default()
-            })
+            let mut stats = PipelineStats::default();
+            stats.vgprs = 24;
+            stats.max_threads = 256;
+            (pipeline.index() == 7).then_some(stats)
         }
         fn trim_memory(&self) -> u64 {
             4096

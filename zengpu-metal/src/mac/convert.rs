@@ -49,21 +49,13 @@ pub(crate) fn pixel_format(format: Format) -> MTLPixelFormat {
 ///
 /// f32 filters only where the device says so. sRGB and BGRA textures are not compute-writable.
 pub(crate) fn format_caps(format: Format, float32_filtering: bool) -> FormatCaps {
+    let mut caps = FormatCaps::default();
     if format.is_compressed() {
-        return FormatCaps {
-            sampled: true,
-            filterable: true,
-            ..FormatCaps::default()
-        };
+        caps.sampled = true;
+        caps.filterable = true;
+        return caps;
     }
-    let all = FormatCaps {
-        sampled: true,
-        filterable: true,
-        render_target: true,
-        blendable: true,
-        storage: true,
-    };
-    match format {
+    let (sampled, filterable, render_target, blendable, storage) = match format {
         Format::Rgba8Unorm
         | Format::Rgba16Float
         | Format::Rg16Float
@@ -72,26 +64,21 @@ pub(crate) fn format_caps(format: Format, float32_filtering: bool) -> FormatCaps
         | Format::Rg8Unorm
         | Format::R16Float
         | Format::R16Unorm
-        | Format::Rg16Unorm => all,
-        Format::Rgba8UnormSrgb | Format::Bgra8Unorm | Format::Bgra8UnormSrgb => FormatCaps {
-            storage: false,
-            ..all
-        },
-        Format::R11G11B10Float => FormatCaps {
-            storage: false,
-            ..all
-        },
-        Format::R32Float | Format::Rgba32Float => FormatCaps {
-            filterable: float32_filtering,
-            ..all
-        },
-        Format::Depth32Float | Format::Depth24PlusStencil8 => FormatCaps {
-            sampled: true,
-            render_target: true,
-            ..FormatCaps::default()
-        },
-        _ => FormatCaps::default(),
-    }
+        | Format::Rg16Unorm => (true, true, true, true, true),
+        Format::Rgba8UnormSrgb
+        | Format::Bgra8Unorm
+        | Format::Bgra8UnormSrgb
+        | Format::R11G11B10Float => (true, true, true, true, false),
+        Format::R32Float | Format::Rgba32Float => (true, float32_filtering, true, true, true),
+        Format::Depth32Float | Format::Depth24PlusStencil8 => (true, false, true, false, false),
+        _ => return caps,
+    };
+    caps.sampled = sampled;
+    caps.filterable = filterable;
+    caps.render_target = render_target;
+    caps.blendable = blendable;
+    caps.storage = storage;
+    caps
 }
 
 pub(crate) fn has_stencil(format: Format) -> bool {

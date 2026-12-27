@@ -35,17 +35,17 @@ impl GpuDevice for VulkanDevice {
     }
 
     fn capabilities(&self) -> HalCapabilities {
-        HalCapabilities {
-            graphics: self.inner.graphics,
-            compute: true,
-            features: self.inner.features,
-            transfers: TransferCaps {
-                texture_region_write: true,
-                buffer_texture_copy: true,
-                staged_uploads: true,
-                async_transfers: true,
-            },
-        }
+        let mut transfers = TransferCaps::default();
+        transfers.texture_region_write = true;
+        transfers.buffer_texture_copy = true;
+        transfers.staged_uploads = true;
+        transfers.async_transfers = true;
+        let mut caps = HalCapabilities::default();
+        caps.graphics = self.inner.graphics;
+        caps.compute = true;
+        caps.features = self.inner.features;
+        caps.transfers = transfers;
+        caps
     }
 
     fn compute_caps(&self) -> ComputeCaps {
@@ -100,27 +100,19 @@ impl GpuDevice for VulkanDevice {
                     ) if inner.coop_bf16 => (DType::Bf16, DType::Bf16, DType::F32),
                     _ => continue,
                 };
-                let shape = MmaShape {
-                    m: 16,
-                    n: 16,
-                    k: 16,
-                    a: elems.0,
-                    b: elems.1,
-                    acc: elems.2,
-                    subgroup: 32,
-                };
+                let shape = MmaShape::new((16, 16, 16), elems, 32);
                 if !mma.contains(&shape) {
                     mma.push(shape);
                 }
             }
         }
-        ComputeCaps {
-            subgroup_sizes,
-            default_subgroup,
-            shared_bytes: limits.max_compute_shared_memory_size,
-            max_workgroup: limits.max_compute_work_group_invocations,
-            mma,
-        }
+        let mut caps = ComputeCaps::scalar_only();
+        caps.subgroup_sizes = subgroup_sizes;
+        caps.default_subgroup = default_subgroup;
+        caps.shared_bytes = limits.max_compute_shared_memory_size;
+        caps.max_workgroup = limits.max_compute_work_group_invocations;
+        caps.mma = mma;
+        caps
     }
 
     fn limits(&self) -> DeviceLimits {
@@ -149,26 +141,23 @@ impl GpuDevice for VulkanDevice {
                 }
                 _ => self.inner.texture_compression_bc,
             };
-            return FormatCaps {
-                sampled: enabled && has(vk::FormatFeatureFlags::SAMPLED_IMAGE),
-                filterable: enabled && has(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR),
-                render_target: false,
-                blendable: false,
-                storage: false,
-            };
+            let mut caps = FormatCaps::default();
+            caps.sampled = enabled && has(vk::FormatFeatureFlags::SAMPLED_IMAGE);
+            caps.filterable = enabled && has(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR);
+            return caps;
         }
         let attachment = if format.is_depth_stencil() {
             vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT
         } else {
             vk::FormatFeatureFlags::COLOR_ATTACHMENT
         };
-        FormatCaps {
-            sampled: has(vk::FormatFeatureFlags::SAMPLED_IMAGE),
-            filterable: has(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR),
-            render_target: has(attachment),
-            blendable: has(vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND),
-            storage: has(vk::FormatFeatureFlags::STORAGE_IMAGE),
-        }
+        let mut caps = FormatCaps::default();
+        caps.sampled = has(vk::FormatFeatureFlags::SAMPLED_IMAGE);
+        caps.filterable = has(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR);
+        caps.render_target = has(attachment);
+        caps.blendable = has(vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND);
+        caps.storage = has(vk::FormatFeatureFlags::STORAGE_IMAGE);
+        caps
     }
 
     fn is_lost(&self) -> bool {
@@ -1078,10 +1067,8 @@ impl GpuDevice for VulkanDevice {
             ..Default::default()
         };
         let statistics = unsafe { loader.get_pipeline_executable_statistics(&executable) }.ok()?;
-        let mut stats = PipelineStats {
-            max_threads: self.inner.limits.max_workgroup_invocations,
-            ..Default::default()
-        };
+        let mut stats = PipelineStats::default();
+        stats.max_threads = self.inner.limits.max_workgroup_invocations;
         if statistics.is_empty() {
             return None;
         }

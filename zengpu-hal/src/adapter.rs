@@ -18,6 +18,7 @@ pub enum DeviceType {
 }
 
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct AdapterInfo {
     pub name: String,
     /// PCI vendor ID (0 for software/CPU adapters).
@@ -26,6 +27,19 @@ pub struct AdapterInfo {
     pub device: u32,
     pub device_type: DeviceType,
     pub backend: BackendPreference,
+}
+
+impl AdapterInfo {
+    /// `name` on `backend`, with no PCI ids and an unknown type.
+    pub fn new(name: impl Into<String>, backend: BackendPreference) -> Self {
+        Self {
+            name: name.into(),
+            vendor: 0,
+            device: 0,
+            device_type: DeviceType::Unknown,
+            backend,
+        }
+    }
 }
 
 /// `Send + Sync`, so adapter selection can run off the main thread.

@@ -310,13 +310,7 @@ impl VulkanInstance {
                 .to_string_lossy()
                 .into_owned()
         };
-        AdapterInfo {
-            name,
-            vendor: props.vendor_id,
-            device: props.device_id,
-            device_type: vk_device_type(props.device_type),
-            backend: BackendPreference::Vulkan,
-        }
+        info_of(name, &props, vk_device_type(props.device_type))
     }
 
     /// Best adapter for headless rendering: discrete over integrated, by `type_score`.
@@ -348,19 +342,21 @@ impl VulkanInstance {
             .max_by_key(|(score, _, _, _, _)| *score)
             .map(|(_, phys, props, name, dt)| {
                 log::info!("[zengpu-vulkan] selected adapter: {name} ({dt:?})");
-                VulkanAdapter::new(
-                    Arc::clone(&self.shared),
-                    phys,
-                    AdapterInfo {
-                        name,
-                        vendor: props.vendor_id,
-                        device: props.device_id,
-                        device_type: dt,
-                        backend: BackendPreference::Vulkan,
-                    },
-                )
+                VulkanAdapter::new(Arc::clone(&self.shared), phys, info_of(name, &props, dt))
             })
     }
+}
+
+fn info_of(
+    name: String,
+    props: &vk::PhysicalDeviceProperties,
+    device_type: DeviceType,
+) -> AdapterInfo {
+    let mut info = AdapterInfo::new(name, BackendPreference::Vulkan);
+    info.vendor = props.vendor_id;
+    info.device = props.device_id;
+    info.device_type = device_type;
+    info
 }
 
 fn vk_device_type(t: vk::PhysicalDeviceType) -> DeviceType {
@@ -400,13 +396,7 @@ impl GpuInstance for VulkanInstance {
                         .to_string_lossy()
                         .into_owned()
                 };
-                let info = AdapterInfo {
-                    name,
-                    vendor: props.vendor_id,
-                    device: props.device_id,
-                    device_type: vk_device_type(props.device_type),
-                    backend: BackendPreference::Vulkan,
-                };
+                let info = info_of(name, &props, vk_device_type(props.device_type));
                 Box::new(VulkanAdapter::new(Arc::clone(&self.shared), phys, info))
                     as Box<dyn GpuAdapter>
             })

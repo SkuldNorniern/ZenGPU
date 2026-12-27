@@ -234,11 +234,7 @@ impl VulkanDeviceInner {
                 props.memory_properties.memory_heaps,
             )
         };
-        let mut out = MemoryBudget {
-            device_local: 0,
-            budget: 0,
-            usage: 0,
-        };
+        let mut out = MemoryBudget::default();
         for (i, heap) in heaps.iter().enumerate().take(count) {
             if heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL) {
                 out.device_local = out.device_local.saturating_add(heap.size);

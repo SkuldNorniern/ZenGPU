@@ -552,13 +552,9 @@ impl GpuInstance for CudaInstance {
                 .into_iter()
                 .map(|dev| {
                     let name = device_name(dev).unwrap_or_else(|_| "Unknown CUDA Device".into());
-                    let info = AdapterInfo {
-                        name,
-                        vendor: 0x10de,
-                        device: 0,
-                        device_type: DeviceType::Discrete,
-                        backend: BackendPreference::Cuda,
-                    };
+                    let mut info = AdapterInfo::new(name, BackendPreference::Cuda);
+                    info.vendor = 0x10de;
+                    info.device_type = DeviceType::Discrete;
                     Box::new(CudaAdapter {
                         dev,
                         info,
@@ -2639,37 +2635,25 @@ impl GpuDevice for CudaDevice {
         caps.max_workgroup = threads;
         let sm = major * 10 + minor;
         if warp == 32 && sm >= 70 {
-            caps.mma.push(MmaShape {
-                m: 16,
-                n: 16,
-                k: 16,
-                a: DType::F16,
-                b: DType::F16,
-                acc: DType::F32,
-                subgroup: 32,
-            });
+            caps.mma.push(MmaShape::new(
+                (16, 16, 16),
+                (DType::F16, DType::F16, DType::F32),
+                32,
+            ));
         }
         if warp == 32 && sm >= 80 {
-            caps.mma.push(MmaShape {
-                m: 16,
-                n: 16,
-                k: 16,
-                a: DType::Bf16,
-                b: DType::Bf16,
-                acc: DType::F32,
-                subgroup: 32,
-            });
+            caps.mma.push(MmaShape::new(
+                (16, 16, 16),
+                (DType::Bf16, DType::Bf16, DType::F32),
+                32,
+            ));
         }
         if warp == 32 && sm >= 72 {
-            caps.mma.push(MmaShape {
-                m: 16,
-                n: 16,
-                k: 16,
-                a: DType::I8,
-                b: DType::I8,
-                acc: DType::I32,
-                subgroup: 32,
-            });
+            caps.mma.push(MmaShape::new(
+                (16, 16, 16),
+                (DType::I8, DType::I8, DType::I32),
+                32,
+            ));
         }
         caps
     }
@@ -2681,12 +2665,11 @@ impl GpuDevice for CudaDevice {
             cu(unsafe { sys::cuCtxGetDevice(&mut dev) })?;
             device_attribute(dev, sys::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)
         });
-        DeviceLimits {
-            compute_units: sms.unwrap_or(0),
-            timestamp_supported: true,
-            timestamp_period_ns: 1.0,
-            ..DeviceLimits::default()
-        }
+        let mut limits = DeviceLimits::default();
+        limits.compute_units = sms.unwrap_or(0);
+        limits.timestamp_supported = true;
+        limits.timestamp_period_ns = 1.0;
+        limits
     }
 
     fn memory_budget(&self) -> Option<MemoryBudget> {
@@ -2695,11 +2678,10 @@ impl GpuDevice for CudaDevice {
                 let (mut free, mut total) = (0, 0);
                 // SAFETY: context is current; writes two sizes.
                 cu(unsafe { sys::cuMemGetInfo_v2(&mut free, &mut total) })?;
-                Ok(MemoryBudget {
-                    device_local: total as u64,
-                    budget: free as u64,
-                    usage: 0,
-                })
+                let mut budget = MemoryBudget::default();
+                budget.device_local = total as u64;
+                budget.budget = free as u64;
+                Ok(budget)
             })
             .ok()
     }

@@ -148,6 +148,7 @@ pub struct ComputePipelineHints {
 
 /// Unreported fields are zero, and `waves_per_simd` is `None`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub struct PipelineStats {
     /// Vector registers per lane.
     pub vgprs: u32,

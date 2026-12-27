@@ -108,13 +108,10 @@ impl MetalAdapter {
             } else {
                 DeviceType::Discrete
             };
-        let info = AdapterInfo {
-            name: device.name().to_string(),
-            vendor: APPLE_VENDOR,
-            device: (device.registry_id() & 0xffff_ffff) as u32,
-            device_type,
-            backend: BackendPreference::Metal,
-        };
+        let mut info = AdapterInfo::new(device.name(), BackendPreference::Metal);
+        info.vendor = APPLE_VENDOR;
+        info.device = (device.registry_id() & 0xffff_ffff) as u32;
+        info.device_type = device_type;
         Self { device, info }
     }
 

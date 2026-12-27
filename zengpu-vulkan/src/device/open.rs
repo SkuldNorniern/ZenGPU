@@ -781,27 +781,26 @@ pub(crate) fn physical_device_limits(
     let timestamp_supported = queues
         .get(queue_family as usize)
         .is_some_and(|queue| queue.timestamp_valid_bits > 0);
-    DeviceLimits {
-        max_workgroup_size: limits.max_compute_work_group_size,
-        max_workgroup_invocations: limits.max_compute_work_group_invocations,
-        max_dispatch_size: limits.max_compute_work_group_count,
-        max_storage_buffer_range: u64::from(limits.max_storage_buffer_range),
-        max_push_constant_size: limits.max_push_constants_size,
-        max_storage_buffers: descriptor
-            .max_per_stage_descriptor_update_after_bind_storage_buffers
-            .min(descriptor.max_descriptor_set_update_after_bind_storage_buffers),
-        max_sampled_textures: descriptor
-            .max_per_stage_descriptor_update_after_bind_sampled_images
-            .min(descriptor.max_descriptor_set_update_after_bind_sampled_images),
-        max_storage_textures: descriptor
-            .max_per_stage_descriptor_update_after_bind_storage_images
-            .min(descriptor.max_descriptor_set_update_after_bind_storage_images),
-        max_update_after_bind_descriptors: descriptor
-            .max_update_after_bind_descriptors_in_all_pools,
-        max_texture_array_layers: limits.max_image_array_layers,
-        max_memory_allocations: limits.max_memory_allocation_count,
-        timestamp_supported,
-        timestamp_period_ns: limits.timestamp_period,
-        compute_units: 0,
-    }
+    let mut out = DeviceLimits::default();
+    out.max_workgroup_size = limits.max_compute_work_group_size;
+    out.max_workgroup_invocations = limits.max_compute_work_group_invocations;
+    out.max_dispatch_size = limits.max_compute_work_group_count;
+    out.max_storage_buffer_range = u64::from(limits.max_storage_buffer_range);
+    out.max_push_constant_size = limits.max_push_constants_size;
+    out.max_storage_buffers = descriptor
+        .max_per_stage_descriptor_update_after_bind_storage_buffers
+        .min(descriptor.max_descriptor_set_update_after_bind_storage_buffers);
+    out.max_sampled_textures = descriptor
+        .max_per_stage_descriptor_update_after_bind_sampled_images
+        .min(descriptor.max_descriptor_set_update_after_bind_sampled_images);
+    out.max_storage_textures = descriptor
+        .max_per_stage_descriptor_update_after_bind_storage_images
+        .min(descriptor.max_descriptor_set_update_after_bind_storage_images);
+    out.max_update_after_bind_descriptors =
+        descriptor.max_update_after_bind_descriptors_in_all_pools;
+    out.max_texture_array_layers = limits.max_image_array_layers;
+    out.max_memory_allocations = limits.max_memory_allocation_count;
+    out.timestamp_supported = timestamp_supported;
+    out.timestamp_period_ns = limits.timestamp_period;
+    out
 }

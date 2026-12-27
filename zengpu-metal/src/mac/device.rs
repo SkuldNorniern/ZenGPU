@@ -1269,21 +1269,20 @@ pub(crate) fn pack_scalars(scalars: &[Scalar]) -> Vec<u8> {
 }
 
 pub(crate) fn capabilities() -> HalCapabilities {
-    HalCapabilities {
-        graphics: true,
-        compute: true,
-        features: Features::COMPUTE
-            | Features::GRAPHICS
-            | Features::DESCRIPTOR_INDEXING
-            | Features::UNIFIED_MEMORY
-            | Features::DRAW_INDIRECT_COUNT,
-        transfers: TransferCaps {
-            texture_region_write: true,
-            buffer_texture_copy: true,
-            staged_uploads: false,
-            async_transfers: true,
-        },
-    }
+    let mut transfers = TransferCaps::default();
+    transfers.texture_region_write = true;
+    transfers.buffer_texture_copy = true;
+    transfers.async_transfers = true;
+    let mut caps = HalCapabilities::default();
+    caps.graphics = true;
+    caps.compute = true;
+    caps.features = Features::COMPUTE
+        | Features::GRAPHICS
+        | Features::DESCRIPTOR_INDEXING
+        | Features::UNIFIED_MEMORY
+        | Features::DRAW_INDIRECT_COUNT;
+    caps.transfers = transfers;
+    caps
 }
 
 impl GpuDevice for MetalDevice {
@@ -1324,42 +1323,31 @@ impl GpuDevice for MetalDevice {
         let device = &self.inner.device;
         let mut mma = Vec::new();
         if device.supports_family(MTLGPUFamily::Apple7) {
-            mma.push(MmaShape {
-                m: 16,
-                n: 16,
-                k: 16,
-                a: DType::F16,
-                b: DType::F16,
-                acc: DType::F32,
-                subgroup: 32,
-            });
+            mma.push(MmaShape::new(
+                (16, 16, 16),
+                (DType::F16, DType::F16, DType::F32),
+                32,
+            ));
             // ZSL runs i8 operands as half tiles and keeps the i32 sum exact.
-            mma.push(MmaShape {
-                m: 16,
-                n: 16,
-                k: 16,
-                a: DType::I8,
-                b: DType::I8,
-                acc: DType::I32,
-                subgroup: 32,
-            });
-            mma.push(MmaShape {
-                m: 16,
-                n: 16,
-                k: 16,
-                a: DType::F32,
-                b: DType::F32,
-                acc: DType::F32,
-                subgroup: 32,
-            });
+            mma.push(MmaShape::new(
+                (16, 16, 16),
+                (DType::I8, DType::I8, DType::I32),
+                32,
+            ));
+            mma.push(MmaShape::new(
+                (16, 16, 16),
+                (DType::F32, DType::F32, DType::F32),
+                32,
+            ));
         }
-        ComputeCaps {
-            subgroup_sizes: (32, 32),
-            default_subgroup: 32,
-            shared_bytes: u32::try_from(device.max_threadgroup_memory_length()).unwrap_or(u32::MAX),
-            max_workgroup: 1024,
-            mma,
-        }
+        let mut caps = ComputeCaps::scalar_only();
+        caps.subgroup_sizes = (32, 32);
+        caps.default_subgroup = 32;
+        caps.shared_bytes =
+            u32::try_from(device.max_threadgroup_memory_length()).unwrap_or(u32::MAX);
+        caps.max_workgroup = 1024;
+        caps.mma = mma;
+        caps
     }
 
     fn limits(&self) -> DeviceLimits {
@@ -1374,17 +1362,16 @@ impl GpuDevice for MetalDevice {
         } else {
             0.0
         };
-        DeviceLimits {
-            max_workgroup_size: [cap(max.width), cap(max.height), cap(max.depth)],
-            max_workgroup_invocations: 1024,
-            max_storage_buffer_range: self.inner.device.max_buffer_length(),
-            max_push_constant_size: 4096,
-            max_sampled_textures: TABLE_CAPACITY,
-            max_storage_textures: TABLE_CAPACITY,
-            timestamp_supported,
-            timestamp_period_ns,
-            ..DeviceLimits::default()
-        }
+        let mut limits = DeviceLimits::default();
+        limits.max_workgroup_size = [cap(max.width), cap(max.height), cap(max.depth)];
+        limits.max_workgroup_invocations = 1024;
+        limits.max_storage_buffer_range = self.inner.device.max_buffer_length();
+        limits.max_push_constant_size = 4096;
+        limits.max_sampled_textures = TABLE_CAPACITY;
+        limits.max_storage_textures = TABLE_CAPACITY;
+        limits.timestamp_supported = timestamp_supported;
+        limits.timestamp_period_ns = timestamp_period_ns;
+        limits
     }
 
     fn is_lost(&self) -> bool {
@@ -1966,11 +1953,11 @@ impl GpuDevice for MetalDevice {
             return None;
         }
         let budget = device.recommended_max_working_set_size();
-        Some(MemoryBudget {
-            device_local: budget,
-            budget,
-            usage: device.current_allocated_size(),
-        })
+        let mut out = MemoryBudget::default();
+        out.device_local = budget;
+        out.budget = budget;
+        out.usage = device.current_allocated_size();
+        Some(out)
     }
 
     fn create_shader(&self, desc: ShaderDesc<'_>) -> Result<ShaderHandle> {

@@ -281,6 +281,7 @@ fn positive_attribute(attr: i32, ordinal: i32) -> Option<u32> {
 }
 
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct HipDeviceInfo {
     pub ordinal: i32,
     pub name: String,
@@ -309,33 +310,9 @@ fn hip_mma_shapes(family: GfxFamily, wave_size: u32) -> Vec<MmaShape> {
         return Vec::new();
     }
     vec![
-        MmaShape {
-            m: 16,
-            n: 16,
-            k: 16,
-            a: DType::F16,
-            b: DType::F16,
-            acc: DType::F32,
-            subgroup: 32,
-        },
-        MmaShape {
-            m: 16,
-            n: 16,
-            k: 16,
-            a: DType::Bf16,
-            b: DType::Bf16,
-            acc: DType::F32,
-            subgroup: 32,
-        },
-        MmaShape {
-            m: 16,
-            n: 16,
-            k: 16,
-            a: DType::I8,
-            b: DType::I8,
-            acc: DType::I32,
-            subgroup: 32,
-        },
+        MmaShape::new((16, 16, 16), (DType::F16, DType::F16, DType::F32), 32),
+        MmaShape::new((16, 16, 16), (DType::Bf16, DType::Bf16, DType::F32), 32),
+        MmaShape::new((16, 16, 16), (DType::I8, DType::I8, DType::I32), 32),
     ]
 }
 
@@ -1666,18 +1643,15 @@ impl HipInstance {
     }
 
     fn adapter(d: &HipDeviceInfo) -> HipAdapter {
+        let mut info = AdapterInfo::new(d.name.clone(), BackendPreference::Hip);
+        info.vendor = 0x1002;
+        info.device_type = if d.integrated {
+            DeviceType::Integrated
+        } else {
+            DeviceType::Discrete
+        };
         HipAdapter {
-            info: AdapterInfo {
-                name: d.name.clone(),
-                vendor: 0x1002,
-                device: 0,
-                device_type: if d.integrated {
-                    DeviceType::Integrated
-                } else {
-                    DeviceType::Discrete
-                },
-                backend: BackendPreference::Hip,
-            },
+            info,
             dev_info: d.clone(),
         }
     }
@@ -1971,33 +1945,32 @@ impl GpuDevice for HipDevice {
 
     fn compute_caps(&self) -> ComputeCaps {
         let info = &self.core.info;
-        ComputeCaps {
-            subgroup_sizes: (info.wave_size, info.wave_size),
-            default_subgroup: info.wave_size,
-            shared_bytes: info.shared_mem_per_block,
-            max_workgroup: info.max_threads_per_block,
-            mma: hip_mma_shapes(info.gfx_family, info.wave_size),
-        }
+        let mut caps = ComputeCaps::scalar_only();
+        caps.subgroup_sizes = (info.wave_size, info.wave_size);
+        caps.default_subgroup = info.wave_size;
+        caps.shared_bytes = info.shared_mem_per_block;
+        caps.max_workgroup = info.max_threads_per_block;
+        caps.mma = hip_mma_shapes(info.gfx_family, info.wave_size);
+        caps
     }
 
     fn limits(&self) -> DeviceLimits {
         let info = &self.core.info;
-        DeviceLimits {
-            max_workgroup_size: info.max_block_dim,
-            max_workgroup_invocations: info.max_threads_per_block,
-            max_dispatch_size: info.max_grid_dim,
-            max_storage_buffer_range: info.total_mem as u64,
-            max_push_constant_size: (MAX_PARAMS * 4) as u32,
-            max_storage_buffers: MAX_PARAMS as u32,
-            timestamp_supported: true,
-            timestamp_period_ns: 1.0,
-            compute_units: if info.gfx_family.is_rdna() {
-                info.cu_count * 2
-            } else {
-                info.cu_count
-            },
-            ..DeviceLimits::default()
-        }
+        let mut limits = DeviceLimits::default();
+        limits.max_workgroup_size = info.max_block_dim;
+        limits.max_workgroup_invocations = info.max_threads_per_block;
+        limits.max_dispatch_size = info.max_grid_dim;
+        limits.max_storage_buffer_range = info.total_mem as u64;
+        limits.max_push_constant_size = (MAX_PARAMS * 4) as u32;
+        limits.max_storage_buffers = MAX_PARAMS as u32;
+        limits.timestamp_supported = true;
+        limits.timestamp_period_ns = 1.0;
+        limits.compute_units = if info.gfx_family.is_rdna() {
+            info.cu_count * 2
+        } else {
+            info.cu_count
+        };
+        limits
     }
 
     fn memory_budget(&self) -> Option<MemoryBudget> {
@@ -2008,14 +1981,14 @@ impl GpuDevice for HipDevice {
         }
         let usage = self.core.allocated.load(Ordering::Relaxed);
         let cached = self.core.block_cache.lock().map_or(0, |c| c.bytes()) as u64;
-        Some(MemoryBudget {
-            device_local: total as u64,
-            budget: (free as u64)
-                .saturating_add(usage)
-                .saturating_add(cached)
-                .min(total as u64),
-            usage,
-        })
+        let mut budget = MemoryBudget::default();
+        budget.device_local = total as u64;
+        budget.budget = (free as u64)
+            .saturating_add(usage)
+            .saturating_add(cached)
+            .min(total as u64);
+        budget.usage = usage;
+        Some(budget)
     }
 
     fn is_lost(&self) -> bool {
@@ -2482,14 +2455,13 @@ impl GpuDevice for HipDevice {
             )));
         }
 
-        let stats = PipelineStats {
-            vgprs: func_attribute(func, HIP_FUNC_ATTRIBUTE_NUM_REGS).unwrap_or(0),
-            sgprs: module.sgprs.get(desc.entry).copied().unwrap_or(0),
-            scratch_bytes: func_attribute(func, HIP_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES).unwrap_or(0),
-            lds_bytes: func_attribute(func, HIP_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES).unwrap_or(0),
-            max_threads: kernel_max,
-            waves_per_simd: None,
-        };
+        let mut stats = PipelineStats::default();
+        stats.vgprs = func_attribute(func, HIP_FUNC_ATTRIBUTE_NUM_REGS).unwrap_or(0);
+        stats.sgprs = module.sgprs.get(desc.entry).copied().unwrap_or(0);
+        stats.scratch_bytes =
+            func_attribute(func, HIP_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES).unwrap_or(0);
+        stats.lds_bytes = func_attribute(func, HIP_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES).unwrap_or(0);
+        stats.max_threads = kernel_max;
 
         Ok(lock(&self.core.pipelines)?.insert(HipPipeline {
             function: func,

@@ -79,6 +79,7 @@ impl fmt::Display for RocmVersion {
 
 /// Feature set for one device, built at enumeration from the gfx target and ROCm version.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct HipCapabilities {
     pub rocm: RocmVersion,
     pub runtime_rocm: RocmVersion,

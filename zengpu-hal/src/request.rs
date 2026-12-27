@@ -24,6 +24,7 @@ pub struct DeviceRequest {
 /// The default of each refuses with `Unsupported`, so check before relying on one and fall back
 /// when it is missing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub struct TransferCaps {
     pub texture_region_write: bool,
     pub buffer_texture_copy: bool,
@@ -72,6 +73,7 @@ impl ReadbackStats {
 
 /// `false` means refused or undefined. Check before relying on it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub struct FormatCaps {
     pub sampled: bool,
     /// Sampled with linear filtering, not only nearest.
@@ -82,7 +84,8 @@ pub struct FormatCaps {
 }
 
 /// Drivers move `budget` and `usage` over time. Read them again rather than caching them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub struct MemoryBudget {
     /// Device-local memory in total (all device-local heaps).
     pub device_local: u64,
@@ -98,6 +101,7 @@ impl MemoryBudget {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub struct HalCapabilities {
     pub graphics: bool,
     pub compute: bool,
@@ -147,6 +151,7 @@ impl HalCapabilities {
 
 /// Unsupported or unavailable values are zero.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[non_exhaustive]
 pub struct DeviceLimits {
     pub max_workgroup_size: [u32; 3],
     pub max_workgroup_invocations: u32,

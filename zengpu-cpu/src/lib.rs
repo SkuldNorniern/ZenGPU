@@ -362,15 +362,9 @@ pub struct CpuAdapter {
 
 impl CpuAdapter {
     pub fn new() -> Self {
-        Self {
-            info: AdapterInfo {
-                name: "ZenGPU CPU Reference".to_string(),
-                vendor: 0,
-                device: 0,
-                device_type: DeviceType::Cpu,
-                backend: BackendPreference::Cpu,
-            },
-        }
+        let mut info = AdapterInfo::new("ZenGPU CPU Reference", BackendPreference::Cpu);
+        info.device_type = DeviceType::Cpu;
+        Self { info }
     }
 }
 

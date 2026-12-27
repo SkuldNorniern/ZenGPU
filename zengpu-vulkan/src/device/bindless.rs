@@ -402,34 +402,23 @@ mod tests {
 
     #[test]
     fn bindless_capacities_respect_each_device_limit() {
-        let limits = DeviceLimits {
-            max_storage_buffers: 16,
-            max_sampled_textures: 8,
-            max_update_after_bind_descriptors: 12,
-            ..Default::default()
-        };
+        let mut limits = DeviceLimits::default();
+        limits.max_storage_buffers = 16;
+        limits.max_sampled_textures = 8;
+        limits.max_update_after_bind_descriptors = 12;
         // Without ATOMIC_U64: three typed tables, as before u64.
         assert_eq!(bindless_capacities(limits, 3).unwrap(), (3, 3, 0));
-        let roomy = DeviceLimits {
-            max_storage_textures: 64,
-            max_update_after_bind_descriptors: 1000,
-            ..limits
-        };
+        let mut roomy = limits;
+        roomy.max_storage_textures = 64;
+        roomy.max_update_after_bind_descriptors = 1000;
         assert_eq!(bindless_capacities(roomy, 3).unwrap(), (5, 8, 64));
         // With ATOMIC_U64: four typed tables share the same storage-buffer budget.
         assert_eq!(bindless_capacities(limits, 4).unwrap(), (2, 4, 0));
         assert_eq!(bindless_capacities(roomy, 4).unwrap(), (4, 8, 64));
-        assert!(
-            bindless_capacities(
-                DeviceLimits {
-                    max_storage_buffers: 1,
-                    max_sampled_textures: 1,
-                    max_update_after_bind_descriptors: 1,
-                    ..Default::default()
-                },
-                3
-            )
-            .is_err()
-        );
+        let mut tight = DeviceLimits::default();
+        tight.max_storage_buffers = 1;
+        tight.max_sampled_textures = 1;
+        tight.max_update_after_bind_descriptors = 1;
+        assert!(bindless_capacities(tight, 3).is_err());
     }
 }
