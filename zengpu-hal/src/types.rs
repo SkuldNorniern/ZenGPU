@@ -46,9 +46,10 @@ pub enum PowerPreference {
 }
 
 /// Residency intent. The allocator maps it to backend memory types and heaps.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum MemoryUsage {
     /// Device-local. Host-visible too on shared CPU/GPU memory.
+    #[default]
     GpuOnly,
     /// Host-visible and write-combined. Staging for `GpuOnly`.
     Upload,
@@ -259,9 +260,10 @@ pub enum PresentMode {
 
 /// Ways a format can be used on a device, as reported by
 /// [`GpuDevice::format_caps`](crate::GpuDevice::format_caps).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[non_exhaustive]
 pub enum Format {
+    #[default]
     Rgba8Unorm,
     Rgba8UnormSrgb,
     Bgra8Unorm,

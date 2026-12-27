@@ -50,7 +50,7 @@ pub struct DepthAttachment {
     pub store: bool,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct RenderPassDesc<'a> {
     pub color: &'a [ColorAttachment],
     pub depth: Option<DepthAttachment>,

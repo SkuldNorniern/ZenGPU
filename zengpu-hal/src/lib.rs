@@ -3,6 +3,9 @@
 //! - [`SlotMap`] and typed handles: use-after-free detection.
 //! - Backend selection, memory and usage classes, feature flags, formats, dtypes.
 //!
+//! Build descriptors that have a default with `..Default::default()`, so fields added later
+//! keep the code building. Info the device reports is `non_exhaustive`, read-only for apps.
+//!
 //! Backends outside ZenGPU may implement the traits here. Methods added later always come with a
 //! default, so such a backend keeps building.
 

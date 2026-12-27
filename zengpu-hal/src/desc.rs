@@ -4,7 +4,8 @@ use crate::error::{GpuError, Result, UsageError};
 use crate::handle::{ShaderHandle, TextureHandle};
 use crate::types::{BufferUsage, Format, MemoryUsage, PresentMode, TextureUsage};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The default is empty, unused and on the GPU: set `size` and `usage`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct BufferDesc {
     /// Size in bytes.
     pub size: u64,
@@ -38,6 +39,23 @@ pub struct TextureDesc {
     pub mip_levels: u32,
     /// Array layer count. `1` means a single non-array texture. Must be `6` for [`TexDim::Cube`].
     pub array_layers: u32,
+}
+
+/// The default is one 1x1 `Rgba8Unorm` 2D texel with no usage, one sample, mip and layer.
+impl Default for TextureDesc {
+    fn default() -> Self {
+        Self {
+            width: 1,
+            height: 1,
+            depth: 1,
+            format: Format::Rgba8Unorm,
+            usage: TextureUsage::default(),
+            samples: 1,
+            dimension: TexDim::D2,
+            mip_levels: 1,
+            array_layers: 1,
+        }
+    }
 }
 
 impl TextureDesc {
@@ -313,6 +331,7 @@ pub enum BlendMode {
     DualSourceAlpha,
 }
 
+/// The default replaces: `One`, `Zero`, `Add`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BlendComponent {
     pub src_factor: BlendFactor,
@@ -349,7 +368,8 @@ pub enum BlendOp {
 }
 
 /// `None` in `ColorTargetState::blend` means an opaque write.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The default replaces color and alpha.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct BlendState {
     pub color: BlendComponent,
     pub alpha: BlendComponent,
@@ -384,7 +404,7 @@ impl BlendState {
     };
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct ColorTargetState {
     pub format: Format,
     pub blend: Option<BlendState>,
@@ -456,6 +476,7 @@ pub enum StencilOp {
     DecrementWrap,
 }
 
+/// The default always passes and keeps the value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StencilFaceState {
     pub compare: CompareFn,
@@ -464,12 +485,45 @@ pub struct StencilFaceState {
     pub pass_op: StencilOp,
 }
 
+/// The default keeps every value, with all mask bits set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StencilState {
     pub front: StencilFaceState,
     pub back: StencilFaceState,
     pub read_mask: u32,
     pub write_mask: u32,
+}
+
+impl Default for BlendComponent {
+    fn default() -> Self {
+        Self {
+            src_factor: BlendFactor::One,
+            dst_factor: BlendFactor::Zero,
+            op: BlendOp::Add,
+        }
+    }
+}
+
+impl Default for StencilFaceState {
+    fn default() -> Self {
+        Self {
+            compare: CompareFn::Always,
+            fail_op: StencilOp::Keep,
+            depth_fail_op: StencilOp::Keep,
+            pass_op: StencilOp::Keep,
+        }
+    }
+}
+
+impl Default for StencilState {
+    fn default() -> Self {
+        Self {
+            front: StencilFaceState::default(),
+            back: StencilFaceState::default(),
+            read_mask: 0xff,
+            write_mask: 0xff,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -490,7 +544,7 @@ pub struct GraphicsPipelineDesc<'a> {
     pub samples: u32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SurfaceConfig {
     pub format: Format,
     pub width: u32,
@@ -499,7 +553,7 @@ pub struct SurfaceConfig {
 }
 
 /// A rectangle in texels of one mip level of one layer (or cube face).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TextureRegion {
     pub mip_level: u32,
     pub layer: u32,
