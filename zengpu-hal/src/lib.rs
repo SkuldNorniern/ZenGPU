@@ -2,6 +2,9 @@
 //! - [`GpuError`]: structured errors.
 //! - [`SlotMap`] and typed handles: use-after-free detection.
 //! - Backend selection, memory and usage classes, feature flags, formats, dtypes.
+//!
+//! Backends outside ZenGPU may implement the traits here. Methods added later always come with a
+//! default, so such a backend keeps building.
 
 #![forbid(unsafe_code)]
 
