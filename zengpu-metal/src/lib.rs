@@ -2635,10 +2635,9 @@ mod graphics_tests {
         dev.destroy_texture(tex);
     }
 
-    /// Metal records no compute between passes. The list's compute calls are no-ops there, and
-    /// a render pass after them still draws.
+    /// Metal records no compute between passes, so the submit says so.
     #[test]
-    fn compute_in_list_is_refused_and_list_still_draws() {
+    fn compute_in_a_list_fails_the_submit() {
         const NOOP: ZslShader = zsl!(
             @workgroup_size(1)
             kernel noop(id: global_id) {
@@ -2673,30 +2672,15 @@ mod graphics_tests {
             images: &[],
             scalars: &[],
         };
-        let p = pipeline(&dev, &FULL_RED_VS, &RED_FS, &[], None, None);
-        let (tex, target) = color_target(&dev, 4, 4);
-        let mut cmd = dev.create_command_list().expect("list");
-        cmd.dispatch(cp, none, [1, 1, 1]);
-        cmd.dispatch_indirect(cp, none, indirect, 0);
-        let mut color = [ColorAttachment {
-            target,
-            load: LoadOp::DontCare,
-            store: true,
-            sample_after: false,
-        }];
-        cmd.begin_render_pass(&pass(
-            target,
-            LoadOp::clear_rgb(0.0, 0.0, 0.0),
-            None,
-            &mut color,
-        ));
-        cmd.set_pipeline(p);
-        cmd.set_viewport_scissor(viewport(4, 4));
-        cmd.draw(0..6, 0..1);
-        cmd.end_render_pass();
-        dev.submit_and_wait(cmd).expect("submit");
-        for (i, px) in pixels(&dev, tex, 4, 4).iter().enumerate() {
-            assert_eq!(*px, RED, "pixel {i}");
+        let mut direct = dev.create_command_list().expect("list");
+        direct.dispatch(cp, none, [1, 1, 1]);
+        let mut from_args = dev.create_command_list().expect("list");
+        from_args.dispatch_indirect(cp, none, indirect, 0);
+        for list in [direct, from_args] {
+            assert!(matches!(
+                dev.submit_and_wait(list),
+                Err(zengpu_hal::GpuError::Unsupported(_))
+            ));
         }
         dev.destroy_buffer(indirect);
         dev.destroy_pipeline(cp);

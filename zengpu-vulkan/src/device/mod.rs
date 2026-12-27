@@ -2070,14 +2070,77 @@ mod tests {
     }
 
     #[test]
-    fn draw_outside_a_render_pass_fails_the_list() {
+    fn commands_out_of_place_fail_the_list() {
+        use zengpu_shader::{ZslShader, zsl};
+
+        const NOOP: ZslShader = zsl!(
+            @workgroup_size(1)
+            kernel noop(id: global_id) {}
+        );
         let Some(dev) = try_graphics_device() else {
             return;
         };
         let device = vulkan(&dev);
-        let mut cmd = device.create_command_list().unwrap();
-        cmd.draw(0..3, 0..1);
-        assert!(device.submit_and_wait(cmd).is_err());
+        let shader = device.create_shader(NOOP.spirv_desc().unwrap()).unwrap();
+        let kernel = device
+            .create_compute_pipeline(ComputePipelineDesc {
+                shader,
+                entry: "main",
+                block: [1, 1, 1],
+            })
+            .unwrap();
+        let pool = device.create_query_pool(2).unwrap();
+        let (tex, target) = render_target(device, Format::Rgba8Unorm, 2, 2);
+        type Record<'a> = &'a dyn Fn(&mut VulkanCommandList);
+        let check = |what: &str, in_pass: bool, record: Record<'_>| {
+            let mut cmd = device.create_command_list().unwrap();
+            if in_pass {
+                cmd.begin_render_pass(&RenderPassDesc {
+                    color: &[clear_attachment(target)],
+                    depth: None,
+                });
+            }
+            record(&mut cmd);
+            if in_pass {
+                cmd.end_render_pass();
+            }
+            let submitted = device.submit_and_wait(cmd);
+            assert!(
+                matches!(
+                    submitted,
+                    Err(GpuError::InvalidUsage(UsageError::Recording(_)))
+                ),
+                "{what}: {submitted:?}"
+            );
+        };
+        check("draw outside a pass", false, &|cmd| cmd.draw(0..3, 0..1));
+        check("end without a pass", false, &|cmd| cmd.end_render_pass());
+        check("pass left open", false, &|cmd| {
+            cmd.begin_render_pass(&RenderPassDesc {
+                color: &[clear_attachment(target)],
+                depth: None,
+            });
+        });
+        check("draw without a pipeline", true, &|cmd| cmd.draw(0..3, 0..1));
+        check("bind without a pipeline", true, &|cmd| {
+            cmd.bind(Bindings::default());
+        });
+        check("dispatch in a pass", true, &|cmd| {
+            cmd.dispatch(kernel, Bindings::default(), [1, 1, 1]);
+        });
+        check("reset in a pass", true, &|cmd| {
+            cmd.reset_queries(pool, 0, 2);
+        });
+        check("reset past the pool", false, &|cmd| {
+            cmd.reset_queries(pool, 1, 5);
+        });
+        check("timestamp past the pool", false, &|cmd| {
+            cmd.write_timestamp(pool, 2);
+        });
+        device.destroy_pipeline(kernel);
+        device.destroy_shader(shader);
+        device.destroy_query_pool(pool);
+        device.destroy_texture(tex);
     }
 
     #[test]
@@ -4077,8 +4140,6 @@ mod tests {
             commands.reset_queries(pool, 0, 2);
             commands.write_timestamp(pool, 0);
             commands.write_timestamp(pool, 1);
-            // out of range is ignored, not a crash
-            commands.reset_queries(pool, 1, 5);
             let serial = device.submit_list(commands).unwrap();
             device.wait_serial(serial).unwrap();
             let times = device.read_timestamps(pool).unwrap().unwrap();

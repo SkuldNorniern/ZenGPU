@@ -45,6 +45,8 @@ pub enum UsageError {
         needed: &'static str,
     },
     BindingMismatch(String),
+    /// A command where it can't be recorded: outside its pass, with nothing bound, or past a limit.
+    Recording(String),
 }
 
 #[derive(Debug)]
@@ -95,6 +97,7 @@ impl Display for UsageError {
                 write!(f, "{resource} was created without {needed} usage")
             }
             UsageError::BindingMismatch(msg) => write!(f, "binding mismatch: {msg}"),
+            UsageError::Recording(msg) => write!(f, "command list: {msg}"),
         }
     }
 }

@@ -2077,7 +2077,9 @@ mod tests {
 
     #[test]
     fn a_tracked_list_keeps_its_buffers_busy_until_it_finishes() {
-        use zengpu_hal::{BufferDesc, BufferUsage, GraphicsDevice, MemoryUsage, RenderCommands};
+        use zengpu_hal::{
+            BufferDesc, BufferUsage, GraphicsDevice, IndexFormat, MemoryUsage, RenderCommands,
+        };
         let Some(device) = Device::system_default() else {
             return;
         };
@@ -2089,17 +2091,17 @@ mod tests {
             usage,
             memory: MemoryUsage::Upload,
         };
-        let vertices = device.create_buffer(desc(BufferUsage::VERTEX)).unwrap();
-        let other = device.create_buffer(desc(BufferUsage::VERTEX)).unwrap();
+        let indices = device.create_buffer(desc(BufferUsage::INDEX)).unwrap();
+        let other = device.create_buffer(desc(BufferUsage::INDEX)).unwrap();
         let mut list = device.create_command_list().unwrap();
-        list.set_vertex_buffer(0, vertices, 0);
+        list.set_index_buffer(indices, 0, IndexFormat::U16);
         let (cmd, recorded, used) = list.finish();
         assert!(recorded.is_none());
         device.inner.track(&cmd, used).unwrap();
         // not committed yet, so it cannot be done
-        assert!(device.buffer_busy(vertices));
+        assert!(device.buffer_busy(indices));
         assert!(!device.buffer_busy(other));
         device.inner.commit_and_wait(&cmd).unwrap();
-        assert!(!device.buffer_busy(vertices));
+        assert!(!device.buffer_busy(indices));
     }
 }

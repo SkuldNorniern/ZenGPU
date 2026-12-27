@@ -7,9 +7,9 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use metal::{
-    Buffer, CommandBuffer, MTLClearColor, MTLIndexType, MTLLoadAction, MTLResourceUsage,
-    MTLScissorRect, MTLStoreAction, MTLViewport, RenderCommandEncoder, RenderCommandEncoderRef,
-    RenderPassDescriptor, ResourceRef, Texture,
+    Buffer, CommandBuffer, MTLClearColor, MTLIndexType, MTLLoadAction, MTLPrimitiveType,
+    MTLResourceUsage, MTLScissorRect, MTLStoreAction, MTLViewport, RenderCommandEncoder,
+    RenderCommandEncoderRef, RenderPassDescriptor, ResourceRef, Texture,
 };
 use objc::rc::autoreleasepool;
 use objc::{msg_send, sel, sel_impl};
@@ -23,8 +23,8 @@ use super::convert;
 use super::count::{self, Clamp, DRAW_WORDS, INDEXED_WORDS};
 use super::device::{Inner, MetalPipeline, RenderPipeline, lock, stale};
 use super::table::{
-    DEPTH_TEXTURE_BUFFER_INDEX, GRAPHICS_BUFFER_INDEX, MAX_GRAPHICS_BUFFERS, PUSH_BUFFER_INDEX,
-    TEXTURE_BUFFER_INDEX, TEXTURE_IDS_BUFFER_INDEX,
+    DEPTH_TEXTURE_BUFFER_INDEX, GRAPHICS_BUFFER_INDEX, MAX_GRAPHICS_BUFFERS, MAX_VERTEX_BUFFERS,
+    PUSH_BUFFER_INDEX, TEXTURE_BUFFER_INDEX, TEXTURE_IDS_BUFFER_INDEX,
 };
 use super::timestamps;
 
@@ -35,9 +35,8 @@ const DRAW_INDIRECT_STRIDE: u64 = 16;
 /// Bytes per tightly packed `MTLDrawIndexedPrimitivesIndirectArguments`.
 const DRAW_INDEXED_INDIRECT_STRIDE: u64 = 20;
 
-/// Invalid calls skip the command. A draw outside a pass is logged. A stale handle or bad
-/// bindings fail the list: what is bound is let go, later binds and draws are skipped, and the
-/// submit returns the error.
+/// A command that can't be recorded fails the list: what is bound is let go, later binds and draws
+/// are skipped, and the submit returns the error.
 pub struct MetalCommandList {
     inner: Arc<Inner>,
     cmd: Option<CommandBuffer>,
@@ -45,7 +44,6 @@ pub struct MetalCommandList {
     pipeline: Option<Arc<RenderPipeline>>,
     /// Bound index buffer, the byte offset its indices start at and their width.
     index: Option<(Buffer, u64, IndexFormat)>,
-    binding_valid: bool,
     /// The current pass's attachment size, which scissors must stay inside.
     extent: (u32, u32),
     /// Work the GPU must do before this list: count driven draws clamping their arguments.
@@ -85,7 +83,6 @@ impl MetalCommandList {
             encoder: None,
             pipeline: None,
             index: None,
-            binding_valid: true,
             extent: (0, 0),
             pre: None,
             pass_samples: Vec::new(),
@@ -161,6 +158,9 @@ impl MetalCommandList {
         {
             self.error = Some(error);
         }
+        if self.encoder.is_some() && self.error.is_none() {
+            self.misplaced("render pass still open at submit");
+        }
         self.end_encoder();
         // committed first, so the queue runs it before the list
         if let Some(pre) = self.pre.take() {
@@ -181,7 +181,40 @@ impl MetalCommandList {
         self.error.get_or_insert(error);
         self.pipeline = None;
         self.index = None;
-        self.binding_valid = false;
+    }
+
+    /// Fails for a command recorded where it can't be.
+    fn misplaced(&mut self, what: &str) {
+        self.fail(GpuError::InvalidUsage(UsageError::Recording(what.into())));
+    }
+
+    /// Whether a command that belongs in a render pass may record.
+    fn can_set(&mut self, outside: &str) -> bool {
+        if self.error.is_none() && self.encoder.is_none() {
+            self.misplaced(outside);
+        }
+        self.error.is_none()
+    }
+
+    /// The bound pipeline's topology, when a draw may record. A bound pipeline means a pass is
+    /// open and nothing failed: the end of a pass and `fail` both unbind it.
+    fn can_draw(&mut self) -> Option<MTLPrimitiveType> {
+        if let Some(p) = &self.pipeline {
+            return Some(p.primitive);
+        }
+        if self.can_set("draw outside a render pass") {
+            self.misplaced("draw without a pipeline set in its pass");
+        }
+        None
+    }
+
+    fn can_draw_indexed(&mut self) -> Option<MTLPrimitiveType> {
+        let primitive = self.can_draw()?;
+        if self.index.is_none() {
+            self.misplaced("indexed draw without an index buffer");
+            return None;
+        }
+        Some(primitive)
     }
 
     fn end_encoder(&mut self) {
@@ -194,16 +227,15 @@ impl MetalCommandList {
         self.pipeline = None;
     }
 
-    fn target(&self, handle: TargetHandle) -> Option<(Texture, zengpu_hal::Format)> {
-        let targets = self.inner.targets.lock().ok()?;
-        targets.get(handle).map(|t| (t.tex.clone(), t.format))
-    }
-
-    fn encoder(&self, what: &str) -> Option<&RenderCommandEncoder> {
-        if self.encoder.is_none() {
-            log::error!("[zengpu-metal] {what} outside a render pass; skipped");
-        }
-        self.encoder.as_ref()
+    /// The texture behind a target. `None` and the list failed if it is stale.
+    fn target(&mut self, handle: TargetHandle) -> Option<(Texture, zengpu_hal::Format)> {
+        let found = lock(&self.inner.targets).and_then(|targets| {
+            targets
+                .get(handle)
+                .map(|t| (t.tex.clone(), t.format))
+                .ok_or_else(|| stale(handle, &targets))
+        });
+        found.map_err(|error| self.fail(error)).ok()
     }
 
     /// Storage buffers of a draw, one slot each from `GRAPHICS_BUFFER_INDEX` for both stages.
@@ -277,7 +309,7 @@ impl MetalCommandList {
     }
 
     /// Arguments of a count driven draw, clamped to the count in a pass before this list. `None`
-    /// when the draw cannot run: no pipeline or pass, a stale buffer, or arguments out of range.
+    /// when there is nothing to draw, or the list failed: a stale buffer or arguments out of range.
     fn clamp(
         &mut self,
         what: &str,
@@ -285,11 +317,7 @@ impl MetalCommandList {
         count: BufferHandle,
         clamp: Clamp,
     ) -> Option<Buffer> {
-        if !self.binding_valid || clamp.max_draws == 0 {
-            return None;
-        }
-        if self.pipeline.is_none() || self.encoder.is_none() {
-            log::error!("[zengpu-metal] {what} without a pipeline in a pass; skipped");
+        if clamp.max_draws == 0 {
             return None;
         }
         let (args_slot, count_slot) = (args.index(), count.index());
@@ -311,7 +339,12 @@ impl MetalCommandList {
             }
         };
         self.used.extend([args_slot, count_slot]);
-        let pipeline = count::pipeline(&self.inner.count_clamp, &self.inner.device)?;
+        let Some(pipeline) = count::pipeline(&self.inner.count_clamp, &self.inner.device) else {
+            self.fail(GpuError::Backend(format!(
+                "metal: {what}: the count kernel did not build"
+            )));
+            return None;
+        };
         let inner = Arc::clone(&self.inner);
         let pre = self.pre.get_or_insert_with(|| inner.command_buffer());
         Some(clamp.encode(&inner.device, &pipeline, pre, &args, &count))
@@ -409,27 +442,47 @@ impl RenderCommands for MetalCommandList {
     }
 
     fn reset_queries(&mut self, pool: QueryPoolHandle, first: u32, count: u32) {
-        if let Ok(mut pools) = self.inner.query_pools.lock()
-            && let Some(p) = pools.get_mut(pool)
-        {
-            let end = first.saturating_add(count) as usize;
-            for writer in p.writers.iter_mut().take(end).skip(first as usize) {
-                *writer = None;
-            }
+        if self.encoder.is_some() {
+            self.misplaced("reset_queries inside a render pass");
+            return;
         }
+        let Ok(mut pools) = self.inner.query_pools.lock() else {
+            return;
+        };
+        let Some(p) = pools.get_mut(pool) else {
+            let error = stale(pool, &pools);
+            drop(pools);
+            self.fail(error);
+            return;
+        };
+        let size = p.writers.len();
+        let start = first as usize;
+        let Some(writers) = p.writers.get_mut(start..start + count as usize) else {
+            drop(pools);
+            self.misplaced(&format!(
+                "reset of {count} queries from {first} in a pool of {size}"
+            ));
+            return;
+        };
+        writers.fill_with(|| None);
     }
 
     fn begin_render_pass(&mut self, desc: &RenderPassDesc<'_>) {
-        self.end_encoder();
-        let Some(cmd) = self.cmd.as_ref() else { return };
+        if self.error.is_some() {
+            return;
+        }
+        if self.encoder.is_some() {
+            self.misplaced("begin_render_pass inside a render pass");
+            return;
+        }
         let rpd = RenderPassDescriptor::new();
         let mut extent = None;
         for (i, att) in desc.color.iter().enumerate() {
             let Some((tex, _)) = self.target(att.target) else {
-                log::error!("[zengpu-metal] stale color target; render pass skipped");
                 return;
             };
             let Some(ca) = rpd.color_attachments().object_at(i as u64) else {
+                self.misplaced("too many color attachments");
                 return;
             };
             ca.set_texture(Some(&tex));
@@ -443,11 +496,14 @@ impl RenderCommands for MetalCommandList {
                 ));
             }
             ca.set_store_action(store_action(att.store));
-            extent.get_or_insert((tex.width() as u32, tex.height() as u32));
+            let size = (tex.width() as u32, tex.height() as u32);
+            if *extent.get_or_insert(size) != size {
+                self.misplaced("render pass attachments differ in size");
+                return;
+            }
         }
         if let Some(depth) = desc.depth {
             let Some((tex, format)) = self.target(depth.target) else {
-                log::error!("[zengpu-metal] stale depth target; render pass skipped");
                 return;
             };
             if let Some(da) = rpd.depth_attachment() {
@@ -466,8 +522,13 @@ impl RenderCommands for MetalCommandList {
                 sa.set_clear_stencil(0);
                 sa.set_store_action(store_action(depth.store));
             }
-            extent.get_or_insert((tex.width() as u32, tex.height() as u32));
+            let size = (tex.width() as u32, tex.height() as u32);
+            if *extent.get_or_insert(size) != size {
+                self.misplaced("render pass attachments differ in size");
+                return;
+            }
         }
+        let Some(cmd) = self.cmd.as_ref() else { return };
         self.extent = extent.unwrap_or((0, 0));
 
         let resident = self
@@ -515,7 +576,7 @@ impl RenderCommands for MetalCommandList {
     }
 
     fn set_pipeline(&mut self, pipeline: PipelineHandle) {
-        if self.error.is_some() {
+        if !self.can_set("set_pipeline outside a render pass") {
             return;
         }
         let found = self
@@ -533,7 +594,7 @@ impl RenderCommands for MetalCommandList {
             ));
             return;
         };
-        let Some(enc) = self.encoder("set_pipeline") else {
+        let Some(enc) = &self.encoder else {
             return;
         };
         enc.set_render_pipeline_state(&p.state);
@@ -547,8 +608,11 @@ impl RenderCommands for MetalCommandList {
     }
 
     fn set_viewport_scissor(&mut self, vs: ViewportScissor) {
+        if !self.can_set("set_viewport_scissor outside a render pass") {
+            return;
+        }
         let full = self.full_scissor();
-        let Some(enc) = self.encoder("set_viewport_scissor") else {
+        let Some(enc) = &self.encoder else {
             return;
         };
         let v = vs.viewport;
@@ -596,8 +660,15 @@ impl RenderCommands for MetalCommandList {
         if self.error.is_some() {
             return;
         }
-        self.binding_valid = true;
-        let Some(enc) = self.encoder("bind") else {
+        if self.pipeline.is_none() {
+            self.misplaced("bind without a pipeline set in its pass");
+            return;
+        }
+        if (bindings.scalars.len() + bindings.buffers.len()) * 4 > PUSH_BYTES {
+            self.misplaced("bind past the 256 bytes of push constants");
+            return;
+        }
+        let Some(enc) = &self.encoder else {
             return;
         };
         if let Err(error) = self.bind_textures(enc, bindings.textures) {
@@ -635,10 +706,19 @@ impl RenderCommands for MetalCommandList {
     }
 
     fn set_vertex_buffer(&mut self, slot: u32, buffer: BufferHandle, offset: u64) {
+        if !self.can_set("set_vertex_buffer outside a render pass") {
+            return;
+        }
+        if slot >= MAX_VERTEX_BUFFERS {
+            self.misplaced(&format!(
+                "vertex buffer slot {slot}, there are {MAX_VERTEX_BUFFERS}"
+            ));
+            return;
+        }
         let Some(buf) = self.buffer("set_vertex_buffer", buffer) else {
             return;
         };
-        let Some(enc) = self.encoder("set_vertex_buffer") else {
+        let Some(enc) = &self.encoder else {
             return;
         };
         enc.set_vertex_buffer(u64::from(slot), Some(&buf), offset);
@@ -651,21 +731,17 @@ impl RenderCommands for MetalCommandList {
     }
 
     fn draw(&mut self, vertices: Range<u32>, instances: Range<u32>) {
-        if !self.binding_valid {
-            return;
-        }
-        let Some(p) = self.pipeline.clone() else {
-            log::error!("[zengpu-metal] draw without a pipeline; skipped");
+        let Some(primitive) = self.can_draw() else {
             return;
         };
-        let Some(enc) = self.encoder("draw") else {
+        let Some(enc) = &self.encoder else {
             return;
         };
         if vertices.is_empty() || instances.is_empty() {
             return;
         }
         enc.draw_primitives_instanced_base_instance(
-            p.primitive,
+            primitive,
             u64::from(vertices.start),
             u64::from(vertices.end - vertices.start),
             u64::from(instances.end - instances.start),
@@ -674,17 +750,13 @@ impl RenderCommands for MetalCommandList {
     }
 
     fn draw_indexed(&mut self, indices: Range<u32>, base_vertex: i32, instances: Range<u32>) {
-        if !self.binding_valid {
-            return;
-        }
-        let (Some(p), Some((index, start, format))) = (self.pipeline.clone(), self.index.clone())
-        else {
-            log::error!("[zengpu-metal] draw_indexed without a pipeline or index buffer; skipped");
+        let Some(primitive) = self.can_draw_indexed() else {
             return;
         };
-        let Some(enc) = self.encoder("draw_indexed") else {
+        let (Some(enc), Some((index, start, format))) = (&self.encoder, &self.index) else {
             return;
         };
+        let (start, format) = (*start, *format);
         if indices.is_empty() || instances.is_empty() {
             return;
         }
@@ -697,7 +769,7 @@ impl RenderCommands for MetalCommandList {
         let enc_ref: &metal::RenderCommandEncoderRef = enc;
         unsafe {
             let _: () = msg_send![enc_ref,
-                drawIndexedPrimitives: p.primitive
+                drawIndexedPrimitives: primitive
                 indexCount: index_count
                 indexType: index_type
                 indexBuffer: index.as_ref() as &metal::BufferRef
@@ -710,17 +782,13 @@ impl RenderCommands for MetalCommandList {
     }
 
     fn draw_indirect(&mut self, buffer: BufferHandle, offset: u64, draw_count: u32, stride: u32) {
-        if !self.binding_valid {
-            return;
-        }
-        let Some(p) = self.pipeline.clone() else {
-            log::error!("[zengpu-metal] draw_indirect without a pipeline; skipped");
+        let Some(primitive) = self.can_draw() else {
             return;
         };
         let Some(buf) = self.buffer("draw_indirect", buffer) else {
             return;
         };
-        let Some(enc) = self.encoder("draw_indirect") else {
+        let Some(enc) = &self.encoder else {
             return;
         };
         let stride = if stride == 0 {
@@ -729,7 +797,7 @@ impl RenderCommands for MetalCommandList {
             u64::from(stride)
         };
         for i in 0..u64::from(draw_count) {
-            enc.draw_primitives_indirect(p.primitive, &buf, offset + i * stride);
+            enc.draw_primitives_indirect(primitive, &buf, offset + i * stride);
         }
     }
 
@@ -740,20 +808,13 @@ impl RenderCommands for MetalCommandList {
         draw_count: u32,
         stride: u32,
     ) {
-        if !self.binding_valid {
-            return;
-        }
-        let (Some(p), Some((index, start, format))) = (self.pipeline.clone(), self.index.clone())
-        else {
-            log::error!(
-                "[zengpu-metal] draw_indexed_indirect without a pipeline or index buffer; skipped"
-            );
+        let Some(primitive) = self.can_draw_indexed() else {
             return;
         };
         let Some(buf) = self.buffer("draw_indexed_indirect", buffer) else {
             return;
         };
-        let Some(enc) = self.encoder("draw_indexed_indirect") else {
+        let (Some(enc), Some((index, start, format))) = (&self.encoder, &self.index) else {
             return;
         };
         let stride = if stride == 0 {
@@ -763,10 +824,10 @@ impl RenderCommands for MetalCommandList {
         };
         for i in 0..u64::from(draw_count) {
             enc.draw_indexed_primitives_indirect(
-                p.primitive,
-                index_type(format),
-                &index,
-                start,
+                primitive,
+                index_type(*format),
+                index,
+                *start,
                 &buf,
                 offset + i * stride,
             );
@@ -794,14 +855,17 @@ impl RenderCommands for MetalCommandList {
             count_offset,
             max_draws,
         };
+        let Some(primitive) = self.can_draw() else {
+            return;
+        };
         let Some(scratch) = self.clamp("draw_indirect_count", buffer, count_buffer, clamp) else {
             return;
         };
-        let (Some(p), Some(enc)) = (self.pipeline.clone(), self.encoder.as_ref()) else {
+        let Some(enc) = &self.encoder else {
             return;
         };
         for i in 0..u64::from(max_draws) {
-            enc.draw_primitives_indirect(p.primitive, &scratch, i * DRAW_INDIRECT_STRIDE);
+            enc.draw_primitives_indirect(primitive, &scratch, i * DRAW_INDIRECT_STRIDE);
         }
     }
 
@@ -826,25 +890,22 @@ impl RenderCommands for MetalCommandList {
             count_offset,
             max_draws,
         };
-        let Some((index, start, format)) = self.index.clone() else {
-            log::error!(
-                "[zengpu-metal] draw_indexed_indirect_count without an index buffer; skipped"
-            );
+        let Some(primitive) = self.can_draw_indexed() else {
             return;
         };
         let Some(scratch) = self.clamp("draw_indexed_indirect_count", buffer, count_buffer, clamp)
         else {
             return;
         };
-        let (Some(p), Some(enc)) = (self.pipeline.clone(), self.encoder.as_ref()) else {
+        let (Some(enc), Some((index, start, format))) = (&self.encoder, &self.index) else {
             return;
         };
         for i in 0..u64::from(max_draws) {
             enc.draw_indexed_primitives_indirect(
-                p.primitive,
-                index_type(format),
-                &index,
-                start,
+                primitive,
+                index_type(*format),
+                index,
+                *start,
                 &scratch,
                 i * DRAW_INDEXED_INDIRECT_STRIDE,
             );
@@ -852,8 +913,23 @@ impl RenderCommands for MetalCommandList {
     }
 
     fn end_render_pass(&mut self) {
+        if self.encoder.is_none() && self.error.is_none() {
+            self.misplaced("end_render_pass outside a render pass");
+        }
         self.end_encoder();
     }
+
+    fn dispatch(&mut self, _: PipelineHandle, _: Bindings<'_>, _: [u32; 3]) {
+        self.fail(no_compute());
+    }
+
+    fn dispatch_indirect(&mut self, _: PipelineHandle, _: Bindings<'_>, _: BufferHandle, _: u64) {
+        self.fail(no_compute());
+    }
+}
+
+fn no_compute() -> GpuError {
+    GpuError::Unsupported("metal: compute in a command list".into())
 }
 
 fn index_type(format: IndexFormat) -> MTLIndexType {

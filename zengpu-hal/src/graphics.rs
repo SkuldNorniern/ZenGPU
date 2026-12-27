@@ -96,7 +96,7 @@ pub trait GraphicsDevice: crate::GpuDevice {
     fn supports_non_solid_fill(&self) -> bool;
 
     /// Whether command lists record compute dispatches between render passes. Without it
-    /// [`RenderCommands::dispatch`] and [`RenderCommands::dispatch_indirect`] record nothing.
+    /// [`RenderCommands::dispatch`] and [`RenderCommands::dispatch_indirect`] fail the list.
     fn compute_in_command_lists(&self) -> bool {
         false
     }
@@ -139,8 +139,14 @@ pub trait Frame {
 }
 
 /// Command list. Methods append in order, and `&mut self` is the only synchronization needed.
-///
 /// Separate lists can record on any thread.
+///
+/// Nothing stays bound between passes: set the pipeline, viewport, buffers and bindings inside the
+/// pass that draws with them.
+///
+/// A command that can't be recorded fails the list: a draw without a pipeline, a pass left open, a
+/// destroyed handle, a feature the device lacks. The list keeps the first error, skips later binds,
+/// draws and dispatches, and its submit returns the error.
 pub trait RenderCommands {
     fn push_debug_group(&mut self, label: &str);
 
@@ -148,9 +154,11 @@ pub trait RenderCommands {
 
     fn insert_debug_label(&mut self, label: &str);
 
+    /// `index` past the pool fails the list.
     fn write_timestamp(&mut self, pool: QueryPoolHandle, index: u32);
 
-    /// Clears `count` queries from `first` so they can be written again. Outside a render pass.
+    /// Clears `count` queries from `first` so they can be written again. Outside a render pass,
+    /// and inside the pool.
     fn reset_queries(&mut self, pool: QueryPoolHandle, first: u32, count: u32);
 
     fn begin_render_pass(&mut self, desc: &RenderPassDesc<'_>);
@@ -162,8 +170,7 @@ pub trait RenderCommands {
     fn bind(&mut self, bindings: Bindings<'_>);
 
     /// [`Self::bind`] for handles. Each one is checked against this list's device, and again when
-    /// the list is submitted. A failure fails the list like any other bad command: later binds and
-    /// draws are skipped and the submit returns the error.
+    /// the list is submitted. A failure fails the list.
     ///
     /// The default binds the slots unchecked, for lists outside ZenGPU that can't check. ZenGPU's
     /// own lists check.
@@ -171,7 +178,7 @@ pub trait RenderCommands {
         self.bind(bindings.unchecked());
     }
 
-    /// Vertex data for `slot` starts `offset` bytes into `buffer`.
+    /// Vertex data for `slot`, 0 to 15, starts `offset` bytes into `buffer`.
     fn set_vertex_buffer(&mut self, slot: u32, buffer: BufferHandle, offset: u64);
 
     /// Indices start `offset` bytes into `buffer`, `format` wide each.
@@ -202,8 +209,8 @@ pub trait RenderCommands {
 
     /// [`Self::draw_indirect`] with the number of draws read on the gpu from the `u32` at
     /// `count_offset` in `count_buffer`, never more than `max_draws`. Needs
-    /// [`Features::DRAW_INDIRECT_COUNT`](crate::Features::DRAW_INDIRECT_COUNT), records nothing
-    /// without it.
+    /// [`Features::DRAW_INDIRECT_COUNT`](crate::Features::DRAW_INDIRECT_COUNT), fails the
+    /// list without it.
     fn draw_indirect_count(
         &mut self,
         buffer: BufferHandle,
@@ -229,8 +236,10 @@ pub trait RenderCommands {
     fn end_render_pass(&mut self);
 
     /// A compute dispatch between render passes, never inside one. Earlier commands' writes are
-    /// seen, later draws, dispatches and indirect reads see its writes. Records nothing where
-    /// the device has no `compute_in_command_lists`.
+    /// seen, later draws, dispatches and indirect reads see its writes. Fails the list where the
+    /// device has no `compute_in_command_lists`.
+    ///
+    /// The default records nothing, for lists outside ZenGPU. ZenGPU's own lists fail.
     fn dispatch(&mut self, _pipeline: PipelineHandle, _bindings: Bindings<'_>, _grid: [u32; 3]) {}
 
     /// As [`Self::dispatch`], with group counts as three `u32` at `offset` in `args`, a buffer

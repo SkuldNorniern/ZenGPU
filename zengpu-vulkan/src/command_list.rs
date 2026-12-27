@@ -11,11 +11,11 @@ use std::{
     sync::{Arc, Mutex, MutexGuard},
 };
 
-use ash::vk;
+use ash::{khr, vk};
 use zengpu_hal::{
     Bindings, BufferHandle, BufferUsage, CheckedBindings, ColorAttachment, DepthAttachment,
-    GpuError, IndexFormat, LoadOp, PipelineHandle, QueryPoolHandle, RenderCommands, RenderPassDesc,
-    Result, Scalar, SlotMap, TargetHandle, TextureHandle, TextureUsage, UsageError,
+    Features, GpuError, IndexFormat, LoadOp, PipelineHandle, QueryPoolHandle, RenderCommands,
+    RenderPassDesc, Result, Scalar, SlotMap, TargetHandle, TextureHandle, TextureUsage, UsageError,
     ViewportScissor, marker,
 };
 
@@ -255,7 +255,9 @@ impl TargetLocks<'_> {
 
 /// Maximum color attachments per render pass, so `begin_render_pass` can use a stack array.
 const MAX_COLOR_ATTACHMENTS: usize = 4;
-const MAX_VERTEX_BUFFERS: usize = 8;
+/// The push block's size limit, in four byte words.
+const PUSH_WORDS: usize = 64;
+const MAX_VERTEX_BUFFERS: usize = 16;
 
 /// Records draw commands into a pooled `vk::CommandBuffer` via `VK_KHR_dynamic_rendering`.
 ///
@@ -325,6 +327,10 @@ impl VulkanCommandList {
         bindings: &Bindings<'_>,
     ) -> Option<vk::PipelineLayout> {
         if self.error.is_some() {
+            return None;
+        }
+        if self.in_pass {
+            self.misplaced("dispatch inside a render pass");
             return None;
         }
         let pipelines = self.pipelines.lock().unwrap();
@@ -534,23 +540,59 @@ impl VulkanCommandList {
         self.current_index_buffer = None;
     }
 
-    /// Whether a draw may record: no earlier error and a render pass open.
+    /// Fails for a command recorded where it can't be.
+    fn misplaced(&mut self, what: &str) {
+        self.fail(GpuError::InvalidUsage(UsageError::Recording(what.into())));
+    }
+
+    /// Whether a command that belongs in a render pass may record.
+    fn can_set(&mut self, outside: &str) -> bool {
+        if self.error.is_none() && !self.in_pass {
+            self.misplaced(outside);
+        }
+        self.error.is_none()
+    }
+
+    /// Whether a draw may record. A bound pipeline means a pass is open and nothing failed: the
+    /// end of a pass and `fail` both unbind it.
     fn can_draw(&mut self) -> bool {
-        if self.error.is_some() {
+        if self.current_pipeline.is_some() {
+            return true;
+        }
+        if self.can_set("draw outside a render pass") {
+            self.misplaced("draw without a pipeline set in its pass");
+        }
+        false
+    }
+
+    fn can_draw_indexed(&mut self) -> bool {
+        if !self.can_draw() {
             return false;
         }
-        if !self.in_pass {
-            self.fail(GpuError::InvalidUsage(UsageError::BindingMismatch(
-                "draw outside a render pass".into(),
-            )));
-            return false;
+        if self.current_index_buffer.is_none() {
+            self.misplaced("indexed draw without an index buffer");
         }
-        true
+        self.current_index_buffer.is_some()
+    }
+
+    /// `None` and the list failed where the device lacks count driven draws.
+    fn indirect_count(&mut self) -> Option<khr::draw_indirect_count::Device> {
+        let loader = self.inner.draw_indirect_count.clone();
+        if loader.is_none() {
+            self.fail(GpuError::UnsupportedFeatures(Features::DRAW_INDIRECT_COUNT));
+        }
+        loader
     }
 
     /// The error a submit returns after running what was recorded before it. Handles from
     /// `bind_checked` must still be live then.
     pub(crate) fn take_error(&mut self) -> Option<GpuError> {
+        if self.in_pass {
+            self.end_render_pass();
+            if self.error.is_none() {
+                self.misplaced("render pass still open at submit");
+            }
+        }
         if self.error.is_none()
             && let Err(error) = self.recheck()
         {
@@ -1089,6 +1131,9 @@ impl RenderCommands for VulkanCommandList {
             ListRef::QueryPool(pool.index()),
         );
         if index >= query_pool.count {
+            let count = query_pool.count;
+            drop(query_pools);
+            self.misplaced(&format!("timestamp {index} in a pool of {count}"));
             return;
         }
         unsafe {
@@ -1102,6 +1147,10 @@ impl RenderCommands for VulkanCommandList {
     }
 
     fn reset_queries(&mut self, pool: QueryPoolHandle, first: u32, count: u32) {
+        if self.in_pass {
+            self.misplaced("reset_queries inside a render pass");
+            return;
+        }
         let query_pools = self.query_pools.lock().unwrap();
         let Some(query_pool) = query_pools.get(pool) else {
             drop(query_pools);
@@ -1117,6 +1166,11 @@ impl RenderCommands for VulkanCommandList {
             .checked_add(count)
             .filter(|end| *end <= query_pool.count)
         else {
+            let size = query_pool.count;
+            drop(query_pools);
+            self.misplaced(&format!(
+                "reset of {count} queries from {first} in a pool of {size}"
+            ));
             return;
         };
         if end == first {
@@ -1134,19 +1188,14 @@ impl RenderCommands for VulkanCommandList {
             return;
         }
         if self.in_pass {
-            self.fail(GpuError::InvalidUsage(UsageError::BindingMismatch(
-                "begin_render_pass inside a render pass".into(),
-            )));
+            self.misplaced("begin_render_pass inside a render pass");
             return;
         }
         if desc.color.len() > MAX_COLOR_ATTACHMENTS {
-            self.fail(GpuError::InvalidUsage(UsageError::BindingMismatch(
-                format!(
-                    "render pass has {} color attachments, at most {} are supported",
-                    desc.color.len(),
-                    MAX_COLOR_ATTACHMENTS
-                ),
-            )));
+            self.misplaced(&format!(
+                "render pass has {} color attachments, at most {MAX_COLOR_ATTACHMENTS} are supported",
+                desc.color.len(),
+            ));
             return;
         }
         // every attachment live and one size, before anything is recorded
@@ -1168,9 +1217,7 @@ impl RenderCommands for VulkanCommandList {
                 let size = (rt.extent.width, rt.extent.height);
                 if *extent.get_or_insert(size) != size {
                     drop(targets);
-                    self.fail(GpuError::InvalidUsage(UsageError::BindingMismatch(
-                        "render pass attachments differ in size".into(),
-                    )));
+                    self.misplaced("render pass attachments differ in size");
                     return;
                 }
             }
@@ -1262,7 +1309,9 @@ impl RenderCommands for VulkanCommandList {
     }
 
     fn set_pipeline(&mut self, pipeline: PipelineHandle) {
-        if self.error.is_some() || self.current_pipeline == Some(pipeline) {
+        if self.current_pipeline == Some(pipeline)
+            || !self.can_set("set_pipeline outside a render pass")
+        {
             return;
         }
         let pipelines = self.pipelines.lock().unwrap();
@@ -1315,6 +1364,9 @@ impl RenderCommands for VulkanCommandList {
     }
 
     fn set_viewport_scissor(&mut self, vs: ViewportScissor) {
+        if !self.can_set("set_viewport_scissor outside a render pass") {
+            return;
+        }
         let viewport = vk::Viewport {
             x: vs.viewport.x,
             y: vs.viewport.y,
@@ -1370,12 +1422,16 @@ impl RenderCommands for VulkanCommandList {
             return;
         }
         let Some(layout) = self.current_layout else {
-            self.fail(GpuError::Dispatch("bind before set_pipeline".into()));
+            self.misplaced("bind without a pipeline set in its pass");
             return;
         };
+        if bindings.scalars.len() + bindings.buffers.len() > PUSH_WORDS {
+            self.misplaced("bind past the 256 bytes of push constants");
+            return;
+        }
         self.use_bindings(&bindings);
 
-        let mut pc = [0u8; 256];
+        let mut pc = [0u8; PUSH_WORDS * 4];
         let mut len = 0usize;
         let mut push = |bytes: [u8; 4]| {
             if len + 4 <= pc.len() {
@@ -1414,7 +1470,13 @@ impl RenderCommands for VulkanCommandList {
     }
 
     fn set_vertex_buffer(&mut self, slot: u32, buffer: BufferHandle, offset: u64) {
-        if self.current_vertex_buffers.get(slot as usize) == Some(&Some((buffer, offset))) {
+        let Some(current) = self.current_vertex_buffers.get(slot as usize) else {
+            self.misplaced(&format!(
+                "vertex buffer slot {slot}, there are {MAX_VERTEX_BUFFERS}"
+            ));
+            return;
+        };
+        if *current == Some((buffer, offset)) {
             return;
         }
         let Some(vk_buf) = self.buffer(buffer) else {
@@ -1425,9 +1487,7 @@ impl RenderCommands for VulkanCommandList {
                 .device
                 .cmd_bind_vertex_buffers(self.cmd, slot, &[vk_buf], &[offset]);
         }
-        if let Some(current) = self.current_vertex_buffers.get_mut(slot as usize) {
-            *current = Some((buffer, offset));
-        }
+        self.current_vertex_buffers[slot as usize] = Some((buffer, offset));
     }
 
     fn set_index_buffer(&mut self, buffer: BufferHandle, offset: u64, format: IndexFormat) {
@@ -1465,7 +1525,7 @@ impl RenderCommands for VulkanCommandList {
     }
 
     fn draw_indexed(&mut self, indices: Range<u32>, base_vertex: i32, instances: Range<u32>) {
-        if !self.can_draw() || indices.is_empty() || instances.is_empty() {
+        if !self.can_draw_indexed() || indices.is_empty() || instances.is_empty() {
             return;
         }
         unsafe {
@@ -1516,7 +1576,7 @@ impl RenderCommands for VulkanCommandList {
         draw_count: u32,
         stride: u32,
     ) {
-        if !self.can_draw() {
+        if !self.can_draw_indexed() {
             return;
         }
         let Some(vk_buf) = self.buffer(buffer) else {
@@ -1558,7 +1618,7 @@ impl RenderCommands for VulkanCommandList {
         let (Some(draws), Some(counts)) = (self.buffer(buffer), self.buffer(count_buffer)) else {
             return;
         };
-        let Some(loader) = self.inner.draw_indirect_count.as_ref() else {
+        let Some(loader) = self.indirect_count() else {
             return;
         };
         let stride = if stride == 0 {
@@ -1588,13 +1648,13 @@ impl RenderCommands for VulkanCommandList {
         max_draws: u32,
         stride: u32,
     ) {
-        if !self.can_draw() {
+        if !self.can_draw_indexed() {
             return;
         }
         let (Some(draws), Some(counts)) = (self.buffer(buffer), self.buffer(count_buffer)) else {
             return;
         };
-        let Some(loader) = self.inner.draw_indirect_count.as_ref() else {
+        let Some(loader) = self.indirect_count() else {
             return;
         };
         let stride = if stride == 0 {
@@ -1688,13 +1748,14 @@ impl RenderCommands for VulkanCommandList {
         // a pass that never began (error, or none open) has nothing to end
         if !self.in_pass {
             if self.error.is_none() {
-                self.fail(GpuError::InvalidUsage(UsageError::BindingMismatch(
-                    "end_render_pass outside a render pass".into(),
-                )));
+                self.misplaced("end_render_pass outside a render pass");
             }
             return;
         }
         self.in_pass = false;
+        self.current_pipeline = None;
+        self.current_layout = None;
+        self.current_push_bytes = 0;
         unsafe {
             self.inner.dynamic_rendering.cmd_end_rendering(self.cmd);
         }
