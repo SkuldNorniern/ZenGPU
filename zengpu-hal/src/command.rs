@@ -13,6 +13,24 @@ pub enum Scalar {
     F32(f32),
 }
 
+impl From<u32> for Scalar {
+    fn from(value: u32) -> Self {
+        Self::U32(value)
+    }
+}
+
+impl From<i32> for Scalar {
+    fn from(value: i32) -> Self {
+        Self::I32(value)
+    }
+}
+
+impl From<f32> for Scalar {
+    fn from(value: f32) -> Self {
+        Self::F32(value)
+    }
+}
+
 /// Resources are referenced by slot index ([`crate::Handle::index`]), not by a per-pipeline
 /// descriptor slot. That keeps the compiler ABI stable as kernels gain arguments. A slot has no
 /// generation, so a destroyed resource can't be detected here. [`CheckedBindings`] is the
@@ -35,6 +53,17 @@ pub struct Bindings<'a> {
 ///
 /// [`Self::check`] validates against a device. [`RenderCommands::bind_checked`] validates against
 /// the command list's own device, and again at submit.
+///
+/// ```
+/// # use zengpu_hal::{BufferHandle, CheckedBindings, GpuDevice, PipelineHandle, Result};
+/// # fn example(
+/// #     device: &dyn GpuDevice, pipeline: PipelineHandle, x: BufferHandle, y: BufferHandle,
+/// # ) -> Result<()> {
+/// let bindings = CheckedBindings::new().buffer(x).buffer(y).scalar(1024u32).scalar(0.5f32);
+/// device.dispatch(pipeline, bindings.check(device)?, [16, 1, 1])?;
+/// # Ok(())
+/// # }
+/// ```
 ///
 /// [`RenderCommands::bind_checked`]: crate::RenderCommands::bind_checked
 #[derive(Debug, Clone, Default)]
@@ -74,8 +103,15 @@ impl CheckedBindings {
         self
     }
 
-    pub fn scalar(mut self, scalar: Scalar) -> Self {
-        self.scalars.push(scalar);
+    /// Next push constant, in the order the push struct declares them.
+    pub fn scalar(mut self, scalar: impl Into<Scalar>) -> Self {
+        self.scalars.push(scalar.into());
+        self
+    }
+
+    /// The next push constants at once, e.g. `to_scalars()` of a `ZslPushConst` struct.
+    pub fn push_constants(mut self, scalars: &[Scalar]) -> Self {
+        self.scalars.extend_from_slice(scalars);
         self
     }
 

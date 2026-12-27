@@ -9,9 +9,10 @@
 //! Backends outside ZenGPU may implement the traits here. Methods added later always come with a
 //! default, so such a backend keeps building.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 mod adapter;
+mod bytes;
 mod caps;
 mod codec;
 mod command;
@@ -29,6 +30,7 @@ mod types;
 mod video;
 
 pub use adapter::{AdapterInfo, DeviceType, GpuAdapter, GpuInstance};
+pub use bytes::{Pod, as_bytes, as_bytes_mut};
 pub use caps::{ComputeCaps, ElemType, MmaShape};
 pub use codec::{ImageCodec, ImageCodecCaps, ImageDecodeRequest, ImageEncodeRequest};
 pub use command::{
