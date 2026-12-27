@@ -11,6 +11,7 @@
 //! | `cuda`    | no      | CUDA Driver API backend (NVIDIA, compute only). |
 //! | `cpu`     | no      | CPU reference backend for conformance tests. |
 //! | `hip`     | no      | HIP/ROCm backend (AMD, compute only). |
+//! | `zsl-runtime` | no  | [`shader`]`::create_zsl_pipeline`, kernels compiled from ZSL text. |
 //!
 //! # Backends
 //!

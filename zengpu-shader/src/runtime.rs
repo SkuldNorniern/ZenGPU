@@ -2,42 +2,69 @@
 //! row counts) are written as ZSL text and lowered only for the backend that runs them.
 
 use zengpu_hal::{
-    BackendPreference, GpuDevice, GpuError, Result as HalResult, ShaderDesc, ShaderHandle,
+    BackendPreference, ComputePipelineDesc, GpuDevice, GpuError, PipelineHandle,
+    Result as HalResult, ShaderDesc, ShaderHandle,
 };
 use zengpu_zslc::backend::{cuda, hip, msl, spirv};
 use zengpu_zslc::frontend::diagnostic::Diagnostic;
 use zengpu_zslc::frontend::parser::parse_compute;
+use zengpu_zslc::ir::{EntryKind, Module};
 
 /// Lowers the compute kernel in `src` for `device` and creates the shader. Returns it with its
 /// entry point. Parse and lowering failures are [`GpuError::ShaderCompile`].
 pub fn create_zsl(device: &dyn GpuDevice, src: &str) -> HalResult<(ShaderHandle, String)> {
-    let module = parse_compute(src)
-        .map_err(|e| GpuError::ShaderCompile(format!("zsl parse: {} (at {:?})", e.msg, e.at)))?;
+    create(device, &parse(src)?)
+}
+
+/// The compute kernel in `src` as a pipeline ready to dispatch on `device`, with its own entry
+/// point and workgroup size. Destroy it with [`GpuDevice::destroy_pipeline`]; no shader is left
+/// behind.
+pub fn create_zsl_pipeline(device: &dyn GpuDevice, src: &str) -> HalResult<PipelineHandle> {
+    let module = parse(src)?;
+    let EntryKind::Compute { local_size, .. } = module.entry.kind else {
+        return Err(GpuError::ShaderCompile("zsl: not a compute kernel".into()));
+    };
+    let (shader, entry) = create(device, &module)?;
+    let pipeline = device.create_compute_pipeline(ComputePipelineDesc {
+        shader,
+        entry: &entry,
+        block: local_size,
+    });
+    device.destroy_shader(shader);
+    pipeline
+}
+
+fn parse(src: &str) -> HalResult<Module> {
+    parse_compute(src)
+        .map_err(|e| GpuError::ShaderCompile(format!("zsl parse: {} (at {:?})", e.msg, e.at)))
+}
+
+fn create(device: &dyn GpuDevice, module: &Module) -> HalResult<(ShaderHandle, String)> {
     let lowering = |d: Diagnostic| GpuError::ShaderCompile(format!("zsl lowering: {}", d.message));
     match device.backend() {
         BackendPreference::OpenGl => Err(GpuError::Unsupported(
             "OpenGL shader lowering is not implemented".into(),
         )),
         BackendPreference::Hip => {
-            let s = hip::lower_compute(&module).map_err(lowering)?;
+            let s = hip::lower_compute(module).map_err(lowering)?;
             Ok((device.create_shader(ShaderDesc::hip(&s.source))?, s.entry))
         }
         BackendPreference::Cuda => {
-            let s = cuda::lower_compute(&module).map_err(lowering)?;
+            let s = cuda::lower_compute(module).map_err(lowering)?;
             Ok((
                 device.create_shader(ShaderDesc::cuda_src(&s.source))?,
                 s.entry,
             ))
         }
         BackendPreference::Metal => {
-            let s = msl::lower_compute(&module).map_err(lowering)?;
+            let s = msl::lower_compute(module).map_err(lowering)?;
             Ok((
                 device.create_shader(ShaderDesc::msl(&s.source))?,
                 s.entry.to_string(),
             ))
         }
         _ => {
-            let words = spirv::lower_compute(&module).map_err(lowering)?;
+            let words = spirv::lower_compute(module).map_err(lowering)?;
             let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
             Ok((
                 device.create_shader(ShaderDesc::spirv(&bytes))?,

@@ -83,7 +83,7 @@ extern crate self as zengpu_shader;
 #[cfg(feature = "runtime")]
 mod runtime;
 #[cfg(feature = "runtime")]
-pub use runtime::create_zsl;
+pub use runtime::{create_zsl, create_zsl_pipeline};
 
 /// Buffer element kind in `ZslShader` reflection. Own copy: `zengpu-zsl` is a proc-macro crate and
 /// exports no types.

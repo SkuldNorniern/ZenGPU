@@ -536,6 +536,42 @@ mod tests {
         device.destroy_buffer(buf);
     }
 
+    /// The grid counts workgroups, so every element written means the kernel's own size was used.
+    #[cfg(all(feature = "vulkan", feature = "zsl-runtime"))]
+    #[test]
+    fn a_kernel_from_text_runs_with_its_own_workgroup_size() {
+        use crate::{Instance, shader::create_zsl_pipeline};
+        use zengpu_hal::{AdapterRequest, MemoryUsage};
+        const FILL: &str = "@workgroup_size(16)
+            kernel fill(out: device mut buffer<u32>, id: global_id) { out[id.x] = id.x + 1 }";
+        let instance = Instance::builder().vulkan().build();
+        let Some(adapter) = instance.request_adapter(AdapterRequest::default()) else {
+            return;
+        };
+        let device = adapter.open_default().unwrap();
+        let out = device
+            .create_buffer(BufferDesc {
+                size: 128,
+                usage: BufferUsage::STORAGE | BufferUsage::READBACK,
+                memory: MemoryUsage::Readback,
+            })
+            .unwrap();
+        let fill = create_zsl_pipeline(&device, FILL).unwrap();
+        let bindings = Bindings {
+            buffers: &[out.index()],
+            ..Default::default()
+        };
+        device.dispatch(fill, bindings, [2, 1, 1]).unwrap();
+        let want: Vec<u8> = (1..=32u32).flat_map(u32::to_ne_bytes).collect();
+        assert_eq!(device.read_buffer(out, 0, 128).unwrap(), want);
+        assert!(matches!(
+            create_zsl_pipeline(&device, &FILL.replace("id.x + 1", "missing")),
+            Err(GpuError::ShaderCompile(_))
+        ));
+        device.destroy_pipeline(fill);
+        device.destroy_buffer(out);
+    }
+
     #[test]
     fn public_devices_preserve_backend_capabilities_statistics_and_trimming() {
         let device = Device {
