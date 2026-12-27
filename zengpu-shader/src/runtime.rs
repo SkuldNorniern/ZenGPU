@@ -13,7 +13,7 @@ use zengpu_zslc::ir::{EntryKind, Module};
 /// Lowers the compute kernel in `src` for `device` and creates the shader. Returns it with its
 /// entry point. Parse and lowering failures are [`GpuError::ShaderCompile`].
 pub fn create_zsl(device: &dyn GpuDevice, src: &str) -> HalResult<(ShaderHandle, String)> {
-    create(device, &parse(src)?)
+    create(device, src, &parse(src)?)
 }
 
 /// The compute kernel in `src` as a pipeline ready to dispatch on `device`, with its own entry
@@ -24,7 +24,7 @@ pub fn create_zsl_pipeline(device: &dyn GpuDevice, src: &str) -> HalResult<Pipel
     let EntryKind::Compute { local_size, .. } = module.entry.kind else {
         return Err(GpuError::ShaderCompile("zsl: not a compute kernel".into()));
     };
-    let (shader, entry) = create(device, &module)?;
+    let (shader, entry) = create(device, src, &module)?;
     let pipeline = device.create_compute_pipeline(ComputePipelineDesc {
         shader,
         entry: &entry,
@@ -35,12 +35,23 @@ pub fn create_zsl_pipeline(device: &dyn GpuDevice, src: &str) -> HalResult<Pipel
 }
 
 fn parse(src: &str) -> HalResult<Module> {
-    parse_compute(src)
-        .map_err(|e| GpuError::ShaderCompile(format!("zsl parse: {} (at {:?})", e.msg, e.at)))
+    parse_compute(src).map_err(|e| failed(src, &e.msg, e.at))
 }
 
-fn create(device: &dyn GpuDevice, module: &Module) -> HalResult<(ShaderHandle, String)> {
-    let lowering = |d: Diagnostic| GpuError::ShaderCompile(format!("zsl lowering: {}", d.message));
+/// `msg` with the line and column of byte `at`, and that line of the source.
+fn failed(src: &str, msg: &str, at: Option<usize>) -> GpuError {
+    let place = at.and_then(|at| src.get(..at)).map(|before| {
+        let start = before.rfind('\n').map_or(0, |end| end + 1);
+        let line = src[start..].lines().next().unwrap_or_default();
+        let row = before.matches('\n').count() + 1;
+        let column = before[start..].chars().count() + 1;
+        format!(" at {row}:{column}\n{line}")
+    });
+    GpuError::ShaderCompile(format!("zsl: {msg}{}", place.unwrap_or_default()))
+}
+
+fn create(device: &dyn GpuDevice, src: &str, module: &Module) -> HalResult<(ShaderHandle, String)> {
+    let lowering = |d: Diagnostic| failed(src, &d.message, d.span);
     match device.backend() {
         BackendPreference::OpenGl => Err(GpuError::Unsupported(
             "OpenGL shader lowering is not implemented".into(),
@@ -95,5 +106,17 @@ mod tests {
         d.destroy_shader(shader);
         let bad = create_zsl(&d, &SCALE.replace("p.k", "p.missing"));
         assert!(matches!(bad, Err(GpuError::ShaderCompile(_))), "{bad:?}");
+    }
+
+    #[test]
+    fn a_parse_error_names_the_line_and_column() {
+        let bad = "@workgroup_size(64)\nkernel k(id global_id) {}";
+        let Err(GpuError::ShaderCompile(message)) = create_zsl(&CpuDevice::new(), bad) else {
+            panic!("parsed");
+        };
+        assert!(
+            message.ends_with(" at 2:13\nkernel k(id global_id) {}"),
+            "{message}"
+        );
     }
 }
