@@ -674,6 +674,8 @@ unsafe impl Sync for CudaShader {}
 struct CudaPipeline {
     func: sys::CUfunction,
     block: [u32; 3],
+    /// Dynamic shared memory bytes, from the source's marker.
+    shared: u32,
     /// Pointer parameter count in the kernel signature. Zero if unreadable.
     ptr_params: usize,
     /// Bit `i` is set when pointer parameter `i` may be written. See `writes_buffer`.
@@ -961,6 +963,8 @@ enum Launch {
         func: sys::CUfunction,
         grid: [u32; 3],
         block: [u32; 3],
+        /// Dynamic shared memory bytes, as the pipeline asks.
+        shared: u32,
         /// Each parameter takes an 8-byte slot. Scalars use the low 4 bytes.
         params: [[u8; 8]; MAX_PARAMS],
         n_params: usize,
@@ -1196,6 +1200,25 @@ fn launch_deps(plan: &[Launch]) -> Vec<Vec<usize>> {
 /// Pointer params of kernel `entry` in CUDA C++ `src`: whether each may be written (read-only only
 /// if `const` precedes `*`). None if unreliable: no such kernel, or templates, macros, arrays or
 /// function pointers in the list.
+/// Marker zslc writes in a kernel that takes its shared arrays from dynamic shared memory,
+/// followed by the entry name and the bytes.
+const DYNAMIC_SHARED_MARKER: &str = "zsl dynamic shared:";
+
+/// Dynamic shared memory bytes `entry` launches with, 0 without a marker.
+fn dynamic_shared(src: &str, entry: &str) -> u32 {
+    src.lines()
+        .filter_map(|line| {
+            line.trim_start()
+                .strip_prefix("// ")?
+                .strip_prefix(DYNAMIC_SHARED_MARKER)
+        })
+        .find_map(|rest| {
+            let mut words = rest.split_whitespace();
+            (words.next()? == entry).then(|| words.next()?.parse().ok())?
+        })
+        .unwrap_or(0)
+}
+
 fn kernel_pointer_writes(src: &str, entry: &str) -> Option<Vec<bool>> {
     const GLOBAL: &str = "__global__";
     let mut from = 0;
@@ -1312,6 +1335,7 @@ fn kernel_node_params(
     func: sys::CUfunction,
     grid: [u32; 3],
     block: [u32; 3],
+    shared: u32,
     args: *mut *mut c_void,
 ) -> sys::CUDA_KERNEL_NODE_PARAMS {
     sys::CUDA_KERNEL_NODE_PARAMS {
@@ -1322,7 +1346,7 @@ fn kernel_node_params(
         blockDimX: block[0],
         blockDimY: block[1],
         blockDimZ: block[2],
-        sharedMemBytes: 0,
+        sharedMemBytes: shared,
         kernelParams: args,
         extra: ptr::null_mut(),
     }
@@ -1546,6 +1570,7 @@ impl CudaShared {
                     func,
                     grid,
                     block,
+                    shared,
                     mut params,
                     n_params,
                     ..
@@ -1561,7 +1586,7 @@ impl CudaShared {
                             block[0],
                             block[1],
                             block[2],
-                            0,
+                            shared,
                             self.stream,
                             kernel_params.as_mut_ptr(),
                             ptr::null_mut(),
@@ -1623,13 +1648,14 @@ impl CudaShared {
                     func,
                     grid,
                     block,
+                    shared,
                     mut params,
                     n_params,
                     ..
                 } => {
                     let mut kernel_params = kernel_arg_ptrs(&mut params, n_params);
                     let node_params =
-                        kernel_node_params(func, grid, block, kernel_params.as_mut_ptr());
+                        kernel_node_params(func, grid, block, shared, kernel_params.as_mut_ptr());
                     // SAFETY: `deps` and `node_params` live across the call; values are copied into
                     cu(unsafe {
                         sys::cuGraphAddKernelNode(
@@ -1688,13 +1714,14 @@ impl CudaShared {
                     func,
                     grid,
                     block,
+                    shared,
                     mut params,
                     n_params,
                     ..
                 } => {
                     let mut kernel_params = kernel_arg_ptrs(&mut params, n_params);
                     let node_params =
-                        kernel_node_params(func, grid, block, kernel_params.as_mut_ptr());
+                        kernel_node_params(func, grid, block, shared, kernel_params.as_mut_ptr());
                     // SAFETY: `exec` and `node` belong to this graph and are live; values are
                     cu(unsafe { sys::cuGraphExecKernelNodeSetParams(*exec, *node, &node_params) })?;
                 }
@@ -2223,6 +2250,7 @@ impl CudaDevice {
             func: cp.func,
             grid: op.grid,
             block: cp.block,
+            shared: cp.shared,
             params,
             n_params,
             n_buffers,
@@ -2586,7 +2614,15 @@ impl GpuDevice for CudaDevice {
             cu(unsafe { sys::cuCtxGetDevice(&mut dev) })?;
             Ok((
                 device_attribute(dev, sys::CU_DEVICE_ATTRIBUTE_WARP_SIZE)?,
-                device_attribute(dev, sys::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK)?,
+                // Static arrays stop at 48 KiB; past that zslc uses dynamic shared memory.
+                device_attribute(
+                    dev,
+                    sys::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN,
+                )?
+                .max(device_attribute(
+                    dev,
+                    sys::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK,
+                )?),
                 device_attribute(dev, sys::CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK)?,
             ))
         });
@@ -2866,17 +2902,16 @@ impl GpuDevice for CudaDevice {
     }
 
     fn create_compute_pipeline(&self, desc: ComputePipelineDesc<'_>) -> Result<PipelineHandle> {
-        let (module, signature) = self
+        let (module, signature, shared) = self
             .shaders
             .lock()
             .map_err(|_| GpuError::DeviceLost)?
             .get(desc.shader)
             .map(|s| {
-                let signature = s
-                    .source
-                    .as_deref()
-                    .and_then(|src| kernel_pointer_writes(src, desc.entry));
-                (s.module, signature)
+                let src = s.source.as_deref();
+                let signature = src.and_then(|src| kernel_pointer_writes(src, desc.entry));
+                let shared = src.map_or(0, |src| dynamic_shared(src, desc.entry));
+                (s.module, signature, shared)
             })
             .ok_or_else(|| GpuError::Backend("cuda: invalid shader handle".into()))?;
 
@@ -2886,6 +2921,17 @@ impl GpuDevice for CudaDevice {
         let func = self.shared.with_current(|| {
             let mut f: sys::CUfunction = ptr::null_mut();
             cu(unsafe { sys::cuModuleGetFunction(&mut f, module, entry.as_ptr()) })?;
+            if shared > 0 {
+                let bytes = i32::try_from(shared).unwrap_or(i32::MAX);
+                // SAFETY: `f` is a live function of a loaded module; sets one attribute.
+                cu(unsafe {
+                    sys::cuFuncSetAttribute(
+                        f,
+                        sys::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                        bytes,
+                    )
+                })?;
+            }
             Ok(f)
         })?;
 
@@ -2909,6 +2955,7 @@ impl GpuDevice for CudaDevice {
             .insert(CudaPipeline {
                 func,
                 block,
+                shared,
                 ptr_params,
                 writes,
             });
@@ -3261,6 +3308,24 @@ mod tests {
                     out[0] = total
                     count[0] = 0
                 }
+            }
+        }
+    );
+
+    /// 64 KiB of shared memory, past the 48 KiB static limit: each group reverses its slice.
+    const BIG_SHARED_ZSL: ZslShader = zsl!(
+        @workgroup_size(256)
+        kernel big_shared(out: device mut buffer<u32>) {
+            shared tile: array<u32, 16384>
+            let lane = local_id().x
+            let base = group_id().x * 16384
+            for i in 0..64 {
+                tile[i * 256 + lane] = base + i * 256 + lane
+            }
+            barrier()
+            for i in 0..64 {
+                let j = i * 256 + lane
+                out[base + j] = tile[16383 - j]
             }
         }
     );
@@ -3888,6 +3953,50 @@ mod tests {
         for b in [parts, count, out] {
             device.destroy_buffer(b);
         }
+    }
+
+    #[test]
+    fn zsl_shared_past_48k_runs_through_cuda() {
+        let Some(device) = cuda_device() else { return };
+        let out = device
+            .create_buffer(BufferDesc {
+                size: 2 * 16384 * 4,
+                usage: zengpu_hal::BufferUsage::STORAGE | zengpu_hal::BufferUsage::READBACK,
+                memory: zengpu_hal::MemoryUsage::GpuOnly,
+            })
+            .expect("create buffer");
+        let (shader_desc, entry) = BIG_SHARED_ZSL
+            .for_backend(BackendPreference::Cuda)
+            .expect("zsl cuda source");
+        let shader = device.create_shader(shader_desc).expect("compile");
+        let pipeline = device
+            .create_compute_pipeline(ComputePipelineDesc {
+                shader,
+                entry,
+                block: [256, 1, 1],
+            })
+            .expect("create pipeline");
+        device
+            .dispatch(
+                pipeline,
+                Bindings {
+                    buffers: &[out.index()],
+                    scalars: &[],
+                    textures: &[],
+                    images: &[],
+                },
+                [2, 1, 1],
+            )
+            .expect("dispatch");
+        let bytes = device.read_buffer(out, 0, 2 * 16384 * 4).unwrap();
+        for (i, word) in bytes.as_chunks::<4>().0.iter().enumerate() {
+            let (g, j) = (i / 16384, i % 16384);
+            let want = (g * 16384 + 16383 - j) as u32;
+            assert_eq!(u32::from_le_bytes(*word), want, "at {i}");
+        }
+        device.destroy_pipeline(pipeline);
+        device.destroy_shader(shader);
+        device.destroy_buffer(out);
     }
 
     #[test]
@@ -5181,6 +5290,7 @@ void trig(
                 func: ptr::null_mut(),
                 grid: [1, 1, 1],
                 block: [1, 1, 1],
+                shared: 0,
                 params,
                 n_params: bufs.len(),
                 n_buffers: bufs.len(),

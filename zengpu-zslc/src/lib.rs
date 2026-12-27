@@ -3093,6 +3093,28 @@ int main() {{
     }
 
     #[test]
+    fn cuda_shared_past_48k_goes_dynamic() {
+        let big = TILED_GEMM.replacen("array<f32, 256>", "array<f32, 16384>", 1);
+        let shader = cuda::lower_compute(&parse_compute(&big).expect("parse")).expect("lower");
+        let marker = format!(
+            "// {} {} 66560\n",
+            cuda::compute::DYNAMIC_SHARED_MARKER,
+            shader.entry
+        );
+        assert!(shader.source.starts_with(&marker), "{}", shader.source);
+        assert!(shader.source.contains("extern __shared__"));
+        assert!(
+            !shader
+                .source
+                .contains("__shared__ __align__(16) float as_tile")
+        );
+
+        let small = cuda::lower_compute(&parse_compute(TILED_GEMM).expect("parse")).expect("lower");
+        assert!(!small.source.contains(cuda::compute::DYNAMIC_SHARED_MARKER));
+        assert!(!small.source.contains("extern __shared__"));
+    }
+
+    #[test]
     fn tiled_gemm_spirv_has_workgroup_memory_and_barrier() {
         let module = parse_compute(TILED_GEMM).expect("parse tiled GEMM");
         assert_eq!(module.entry.shared.len(), 2);

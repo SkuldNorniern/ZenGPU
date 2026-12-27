@@ -345,10 +345,36 @@ template <typename T, typename Op> __device__ __forceinline__ T zsl_wg_reduce(fl
 
     s.push_str(") {\n");
 
+    // Past the 48 KiB static limit the arrays are carved from dynamic shared memory; the
+    // marker tells the runtime how much to ask for.
+    let mut shared_bytes = Vec::new();
+    for shared in e.shared.iter().filter(|s| s.view_of.is_none()) {
+        let cty = shared_c_type(&module.types, shared.elem)?;
+        shared_bytes.push(u64::from(shared.len) * c_type_bytes(cty));
+    }
+    let reduce = if uses_workgroup_reduce {
+        4 * u64::from(block_size)
+    } else {
+        0
+    };
+    let dynamic = shared_bytes.iter().sum::<u64>() + reduce > STATIC_SHARED_LIMIT;
+    let dynamic_total: u64 = shared_bytes.iter().map(|b| b.next_multiple_of(16)).sum();
+    if dynamic {
+        s.push_str("    extern __shared__ __align__(16) unsigned char zsl_dynamic_shared[];\n");
+    }
+    let mut offset = 0u64;
     // 16-byte aligned for vector views and `ldmatrix` rows.
     for shared in &e.shared {
         let cty = shared_c_type(&module.types, shared.elem)?;
         match &shared.view_of {
+            None if dynamic => {
+                let _ = writeln!(
+                    s,
+                    "    {cty}* {} = reinterpret_cast<{cty}*>(zsl_dynamic_shared + {offset});",
+                    shared.name
+                );
+                offset += (u64::from(shared.len) * c_type_bytes(cty)).next_multiple_of(16);
+            }
             None => {
                 let _ = writeln!(
                     s,
@@ -428,7 +454,13 @@ template <typename T, typename Op> __device__ __forceinline__ T zsl_wg_reduce(fl
         s.insert_str(kernel_start, COPY_ASYNC_PRELUDE);
     }
 
-    let (source, entry) = name_kernel(s, &e.name);
+    let (mut source, entry) = name_kernel(s, &e.name);
+    if dynamic {
+        source.insert_str(
+            0,
+            &format!("// {DYNAMIC_SHARED_MARKER} {entry} {dynamic_total}\n"),
+        );
+    }
     Ok(CudaShader {
         source,
         entry,
@@ -469,6 +501,23 @@ fn expr_type_id(ctx: &Ctx<'_>, expr: &IrExpr) -> TypeId {
 }
 
 /// u8 loads zero-extend. Shared: f16 is `__half`, bf16 is `unsigned short` bits.
+/// Static `__shared__` bytes a CUDA block may declare.
+const STATIC_SHARED_LIMIT: u64 = 48 * 1024;
+
+/// Comment the source carries for a kernel on dynamic shared memory: the marker, the entry
+/// name and the bytes to launch with.
+pub const DYNAMIC_SHARED_MARKER: &str = "zsl dynamic shared:";
+
+fn c_type_bytes(cty: &str) -> u64 {
+    match cty {
+        "uint4" => 16,
+        "uint2" | "double" | "unsigned long long" => 8,
+        "float" | "int" | "unsigned int" => 4,
+        "__half" | "unsigned short" => 2,
+        _ => 1,
+    }
+}
+
 fn shared_c_type(types: &TypeArena, elem: TypeId) -> Result<&'static str, Diagnostic> {
     if let Some(lanes) = u32_vec_lanes(types, elem) {
         return Ok(if lanes == 2 { "uint2" } else { "uint4" });
