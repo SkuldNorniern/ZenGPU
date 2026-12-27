@@ -443,7 +443,7 @@ impl<'a> Parser<'a> {
             return Ok(vec![self.parse_let(ctx)?]);
         }
         if self.eat_kw("if") {
-            return Ok(vec![self.parse_if(ctx)?]);
+            return self.parse_if(ctx);
         }
         if self.eat_kw("for") {
             return Ok(vec![self.parse_for(ctx)?]);
@@ -971,7 +971,9 @@ impl<'a> Parser<'a> {
         }))
     }
 
-    pub(super) fn parse_if(&mut self, ctx: &mut Ctx) -> Result<IrStmt, ParseError> {
+    /// Only the taken branch where literals decide the condition. Its locals have names of their
+    /// own by now, so it needs no scope.
+    pub(super) fn parse_if(&mut self, ctx: &mut Ctx) -> Result<Vec<IrStmt>, ParseError> {
         let cond = self.parse_expr(ctx)?;
         let then = self.parse_block(ctx)?;
         let else_ = if self.eat_kw("else") {
@@ -979,7 +981,11 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        Ok(IrStmt::If { cond, then, else_ })
+        Ok(match decided(&cond) {
+            Some(true) => then,
+            Some(false) => else_.unwrap_or_default(),
+            None => vec![IrStmt::If { cond, then, else_ }],
+        })
     }
 
     pub(super) fn parse_for(&mut self, ctx: &mut Ctx) -> Result<IrStmt, ParseError> {
@@ -999,5 +1005,29 @@ impl<'a> Parser<'a> {
         let body = self.parse_block(ctx)?;
         ctx.renames = outer;
         Ok(IrStmt::For { var, lo, hi, body })
+    }
+}
+
+/// What `cond` comes to when `u32` literals alone decide it.
+fn decided(cond: &IrExpr) -> Option<bool> {
+    let IrExpr::Binary { op, lhs, rhs } = cond else {
+        return None;
+    };
+    match op {
+        IrBinOp::And => return Some(decided(lhs)? && decided(rhs)?),
+        IrBinOp::Or => return Some(decided(lhs)? || decided(rhs)?),
+        _ => {}
+    }
+    let (IrExpr::LitU32(a), IrExpr::LitU32(b)) = (&**lhs, &**rhs) else {
+        return None;
+    };
+    match op {
+        IrBinOp::Eq => Some(a == b),
+        IrBinOp::Ne => Some(a != b),
+        IrBinOp::Lt => Some(a < b),
+        IrBinOp::Le => Some(a <= b),
+        IrBinOp::Gt => Some(a > b),
+        IrBinOp::Ge => Some(a >= b),
+        _ => None,
     }
 }

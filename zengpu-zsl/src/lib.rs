@@ -320,7 +320,7 @@ fn lower_all(shader: &Shader) -> Lowered {
 }
 
 fn compile_zsl_all(src: &str) -> Result<TokenStream, String> {
-    use frontend::parser::parse_zsl;
+    use frontend::{lex::lex, params, parser::parse_zsl};
     let shader = parse_zsl(src).map_err(|e| format!("ZSL parse error: {}", e.msg))?;
 
     let reflection: ModuleReflection = match &shader {
@@ -382,7 +382,12 @@ fn compile_zsl_all(src: &str) -> Result<TokenStream, String> {
         },
         Shader::Graphics(_) => [0; 3],
     };
-    s.push_str(&format!(", block: {block:?}"));
+    s.push_str(&format!(", block: {block:?}, params: "));
+    let toks = lex(src).map_err(|e| format!("ZSL parse error: {}", e.msg))?;
+    match &shader {
+        Shader::Compute(_) if params::declared(&toks) => push_str_lit(&mut s, src),
+        _ => s.push_str("\"\""),
+    }
     s.push_str(", reflection: ");
     s.push_str(&reflection_to_slice_str(&reflection, types));
     s.push_str(" }");

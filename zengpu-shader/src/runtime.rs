@@ -1,30 +1,140 @@
 //! ZSL compiled at runtime. Kernels whose shape comes from the device (tile sizes, element types,
-//! row counts) are written as ZSL text and lowered only for the backend that runs them.
+//! row counts) are `zsl!` kernels with parameters, or ZSL text where the structure itself changes.
+//! Either is lowered only for the backend that runs it.
 
 use zengpu_hal::{
-    BackendPreference, ComputePipelineDesc, GpuDevice, GpuError, PipelineHandle,
+    BackendPreference, ComputePipelineDesc, DType, GpuDevice, GpuError, PipelineHandle,
     Result as HalResult, ShaderDesc, ShaderHandle,
 };
 use zengpu_zslc::backend::{cuda, hip, msl, spirv};
 use zengpu_zslc::frontend::diagnostic::Diagnostic;
-use zengpu_zslc::frontend::parser::parse_compute;
+use zengpu_zslc::frontend::params::Value;
+use zengpu_zslc::frontend::parser::parse_compute_with;
 use zengpu_zslc::ir::{EntryKind, Module};
+
+use crate::ZslShader;
+
+/// A value for a kernel's `const` or `type` parameter.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub enum ZslValue {
+    U32(u32),
+    F32(f32),
+    Type(DType),
+}
+
+impl From<u32> for ZslValue {
+    fn from(value: u32) -> Self {
+        ZslValue::U32(value)
+    }
+}
+
+impl From<f32> for ZslValue {
+    fn from(value: f32) -> Self {
+        ZslValue::F32(value)
+    }
+}
+
+impl From<DType> for ZslValue {
+    fn from(value: DType) -> Self {
+        ZslValue::Type(value)
+    }
+}
+
+/// A `zsl!` kernel with parameters changed, from [`ZslShader::with`]. Nothing compiles until
+/// [`Self::create`] or [`Self::compute_pipeline`], and each call compiles again: keep the
+/// pipeline.
+#[derive(Debug, Clone)]
+pub struct ZslVariant<'a> {
+    source: &'static str,
+    values: Vec<(&'a str, ZslValue)>,
+}
+
+impl ZslShader {
+    /// The kernel with its `const` or `type` parameter `name` set to `value`. A wrong name or kind
+    /// is an error when the variant compiles.
+    pub fn with<'a>(&self, name: &'a str, value: impl Into<ZslValue>) -> ZslVariant<'a> {
+        ZslVariant {
+            source: self.params,
+            values: vec![(name, value.into())],
+        }
+    }
+}
+
+impl<'a> ZslVariant<'a> {
+    /// The last value set for a name counts.
+    pub fn with(mut self, name: &'a str, value: impl Into<ZslValue>) -> Self {
+        self.values.push((name, value.into()));
+        self
+    }
+
+    /// The shader and its entry point, as [`create_zsl`].
+    pub fn create(&self, device: &dyn GpuDevice) -> HalResult<(ShaderHandle, String)> {
+        create(device, self.source, &self.parse()?)
+    }
+
+    /// The kernel as a pipeline ready to dispatch on `device`, as [`create_zsl_pipeline`].
+    pub fn compute_pipeline(&self, device: &dyn GpuDevice) -> HalResult<PipelineHandle> {
+        pipeline(device, self.source, &self.parse()?)
+    }
+
+    fn parse(&self) -> HalResult<Module> {
+        if self.source.is_empty() {
+            return Err(GpuError::ShaderCompile(
+                "zsl: not a kernel with `const` or `type` parameters".into(),
+            ));
+        }
+        let values = self
+            .values
+            .iter()
+            .map(|&(name, value)| Ok((name, lower(value)?)))
+            .collect::<HalResult<Vec<_>>>()?;
+        parse(self.source, &values)
+    }
+}
+
+fn lower(value: ZslValue) -> HalResult<Value> {
+    let name = match value {
+        ZslValue::U32(v) => return Ok(Value::U32(v)),
+        ZslValue::F32(v) => return Ok(Value::F32(v)),
+        ZslValue::Type(dtype) => match dtype {
+            DType::F32 => "f32",
+            DType::F16 => "f16",
+            DType::Bf16 => "bf16",
+            DType::F64 => "f64",
+            DType::I8 => "i8",
+            DType::I32 => "i32",
+            DType::U8 => "u8",
+            DType::U32 => "u32",
+            DType::U64 => "u64",
+            DType::I16 | DType::I64 | DType::U16 | DType::Bool => {
+                return Err(GpuError::ShaderCompile(format!(
+                    "zsl: no type for {dtype:?}"
+                )));
+            }
+        },
+    };
+    Ok(Value::Type(name.into()))
+}
 
 /// Lowers the compute kernel in `src` for `device` and creates the shader. Returns it with its
 /// entry point. Parse and lowering failures are [`GpuError::ShaderCompile`].
 pub fn create_zsl(device: &dyn GpuDevice, src: &str) -> HalResult<(ShaderHandle, String)> {
-    create(device, src, &parse(src)?)
+    create(device, src, &parse(src, &[])?)
 }
 
 /// The compute kernel in `src` as a pipeline ready to dispatch on `device`, with its own entry
 /// point and workgroup size. Destroy it with [`GpuDevice::destroy_pipeline`]; no shader is left
 /// behind.
 pub fn create_zsl_pipeline(device: &dyn GpuDevice, src: &str) -> HalResult<PipelineHandle> {
-    let module = parse(src)?;
+    pipeline(device, src, &parse(src, &[])?)
+}
+
+fn pipeline(device: &dyn GpuDevice, src: &str, module: &Module) -> HalResult<PipelineHandle> {
     let EntryKind::Compute { local_size, .. } = module.entry.kind else {
         return Err(GpuError::ShaderCompile("zsl: not a compute kernel".into()));
     };
-    let (shader, entry) = create(device, src, &module)?;
+    let (shader, entry) = create(device, src, module)?;
     let pipeline = device.create_compute_pipeline(ComputePipelineDesc {
         shader,
         entry: &entry,
@@ -34,8 +144,8 @@ pub fn create_zsl_pipeline(device: &dyn GpuDevice, src: &str) -> HalResult<Pipel
     pipeline
 }
 
-fn parse(src: &str) -> HalResult<Module> {
-    parse_compute(src).map_err(|e| failed(src, &e.msg, e.at))
+fn parse(src: &str, set: &[(&str, Value)]) -> HalResult<Module> {
+    parse_compute_with(src, set).map_err(|e| failed(src, &e.msg, e.at))
 }
 
 /// `msg` with the line and column of byte `at`, and that line of the source.

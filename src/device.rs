@@ -572,6 +572,74 @@ mod tests {
         device.destroy_buffer(out);
     }
 
+    /// Both the workgroup size and what is written come from the parameters.
+    #[cfg(all(feature = "vulkan", feature = "zsl-runtime"))]
+    #[test]
+    fn a_kernel_runs_with_changed_parameters() {
+        use crate::{
+            Instance,
+            shader::{ZslShader, zsl},
+        };
+        use zengpu_hal::{AdapterRequest, DType, MemoryUsage};
+        const FILL: ZslShader = zsl!(
+            const ROWS: u32 = 4
+            const CELLS: u32 = ROWS * 2
+            const BASE: f32 = 1.0
+            type T = f32
+            @workgroup_size(CELLS)
+            kernel fill(out: device mut buffer<T>, id: global_id) {
+                out[id.x] = T(BASE + f32(id.x))
+            }
+        );
+        let instance = Instance::builder().vulkan().build();
+        let Some(adapter) = instance.request_adapter(AdapterRequest::default()) else {
+            return;
+        };
+        let device = adapter.open_default().unwrap();
+        let run = |pipeline: PipelineHandle| {
+            let out = device
+                .create_buffer(BufferDesc {
+                    size: 64,
+                    usage: BufferUsage::STORAGE | BufferUsage::READBACK | BufferUsage::TRANSFER_DST,
+                    memory: MemoryUsage::Readback,
+                })
+                .unwrap();
+            device.write_buffer(out, 0, &[0; 64]).unwrap();
+            let bindings = Bindings {
+                buffers: &[out.index()],
+                ..Default::default()
+            };
+            device.dispatch(pipeline, bindings, [1, 1, 1]).unwrap();
+            let bytes = device.read_buffer(out, 0, 64).unwrap();
+            device.destroy_pipeline(pipeline);
+            device.destroy_buffer(out);
+            bytes
+        };
+        let padded = |mut bytes: Vec<u8>| {
+            bytes.resize(64, 0);
+            bytes
+        };
+        let floats = (0..8)
+            .flat_map(|i| (1.0 + i as f32).to_ne_bytes())
+            .collect();
+        assert_eq!(run(FILL.compute_pipeline(&device).unwrap()), padded(floats));
+        let variant = FILL
+            .with("ROWS", 6)
+            .with("BASE", -2.0)
+            .with("T", DType::I32);
+        let ints = (0..12).flat_map(|i: i32| (i - 2).to_ne_bytes()).collect();
+        assert_eq!(
+            run(variant.compute_pipeline(&device).unwrap()),
+            padded(ints)
+        );
+        for wrong in [FILL.with("COLS", 1), FILL.with("ROWS", 1.0)] {
+            assert!(matches!(
+                wrong.compute_pipeline(&device),
+                Err(GpuError::ShaderCompile(_))
+            ));
+        }
+    }
+
     #[test]
     fn public_devices_preserve_backend_capabilities_statistics_and_trimming() {
         let device = Device {

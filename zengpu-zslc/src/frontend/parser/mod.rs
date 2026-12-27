@@ -7,7 +7,8 @@
 //!
 //! Grammar (compute slice):
 //! ```text
-//! module    := ("module" dotted)? push* attr* "kernel" Ident "(" params ")" block
+//! module    := ("module" dotted)? param* push* attr* "kernel" Ident "(" params ")" block
+//! param     := see [`crate::frontend::params`]
 //! push      := "push" Ident "{" (Ident ":" scalar)* "}"
 //! attr      := "@" "workgroup_size" "(" Int ("," Int)* ")"
 //! param     := Ident ":" ("device" "mut"? "buffer" "<" scalar ">" | "global_id" | Ident)
@@ -63,6 +64,7 @@ use std::collections::{HashMap, HashSet};
 use std::mem;
 
 use crate::frontend::lex::{Tok, Token, lex};
+use crate::frontend::params;
 use crate::ir::arena::TypeArena;
 use crate::ir::node::{AtomicOp, BuiltinFn, FragSrc, IrBinOp, IrExpr, IrStmt, TexelOp};
 
@@ -87,10 +89,16 @@ pub enum Shader {
 }
 
 pub fn parse_zsl(src: &str) -> Result<Shader, ParseError> {
+    parse_zsl_with(src, &[])
+}
+
+/// [`parse_zsl`] with values for the parameters the source declares.
+pub fn parse_zsl_with(src: &str, set: &[(&str, params::Value)]) -> Result<Shader, ParseError> {
     let toks = lex(src).map_err(|e| ParseError {
         msg: e.msg,
         at: Some(e.at),
     })?;
+    let toks = params::resolve(toks, set)?;
     let mut p = Parser::new(&toks);
     p.parse_shader()
 }
@@ -98,7 +106,12 @@ pub fn parse_zsl(src: &str) -> Result<Shader, ParseError> {
 /// Test helper. The macro shell dispatches via [`parse_zsl`].
 #[allow(dead_code)]
 pub fn parse_compute(src: &str) -> Result<Module, ParseError> {
-    match parse_zsl(src)? {
+    parse_compute_with(src, &[])
+}
+
+/// [`parse_compute`] with values for the parameters the source declares.
+pub fn parse_compute_with(src: &str, set: &[(&str, params::Value)]) -> Result<Module, ParseError> {
+    match parse_zsl_with(src, set)? {
         Shader::Compute(m) => Ok(m),
         Shader::Graphics(_) => Err(ParseError {
             msg: "expected a compute `kernel`, found a graphics entry".into(),
@@ -198,6 +211,28 @@ mod tests {
     use super::*;
     use crate::backend::spirv::lower_compute;
     use crate::backend::{cuda, hip, msl};
+
+    #[test]
+    fn an_if_on_constants_leaves_only_its_branch() {
+        let lowered = |body: &str| {
+            let src = format!(
+                "const N: u32 = 4 @workgroup_size(N) kernel k(x: device mut buffer<f32>, id: global_id) {{ {body} }}"
+            );
+            hip::lower_compute(&parse_compute(&src).unwrap())
+                .unwrap()
+                .source
+        };
+        let taken = "x[0] = 1.0";
+        assert_eq!(
+            lowered("if N == 4 && N < 5 { x[0] = 1.0 } else { x[1] = 2.0 }"),
+            lowered(taken)
+        );
+        assert_eq!(
+            lowered("if N > 4 { x[1] = 2.0 } x[0] = 1.0"),
+            lowered(taken)
+        );
+        assert!(parse_compute("kernel k() { if 1 == 2 { missing = 1 } }").is_err());
+    }
 
     #[test]
     fn backends_attribute_is_recorded_and_validated() {

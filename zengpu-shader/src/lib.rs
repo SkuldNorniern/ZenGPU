@@ -34,6 +34,24 @@
 //! output. There are no structs, modules or recursion. Clip space is Vulkan's, +y down, on every
 //! backend.
 //!
+//! ## Kernel parameters
+//!
+//! `const` and `type` lines ahead of everything else give a kernel values to vary:
+//!
+//! ```text
+//! const TILE: u32 = 64
+//! const CELLS: u32 = TILE * TILE
+//! type T = f32
+//! @workgroup_size(TILE)
+//! kernel fill(out: device mut buffer<T>, id: global_id) { ... }
+//! ```
+//!
+//! They are literals and type names by the time the kernel compiles, so they also work in attributes
+//! and array lengths. An `if` they decide keeps only its branch, though both must type check, so a
+//! switch costs nothing on the gpu. A constant is `u32` or `f32`. The build checks the
+//! defaults. With the `runtime` feature, `FILL.with("TILE", 128).with("T", DType::Bf16)` builds the
+//! kernel with other values, and constants made from them follow.
+//!
 //! ## Views and aliasing
 //!
 //! `view v: array<u32x4> = s` in a kernel reads the shared array `s` as `u32`, `u32x2` or `u32x4`
@@ -83,7 +101,7 @@ extern crate self as zengpu_shader;
 #[cfg(feature = "runtime")]
 mod runtime;
 #[cfg(feature = "runtime")]
-pub use runtime::{create_zsl, create_zsl_pipeline};
+pub use runtime::{ZslValue, ZslVariant, create_zsl, create_zsl_pipeline};
 
 /// Buffer element kind in `ZslShader` reflection. Own copy: `zengpu-zsl` is a proc-macro crate and
 /// exports no types.
@@ -155,6 +173,9 @@ pub struct ZslShader {
     pub cuda_entry: &'static str,
     /// `@workgroup_size` of a kernel, zeros for graphics.
     pub block: [u32; 3],
+    /// Source of a kernel that declares `const` or `type` parameters, else empty.
+    #[doc(hidden)]
+    pub params: &'static str,
     /// Push-constant layout and binding metadata. Compute: buffer params, then scalars. Graphics:
     /// scalars, then buffer params.
     pub reflection: &'static [ParamLayout],

@@ -4,4 +4,5 @@
 
 pub mod diagnostic;
 pub mod lex;
+pub mod params;
 pub mod parser;
