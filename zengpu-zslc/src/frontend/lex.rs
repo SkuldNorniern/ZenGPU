@@ -10,6 +10,7 @@ pub struct Span {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum Tok {
     Ident(String),
     Int(u64),

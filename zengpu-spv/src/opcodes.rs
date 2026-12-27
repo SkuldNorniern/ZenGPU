@@ -3,6 +3,7 @@
 
 /// How trailing operands split into id refs and literals. Shared by the disassembler and validator.
 #[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
 pub enum Trailing {
     /// No trailing operands carry ids (all literals or none).
     Literals,

@@ -30,6 +30,7 @@ pub struct Param {
 }
 
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum ParamKind {
     /// `elem` is interned in `Module::types`. SPIR-V only handles `f32` elements. Writability is
     /// checked in `ir::build`.
@@ -46,6 +47,7 @@ pub enum ParamKind {
 }
 
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum EntryKind {
     Compute {
         local_size: [u32; 3],
@@ -99,6 +101,7 @@ pub struct SharedDecl {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Backend {
     Spirv,
     Hip,
@@ -150,6 +153,7 @@ pub enum GfxSlot {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum GfxBuiltin {
     /// Vertex-only `u32` value.
     VertexIndex,

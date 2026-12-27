@@ -29,6 +29,7 @@ impl Display for Issue {
 }
 
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub enum ValidateError {
     Decode(DecodeError),
     Structural(Vec<Issue>),

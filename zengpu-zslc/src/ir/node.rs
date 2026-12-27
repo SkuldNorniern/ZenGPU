@@ -4,6 +4,7 @@
 use crate::ir::types::TypeId;
 
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum IrExpr {
     /// Typed as `u32`.
     LitU32(u32),
@@ -98,6 +99,7 @@ pub enum IrExpr {
 }
 
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum IrStmt {
     /// `name` is pre-declared in `Entry::locals`.
     Let {
@@ -185,6 +187,7 @@ pub enum IrStmt {
 
 /// Operations of [`IrStmt::Atomic`]. Add is also valid on f32 buffers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum AtomicOp {
     Add,
     Min,
@@ -204,6 +207,7 @@ pub enum FragSrc {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum TexelOp {
     /// Unfiltered read at mip 0 with `u32` coords. Works on `texture` and `image`.
     Load,
@@ -215,6 +219,7 @@ pub enum TexelOp {
 
 /// Maps to GLSL.std.450 and the Metal stdlib.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum BuiltinFn {
     U32,
     /// Zero-extends `u32`, sign-extends `i32`, and is the identity on `u64`.
@@ -905,6 +910,7 @@ fn expr_uses_subgroup_collectives(expr: &IrExpr) -> (bool, bool, bool, bool, boo
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum IrBinOp {
     Add,
     Sub,

@@ -17,6 +17,7 @@ pub struct LayoutInfo {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum LayoutKind {
     /// A `device buffer<elem>` param. The member is a `u32` slot index, and
     /// `elem` is informational.

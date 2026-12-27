@@ -5,6 +5,7 @@ use std::error::Error;
 use std::fmt::{Display, Formatter, Result as FmtResult};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum DiagnosticCode {
     /// Invalid construct (bad argument count, operand shape), not merely unsupported by
     /// one backend.

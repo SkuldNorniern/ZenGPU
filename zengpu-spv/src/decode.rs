@@ -50,6 +50,7 @@ pub struct Module {
 }
 
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub enum DecodeError {
     TooShort,
     BadMagic(u32),

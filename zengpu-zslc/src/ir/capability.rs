@@ -5,6 +5,7 @@
 /// A capability a program needs, independent of backend or Cargo feature.
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[non_exhaustive]
 pub enum Capability {
     Int8,
     Int16,

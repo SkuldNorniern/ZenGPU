@@ -29,6 +29,7 @@ pub enum Signedness {
 
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum FloatFormat {
     F16,
     Bf16,
@@ -41,6 +42,7 @@ pub enum FloatFormat {
 /// ZSL address space. It is explicit only where it changes behavior.
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum AddressSpace {
     Private,
     Workgroup,
@@ -76,6 +78,7 @@ pub enum ArrayLen {
 
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum TextureDim {
     D1,
     D2,
@@ -85,6 +88,7 @@ pub enum TextureDim {
 
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum TextureClass {
     Sampled,
     Storage { access: Access },
@@ -93,6 +97,7 @@ pub enum TextureClass {
 
 /// Which operand of `mma` a fragment is: `a` (MxK), `b` (KxN), or the accumulator `acc` (MxN).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum FragUse {
     A,
     B,
@@ -101,6 +106,7 @@ pub enum FragUse {
 
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum SamplerKind {
     Filtering,
     NonFiltering,
@@ -111,6 +117,7 @@ pub enum SamplerKind {
 /// [`crate::ir::arena::TypeArena`].
 #[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Type {
     Void,
     Bool,

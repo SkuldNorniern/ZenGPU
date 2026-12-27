@@ -87,6 +87,7 @@ pub use runtime::create_zsl;
 /// Buffer element kind in `ZslShader` reflection. Own copy: `zengpu-zsl` is a proc-macro crate and
 /// exports no types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ScalarKind {
     F32,
     U32,
@@ -113,6 +114,7 @@ pub enum ScalarKind {
 
 /// What one push-constant-block member actually holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ParamKind {
     /// Buffer param: the push member is a `u32` slot in the table for `binding`, not `elem`.
     /// `binding` is an `SSBO_BINDING_*` in zengpu-vulkan.
@@ -225,6 +227,7 @@ fn unavailable(backend: BackendId, msg: &str) -> GpuError {
 /// ZSL lowering target. Variants are ordered so `CompiledModule::artifacts` iterates stably; the
 /// order carries no other meaning.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
 pub enum BackendId {
     Spirv,
     Hip,
@@ -259,6 +262,7 @@ impl BackendId {
 
 /// Output of one backend. `DxHlsl` and `Dxil` are placeholders that no emitter produces.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum BackendArtifact {
     /// SPIR-V words for Vulkan (and any other SPIR-V consumer).
     Spirv(Vec<u32>),

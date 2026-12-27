@@ -250,6 +250,7 @@ impl HipCapabilities {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum GfxFamily {
     /// Polaris / Fiji (gfx803). Unsupported by ROCm after 4.x; hipRTC may still target it.
     Gcn4,
