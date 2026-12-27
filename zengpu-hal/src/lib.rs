@@ -21,6 +21,7 @@ mod device;
 mod error;
 mod graphics;
 mod handle;
+mod in_flight;
 mod request;
 mod submission;
 mod surface;
@@ -68,6 +69,7 @@ pub use handle::{
     BufferHandle, Handle, PipelineHandle, QueryPoolHandle, SamplerHandle, ShaderHandle, SlotMap,
     TargetHandle, TextureHandle, VideoDecoderHandle, marker,
 };
+pub use in_flight::InFlight;
 pub use types::{
     BackendPreference, BufferUsage, DType, Features, Format, IndexFormat, MemoryUsage,
     PowerPreference, PresentMode, Rect, TextureUsage, Viewport, WaitPolicy,

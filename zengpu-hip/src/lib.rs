@@ -45,10 +45,11 @@ use zengpu_hal::{
     BufferHandle, BufferUsage, CompletedReadback, CompletedSubmission, ComputeCaps, ComputeOp,
     ComputePipelineDesc, DType, DeviceLimits, DeviceRequest, DeviceType, DispatchOp, Features,
     Fence, GpuAdapter, GpuDevice, GpuError, GpuFence, GpuInstance, GpuReadback, GpuSubmission,
-    HalCapabilities, HostBuffer, HostTransfer, MemoryBudget, MemoryUsage, MmaShape, PeerCopyOp,
-    PipelineHandle, PipelineStats, PowerPreference, QueryPoolHandle, QueueTicket, ReadSubmission,
-    Result, SamplerDesc, SamplerHandle, Scalar, ShaderDesc, ShaderHandle, ShaderSource, SlotMap,
-    Submission, SubmissionStatus, TextureDesc, TextureHandle, UsageError, WaitPolicy, marker,
+    HalCapabilities, HostBuffer, HostTransfer, InFlight, MemoryBudget, MemoryUsage, MmaShape,
+    PeerCopyOp, PipelineHandle, PipelineStats, PowerPreference, QueryPoolHandle, QueueTicket,
+    ReadSubmission, Result, SamplerDesc, SamplerHandle, Scalar, ShaderDesc, ShaderHandle,
+    ShaderSource, SlotMap, Submission, SubmissionStatus, TextureDesc, TextureHandle, UsageError,
+    WaitPolicy, marker,
 };
 
 mod hip_layout {
@@ -631,8 +632,7 @@ enum Deferred {
 
 #[derive(Default)]
 struct LifetimeState {
-    in_flight: usize,
-    deferred: Vec<Deferred>,
+    work: InFlight<Deferred>,
     /// Last queued access per buffer (by device pointer). Cleared when nothing is in flight.
     hazards: HashMap<usize, Hazard>,
 }
@@ -851,21 +851,25 @@ impl HipCore {
             .ok_or_else(|| stale(&buffers, handle))
     }
 
-    fn release_in_flight(&self) {
-        let deferred = {
+    /// Closes submission `serial` and frees what waited for it.
+    fn finish(&self, serial: u64) {
+        let ready = {
             let Ok(mut lifetime) = self.lifetime.lock() else {
                 return;
             };
-            debug_assert!(lifetime.in_flight > 0);
-            lifetime.in_flight = lifetime.in_flight.saturating_sub(1);
-            if lifetime.in_flight == 0 {
+            let ready = lifetime.work.finish(serial);
+            if lifetime.work.is_idle() {
                 lifetime.hazards.clear();
-                take(&mut lifetime.deferred)
             } else {
-                Vec::new()
+                for resource in &ready {
+                    if let Deferred::Buffer(_, buffer) = resource {
+                        lifetime.hazards.remove(&(buffer.ptr as usize));
+                    }
+                }
             }
+            ready
         };
-        for resource in deferred {
+        for resource in ready {
             match resource {
                 Deferred::Buffer(index, buffer) => {
                     self.free(buffer);
@@ -1188,15 +1192,16 @@ impl HipCore {
     ) -> Result<HipSubmission> {
         self.activate()?;
         let stream = self.lane_stream(lane);
-        {
+        let serial = {
             let mut lifetime = lock(&self.lifetime)?;
-            lifetime.in_flight += 1;
+            let serial = lifetime.work.begin();
             if let Err(e) = self.wait_hazards(&lifetime, lane, stream, touched) {
                 drop(lifetime);
-                self.release_in_flight();
+                self.finish(serial);
                 return Err(e);
             }
-        }
+            serial
+        };
 
         let recorded = (|| {
             enqueue(self)?;
@@ -1215,6 +1220,7 @@ impl HipCore {
 
         match recorded {
             Ok(event) => Ok(HipSubmission {
+                serial,
                 core: Arc::clone(self),
                 event: Mutex::new(Some(event)),
                 lease,
@@ -1222,7 +1228,7 @@ impl HipCore {
             }),
             Err(error) => {
                 unsafe { hipStreamSynchronize(stream) };
-                self.release_in_flight();
+                self.finish(serial);
                 Err(error)
             }
         }
@@ -1295,7 +1301,7 @@ impl Drop for HipCore {
         let deferred = self
             .lifetime
             .get_mut()
-            .map(|l| take(&mut l.deferred))
+            .map(|l| l.work.drain().collect::<Vec<_>>())
             .unwrap_or_default();
         for resource in deferred {
             if let Deferred::Buffer(_, buffer) = resource {
@@ -1379,6 +1385,7 @@ impl TicketTable {
 }
 
 struct HipSubmission {
+    serial: u64,
     core: Arc<HipCore>,
     event: Mutex<Option<Arc<OwnedEvent>>>,
     /// Dropped only after the event completes.
@@ -1397,7 +1404,7 @@ impl HipSubmission {
         match unsafe { hipEventQuery(raw) } {
             HIP_SUCCESS => {
                 *event = None;
-                self.core.release_in_flight();
+                self.core.finish(self.serial);
                 drop(event);
                 self.release_peers();
                 Ok(SubmissionStatus::Complete)
@@ -1405,7 +1412,7 @@ impl HipSubmission {
             HIP_ERROR_NOT_READY => Ok(SubmissionStatus::Pending),
             code => {
                 *event = None;
-                self.core.release_in_flight();
+                self.core.finish(self.serial);
                 Err(self
                     .core
                     .check(code, "hipEventQuery")
@@ -1482,7 +1489,7 @@ impl Drop for HipSubmission {
             hipSetDevice(self.core.info.ordinal);
             hipEventSynchronize(event.raw);
         }
-        self.core.release_in_flight();
+        self.core.finish(self.serial);
     }
 }
 
@@ -1837,7 +1844,7 @@ impl HipDevice {
                             (host_ptr, device_ptr.cast_const(), HIP_MEMCPY_D2H)
                         };
                         // SAFETY: ranges were checked and HostTransfer owns the pinned allocation
-                        // until its completion event; in_flight retains the device buffer.
+                        // until its completion event; the open submission retains the device buffer.
                         core.check(
                             hipMemcpyAsync(
                                 dst.cast(),
@@ -2285,11 +2292,9 @@ impl GpuDevice for HipDevice {
             else {
                 return;
             };
-            if lifetime.in_flight != 0 {
+            if !lifetime.work.is_idle() {
                 if let Some(buf) = buffers.retire(buffer) {
-                    lifetime
-                        .deferred
-                        .push(Deferred::Buffer(buffer.index(), buf));
+                    lifetime.work.defer(Deferred::Buffer(buffer.index(), buf));
                 }
                 None
             } else {
@@ -2364,11 +2369,11 @@ impl GpuDevice for HipDevice {
         else {
             return;
         };
-        if lifetime.in_flight != 0 {
+        if !lifetime.work.is_idle() {
             if let Some(module) = shaders.retire(shader) {
                 lifetime
-                    .deferred
-                    .push(Deferred::Shader(shader.index(), module));
+                    .work
+                    .defer(Deferred::Shader(shader.index(), module));
             }
         } else {
             let removed = shaders.remove(shader);
@@ -2454,11 +2459,11 @@ impl GpuDevice for HipDevice {
         else {
             return;
         };
-        if lifetime.in_flight != 0 {
+        if !lifetime.work.is_idle() {
             if let Some(pipe) = pipelines.retire(pipeline) {
                 lifetime
-                    .deferred
-                    .push(Deferred::Pipeline(pipeline.index(), pipe));
+                    .work
+                    .defer(Deferred::Pipeline(pipeline.index(), pipe));
             }
         } else {
             let removed = pipelines.remove(pipeline);

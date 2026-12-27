@@ -27,10 +27,11 @@ use zengpu_hal::{
     AdapterInfo, AdapterRequest, BackendPreference, Bindings, BufferCopyOp, BufferDesc,
     BufferHandle, BufferUsage, CompletedReadback, CompletedSubmission, ComputeCaps, ComputeOp,
     ComputePipelineDesc, DType, DeviceLimits, DeviceRequest, DeviceType, Features, GpuAdapter,
-    GpuDevice, GpuError, GpuInstance, GpuReadback, GpuSubmission, HalCapabilities, MemoryBudget,
-    MmaShape, PeerCopyOp, PipelineHandle, QueryPoolHandle, QueueTicket, ReadSubmission, Result,
-    SamplerDesc, SamplerHandle, Scalar, ShaderDesc, ShaderHandle, ShaderSource, SlotMap,
-    Submission, SubmissionStatus, TextureDesc, TextureHandle, UsageError, WaitPolicy, marker,
+    GpuDevice, GpuError, GpuInstance, GpuReadback, GpuSubmission, HalCapabilities, InFlight,
+    MemoryBudget, MmaShape, PeerCopyOp, PipelineHandle, QueryPoolHandle, QueueTicket,
+    ReadSubmission, Result, SamplerDesc, SamplerHandle, Scalar, ShaderDesc, ShaderHandle,
+    ShaderSource, SlotMap, Submission, SubmissionStatus, TextureDesc, TextureHandle, UsageError,
+    WaitPolicy, marker,
 };
 
 use error::cu;
@@ -637,10 +638,12 @@ impl CudaAdapter {
                 graphs: Mutex::new(GraphCache::default()),
                 images: Mutex::new(HashMap::new()),
             }),
-            buffers: Arc::new(Mutex::new(SlotMap::new())),
-            shaders: Arc::new(Mutex::new(SlotMap::new())),
-            pipelines: Arc::new(Mutex::new(SlotMap::new())),
-            lifetime: Arc::new(Mutex::new(CudaLifetimeState::default())),
+            tables: Arc::new(CudaTables {
+                buffers: Mutex::new(SlotMap::new()),
+                shaders: Mutex::new(SlotMap::new()),
+                pipelines: Mutex::new(SlotMap::new()),
+                lifetime: Mutex::new(CudaLifetimeState::default()),
+            }),
             timestamps: Mutex::new(SlotMap::new()),
         })
     }
@@ -737,8 +740,7 @@ enum Lane {
 
 #[derive(Default)]
 struct CudaLifetimeState {
-    in_flight: usize,
-    deferred: Vec<DeferredCudaResource>,
+    work: InFlight<DeferredCudaResource>,
     hazards: HashMap<u64, BufferHazard>,
 }
 
@@ -1919,12 +1921,17 @@ impl Drop for CudaShared {
     }
 }
 
+/// What handles stand for. Shared with submissions, which free what waited for them.
+struct CudaTables {
+    buffers: Mutex<SlotMap<marker::Buffer, CudaBuffer>>,
+    shaders: Mutex<SlotMap<marker::Shader, CudaShader>>,
+    pipelines: Mutex<SlotMap<marker::Pipeline, CudaPipeline>>,
+    lifetime: Mutex<CudaLifetimeState>,
+}
+
 pub struct CudaDevice {
     shared: Arc<CudaShared>,
-    buffers: Arc<Mutex<SlotMap<marker::Buffer, CudaBuffer>>>,
-    shaders: Arc<Mutex<SlotMap<marker::Shader, CudaShader>>>,
-    pipelines: Arc<Mutex<SlotMap<marker::Pipeline, CudaPipeline>>>,
-    lifetime: Arc<Mutex<CudaLifetimeState>>,
+    tables: Arc<CudaTables>,
     timestamps: Mutex<SlotMap<marker::QueryPool, TimestampPool>>,
 }
 
@@ -1933,15 +1940,13 @@ unsafe impl Send for CudaDevice {}
 unsafe impl Sync for CudaDevice {}
 
 struct CudaSubmission {
+    serial: u64,
     shared: Arc<CudaShared>,
+    tables: Arc<CudaTables>,
     event: Mutex<Option<Arc<OwnedEvent>>>,
     /// Pinned block of an async transfer. Held until this submission drops, so a readback's bytes
     /// stay valid until taken.
     lease: Option<PinnedLease>,
-    buffers: Arc<Mutex<SlotMap<marker::Buffer, CudaBuffer>>>,
-    shaders: Arc<Mutex<SlotMap<marker::Shader, CudaShader>>>,
-    pipelines: Arc<Mutex<SlotMap<marker::Pipeline, CudaPipeline>>>,
-    lifetime: Arc<Mutex<CudaLifetimeState>>,
 }
 
 // SAFETY: CUevent is opaque and every operation enters the serialized context.
@@ -1949,16 +1954,6 @@ unsafe impl Send for CudaSubmission {}
 unsafe impl Sync for CudaSubmission {}
 
 impl CudaSubmission {
-    fn release_in_flight(&self) {
-        release_cuda_in_flight(
-            &self.shared,
-            &self.buffers,
-            &self.shaders,
-            &self.pipelines,
-            &self.lifetime,
-        );
-    }
-
     fn query(&self) -> Result<SubmissionStatus> {
         let mut event = self.event.lock().map_err(|_| GpuError::DeviceLost)?;
         let Some(raw) = event.as_ref().map(|ev| ev.ev) else {
@@ -1969,7 +1964,7 @@ impl CudaSubmission {
         let code = unsafe { sys::cuEventQuery(raw) };
         if code == 0 {
             *event = None;
-            self.release_in_flight();
+            self.tables.finish(&self.shared, self.serial);
             Ok(SubmissionStatus::Complete)
         } else if code == sys::CUDA_ERROR_NOT_READY {
             Ok(SubmissionStatus::Pending)
@@ -2029,7 +2024,7 @@ impl Drop for CudaSubmission {
         };
         let _ = self.shared.bind().and_then(|()| wait_event(ev.ev));
         drop(ev);
-        self.release_in_flight();
+        self.tables.finish(&self.shared, self.serial);
     }
 }
 
@@ -2086,39 +2081,27 @@ fn free_buffer(shared: &CudaShared, buffer: CudaBuffer) -> Result<()> {
     shared.free_device(buffer.ptr)
 }
 
-fn release_cuda_in_flight(
-    shared: &CudaShared,
-    buffers: &Mutex<SlotMap<marker::Buffer, CudaBuffer>>,
-    shaders: &Mutex<SlotMap<marker::Shader, CudaShader>>,
-    pipelines: &Mutex<SlotMap<marker::Pipeline, CudaPipeline>>,
-    lifetime: &Mutex<CudaLifetimeState>,
-) {
-    let deferred = {
-        let mut lifetime = lifetime.lock().unwrap();
-        debug_assert!(lifetime.in_flight > 0);
-        lifetime.in_flight = lifetime.in_flight.saturating_sub(1);
-        if lifetime.in_flight == 0 {
-            take(&mut lifetime.deferred)
-        } else {
-            Vec::new()
-        }
-    };
-    for resource in deferred {
-        match resource {
-            DeferredCudaResource::Buffer(index, buffer) => {
-                let _ = shared.with_current(|| free_buffer(shared, buffer));
-                buffers.lock().unwrap().release_retired(index);
-            }
-            DeferredCudaResource::BufferSlot(index) => {
-                buffers.lock().unwrap().release_retired(index);
-            }
-            DeferredCudaResource::Shader(index, shader) => {
-                drop(shader);
-                shaders.lock().unwrap().release_retired(index);
-            }
-            DeferredCudaResource::Pipeline(index, pipeline) => {
-                drop(pipeline);
-                pipelines.lock().unwrap().release_retired(index);
+impl CudaTables {
+    /// Closes submission `serial` and frees what waited for it.
+    fn finish(&self, shared: &CudaShared, serial: u64) {
+        let ready = self.lifetime.lock().unwrap().work.finish(serial);
+        for resource in ready {
+            match resource {
+                DeferredCudaResource::Buffer(index, buffer) => {
+                    let _ = shared.with_current(|| free_buffer(shared, buffer));
+                    self.buffers.lock().unwrap().release_retired(index);
+                }
+                DeferredCudaResource::BufferSlot(index) => {
+                    self.buffers.lock().unwrap().release_retired(index);
+                }
+                DeferredCudaResource::Shader(index, shader) => {
+                    drop(shader);
+                    self.shaders.lock().unwrap().release_retired(index);
+                }
+                DeferredCudaResource::Pipeline(index, pipeline) => {
+                    drop(pipeline);
+                    self.pipelines.lock().unwrap().release_retired(index);
+                }
             }
         }
     }
@@ -2126,9 +2109,9 @@ fn release_cuda_in_flight(
 
 impl Drop for CudaDevice {
     fn drop(&mut self) {
-        let buffers: Vec<CudaBuffer> = self.buffers.lock().unwrap().drain().collect();
-        let shaders: Vec<CudaShader> = self.shaders.lock().unwrap().drain().collect();
-        let pipelines: Vec<CudaPipeline> = self.pipelines.lock().unwrap().drain().collect();
+        let buffers: Vec<CudaBuffer> = self.tables.buffers.lock().unwrap().drain().collect();
+        let shaders: Vec<CudaShader> = self.tables.shaders.lock().unwrap().drain().collect();
+        let pipelines: Vec<CudaPipeline> = self.tables.pipelines.lock().unwrap().drain().collect();
         let timestamps: Vec<TimestampPool> = self
             .timestamps
             .get_mut()
@@ -2139,7 +2122,7 @@ impl Drop for CudaDevice {
             cu(unsafe { sys::cuStreamSynchronize(self.shared.stream) })?;
             cu(unsafe { sys::cuStreamSynchronize(self.shared.upload_stream) })?;
             cu(unsafe { sys::cuStreamSynchronize(self.shared.download_stream) })?;
-            if let Ok(mut lifetime) = self.lifetime.lock() {
+            if let Ok(mut lifetime) = self.tables.lifetime.lock() {
                 lifetime.hazards.clear();
             }
             self.shared.clear_graphs();
@@ -2190,7 +2173,8 @@ impl CudaDevice {
                     }
                 }
             }
-            self.buffers
+            self.tables
+                .buffers
                 .lock()
                 .map_err(|_| GpuError::DeviceLost)
                 .map(|mut buffers| {
@@ -2208,6 +2192,7 @@ impl CudaDevice {
     /// not be current.
     fn resolve_dispatch(&self, op: &zengpu_hal::DispatchOp<'_>) -> Result<Launch> {
         let cp = self
+            .tables
             .pipelines
             .lock()
             .map_err(|_| GpuError::DeviceLost)?
@@ -2218,7 +2203,11 @@ impl CudaDevice {
         let mut params = [[0u8; 8]; MAX_PARAMS];
         let mut n_params = 0usize;
         {
-            let buffers = self.buffers.lock().map_err(|_| GpuError::DeviceLost)?;
+            let buffers = self
+                .tables
+                .buffers
+                .lock()
+                .map_err(|_| GpuError::DeviceLost)?;
             for &slot in op.bindings.buffers {
                 if n_params >= MAX_PARAMS {
                     return Err(GpuError::Dispatch(format!(
@@ -2276,7 +2265,11 @@ impl CudaDevice {
 
     /// Validates and resolves a buffer copy. Zero-length copies need no launch.
     fn resolve_copy(&self, copy: &zengpu_hal::BufferCopyOp) -> Result<Option<Launch>> {
-        let buffers = self.buffers.lock().map_err(|_| GpuError::DeviceLost)?;
+        let buffers = self
+            .tables
+            .buffers
+            .lock()
+            .map_err(|_| GpuError::DeviceLost)?;
         let src = buffers
             .get(copy.src)
             .copied()
@@ -2371,6 +2364,7 @@ impl CudaDevice {
         source: Option<String>,
     ) -> Result<ShaderHandle> {
         Ok(self
+            .tables
             .shaders
             .lock()
             .map_err(|_| GpuError::DeviceLost)?
@@ -2389,7 +2383,11 @@ impl CudaDevice {
     /// must be one of this device's streams.
     fn wait_hazards(&self, lane: Lane, ptrs: &[u64]) -> Result<()> {
         let stream = self.shared.stream(lane);
-        let lifetime = self.lifetime.lock().map_err(|_| GpuError::DeviceLost)?;
+        let lifetime = self
+            .tables
+            .lifetime
+            .lock()
+            .map_err(|_| GpuError::DeviceLost)?;
         for ptr in ptrs {
             let Some(hazard) = lifetime.hazards.get(ptr) else {
                 continue;
@@ -2415,7 +2413,11 @@ impl CudaDevice {
         event: &Arc<OwnedEvent>,
         lane: Lane,
     ) -> Result<()> {
-        let mut lifetime = self.lifetime.lock().map_err(|_| GpuError::DeviceLost)?;
+        let mut lifetime = self
+            .tables
+            .lifetime
+            .lock()
+            .map_err(|_| GpuError::DeviceLost)?;
         for &(ptr, written) in accesses {
             let hazard = lifetime.hazards.entry(ptr).or_default();
             let access = Access {
@@ -2430,28 +2432,23 @@ impl CudaDevice {
         Ok(())
     }
 
-    /// Accounts for a submission before any of its work is queued.
-    fn begin_submission(&self) -> Result<()> {
-        self.lifetime
+    /// Opens a submission before any of its work is queued. Returns its serial.
+    fn begin_submission(&self) -> Result<u64> {
+        let mut lifetime = self
+            .tables
+            .lifetime
             .lock()
-            .map_err(|_| GpuError::DeviceLost)?
-            .in_flight += 1;
-        Ok(())
+            .map_err(|_| GpuError::DeviceLost)?;
+        Ok(lifetime.work.begin())
     }
 
-    /// Drains `stream` after a failed submission, then releases its in-flight count.
-    fn fail_submission(&self, lane: Lane, error: GpuError) -> GpuError {
+    /// Drains `lane` after a failed submission, then closes it.
+    fn fail_submission(&self, serial: u64, lane: Lane, error: GpuError) -> GpuError {
         let stream = self.shared.stream(lane);
         let _ = self
             .shared
             .with_current(|| cu(unsafe { sys::cuStreamSynchronize(stream) }));
-        release_cuda_in_flight(
-            &self.shared,
-            &self.buffers,
-            &self.shaders,
-            &self.pipelines,
-            &self.lifetime,
-        );
+        self.tables.finish(&self.shared, serial);
         error
     }
 
@@ -2517,20 +2514,24 @@ impl CudaDevice {
         last.ok_or_else(|| GpuError::Backend("cuda: empty upload".into()))
     }
 
-    fn transfer_submission(&self, event: Arc<OwnedEvent>, lease: PinnedLease) -> CudaSubmission {
+    fn submission(
+        &self,
+        serial: u64,
+        event: Arc<OwnedEvent>,
+        lease: Option<PinnedLease>,
+    ) -> CudaSubmission {
         CudaSubmission {
+            serial,
             shared: Arc::clone(&self.shared),
+            tables: Arc::clone(&self.tables),
             event: Mutex::new(Some(event)),
-            lease: Some(lease),
-            buffers: Arc::clone(&self.buffers),
-            shaders: Arc::clone(&self.shaders),
-            pipelines: Arc::clone(&self.pipelines),
-            lifetime: Arc::clone(&self.lifetime),
+            lease,
         }
     }
 
     fn transfer_target(&self, buffer: BufferHandle, offset: u64, len: u64) -> Result<CudaBuffer> {
         let cb = self
+            .tables
             .buffers
             .lock()
             .map_err(|_| GpuError::DeviceLost)?
@@ -2705,7 +2706,7 @@ impl GpuDevice for CudaDevice {
 
     fn host_address(&self, buffer: BufferHandle) -> Option<(NonNull<u8>, usize)> {
         let (ptr, len) = {
-            let buffers = self.buffers.lock().ok()?;
+            let buffers = self.tables.buffers.lock().ok()?;
             let b = buffers.get(buffer).filter(|b| b.host)?;
             (b.ptr, usize::try_from(b.len).ok()?)
         };
@@ -2724,7 +2725,11 @@ impl GpuDevice for CudaDevice {
     }
 
     fn buffer_size(&self, buffer: BufferHandle) -> Result<u64> {
-        let buffers = self.buffers.lock().map_err(|_| GpuError::DeviceLost)?;
+        let buffers = self
+            .tables
+            .buffers
+            .lock()
+            .map_err(|_| GpuError::DeviceLost)?;
         buffers
             .get(buffer)
             .map(|buffer| buffer.len)
@@ -2744,6 +2749,7 @@ impl GpuDevice for CudaDevice {
             ))
         })?;
         let size = self
+            .tables
             .buffers
             .lock()
             .map_err(|_| GpuError::DeviceLost)?
@@ -2783,29 +2789,29 @@ impl GpuDevice for CudaDevice {
 
     fn destroy_buffer(&self, buffer: BufferHandle) {
         let cb = {
-            let mut buffers = match self.buffers.lock() {
+            let mut buffers = match self.tables.buffers.lock() {
                 Ok(guard) => guard,
                 Err(_) => return,
             };
-            let mut lifetime = match self.lifetime.lock() {
+            let mut lifetime = match self.tables.lifetime.lock() {
                 Ok(guard) => guard,
                 Err(_) => return,
             };
-            if lifetime.in_flight != 0 {
+            if !lifetime.work.is_idle() {
                 let Some(cb) = buffers.retire(buffer) else {
                     return;
                 };
                 lifetime.hazards.remove(&cb.ptr);
                 if cb.host || self.shared.mem_pool.is_null() {
                     lifetime
-                        .deferred
-                        .push(DeferredCudaResource::Buffer(buffer.index(), cb));
+                        .work
+                        .defer(DeferredCudaResource::Buffer(buffer.index(), cb));
                     return;
                 }
                 // Stream-ordered free is safe now; only the slot waits for in-flight work.
                 lifetime
-                    .deferred
-                    .push(DeferredCudaResource::BufferSlot(buffer.index()));
+                    .work
+                    .defer(DeferredCudaResource::BufferSlot(buffer.index()));
                 Some(cb)
             } else {
                 let cb = buffers.remove(buffer);
@@ -2858,19 +2864,19 @@ impl GpuDevice for CudaDevice {
 
     fn destroy_shader(&self, shader: ShaderHandle) {
         let removed = {
-            let mut shaders = match self.shaders.lock() {
+            let mut shaders = match self.tables.shaders.lock() {
                 Ok(guard) => guard,
                 Err(_) => return,
             };
-            let mut lifetime = match self.lifetime.lock() {
+            let mut lifetime = match self.tables.lifetime.lock() {
                 Ok(guard) => guard,
                 Err(_) => return,
             };
-            if lifetime.in_flight != 0 {
+            if !lifetime.work.is_idle() {
                 if let Some(cs) = shaders.retire(shader) {
                     lifetime
-                        .deferred
-                        .push(DeferredCudaResource::Shader(shader.index(), cs));
+                        .work
+                        .defer(DeferredCudaResource::Shader(shader.index(), cs));
                 }
                 None
             } else {
@@ -2882,6 +2888,7 @@ impl GpuDevice for CudaDevice {
 
     fn create_compute_pipeline(&self, desc: ComputePipelineDesc<'_>) -> Result<PipelineHandle> {
         let (module, signature, shared) = self
+            .tables
             .shaders
             .lock()
             .map_err(|_| GpuError::DeviceLost)?
@@ -2928,6 +2935,7 @@ impl GpuDevice for CudaDevice {
             (written.len(), mask)
         });
         let handle = self
+            .tables
             .pipelines
             .lock()
             .map_err(|_| GpuError::DeviceLost)?
@@ -2949,17 +2957,17 @@ impl GpuDevice for CudaDevice {
             self.shared.clear_graphs();
             Ok(())
         });
-        let Ok(mut pipelines) = self.pipelines.lock() else {
+        let Ok(mut pipelines) = self.tables.pipelines.lock() else {
             return;
         };
-        let Ok(mut lifetime) = self.lifetime.lock() else {
+        let Ok(mut lifetime) = self.tables.lifetime.lock() else {
             return;
         };
-        if lifetime.in_flight != 0 {
+        if !lifetime.work.is_idle() {
             if let Some(retired) = pipelines.retire(pipeline) {
                 lifetime
-                    .deferred
-                    .push(DeferredCudaResource::Pipeline(pipeline.index(), retired));
+                    .work
+                    .defer(DeferredCudaResource::Pipeline(pipeline.index(), retired));
             }
         } else {
             let removed = pipelines.remove(pipeline);
@@ -2991,22 +2999,14 @@ impl GpuDevice for CudaDevice {
             return Ok(Box::new(zengpu_hal::CompletedSubmission));
         }
 
-        self.begin_submission()?;
+        let serial = self.begin_submission()?;
         let event = self.shared.with_current(|| {
             let (plan, resolve_error) = resolve_all(ops, |op| self.resolve_dispatch(op).map(Some));
             self.compute_plan(&plan, ops.len(), resolve_error)
         });
         match event {
-            Ok(event) => Ok(Box::new(CudaSubmission {
-                shared: Arc::clone(&self.shared),
-                event: Mutex::new(Some(event)),
-                lease: None,
-                buffers: Arc::clone(&self.buffers),
-                shaders: Arc::clone(&self.shaders),
-                pipelines: Arc::clone(&self.pipelines),
-                lifetime: Arc::clone(&self.lifetime),
-            })),
-            Err(error) => Err(self.fail_submission(Lane::Compute, error)),
+            Ok(event) => Ok(Box::new(self.submission(serial, event, None))),
+            Err(error) => Err(self.fail_submission(serial, Lane::Compute, error)),
         }
     }
 
@@ -3015,7 +3015,7 @@ impl GpuDevice for CudaDevice {
             return Ok(Box::new(zengpu_hal::CompletedSubmission));
         }
 
-        self.begin_submission()?;
+        let serial = self.begin_submission()?;
         let event = self.shared.with_current(|| {
             let (plan, resolve_error) = resolve_all(ops, |op| match op {
                 ComputeOp::CopyBuffer(copy) => self.resolve_copy(copy),
@@ -3028,16 +3028,8 @@ impl GpuDevice for CudaDevice {
             self.compute_plan(&plan, ops.len(), resolve_error)
         });
         match event {
-            Ok(event) => Ok(Box::new(CudaSubmission {
-                shared: Arc::clone(&self.shared),
-                event: Mutex::new(Some(event)),
-                lease: None,
-                buffers: Arc::clone(&self.buffers),
-                shaders: Arc::clone(&self.shaders),
-                pipelines: Arc::clone(&self.pipelines),
-                lifetime: Arc::clone(&self.lifetime),
-            })),
-            Err(error) => Err(self.fail_submission(Lane::Compute, error)),
+            Ok(event) => Ok(Box::new(self.submission(serial, event, None))),
+            Err(error) => Err(self.fail_submission(serial, Lane::Compute, error)),
         }
     }
 
@@ -3053,7 +3045,7 @@ impl GpuDevice for CudaDevice {
         }
         let cb = self.transfer_target(buffer, offset, data.len() as u64)?;
         let stream = self.shared.stream(Lane::Upload);
-        self.begin_submission()?;
+        let serial = self.begin_submission()?;
         let queued = self.shared.with_current(|| {
             let lease = self.shared.pinned.lease(data.len().min(2 * UPLOAD_CHUNK))?;
             self.wait_hazards(Lane::Upload, &[cb.ptr])?;
@@ -3071,8 +3063,8 @@ impl GpuDevice for CudaDevice {
             Ok((event, lease))
         });
         match queued {
-            Ok((event, lease)) => Ok(Box::new(self.transfer_submission(event, lease))),
-            Err(error) => Err(self.fail_submission(Lane::Upload, error)),
+            Ok((event, lease)) => Ok(Box::new(self.submission(serial, event, Some(lease)))),
+            Err(error) => Err(self.fail_submission(serial, Lane::Upload, error)),
         }
     }
 
@@ -3098,7 +3090,7 @@ impl GpuDevice for CudaDevice {
             return Ok(Box::new(CompletedReadback::new(Vec::new())));
         }
         let stream = self.shared.stream(Lane::Download);
-        self.begin_submission()?;
+        let serial = self.begin_submission()?;
         let queued = self.shared.with_current(|| {
             let lease = self.shared.pinned.lease(len_bytes)?;
             self.wait_hazards(Lane::Download, &[cb.ptr])?;
@@ -3126,10 +3118,10 @@ impl GpuDevice for CudaDevice {
         });
         match queued {
             Ok((event, lease)) => Ok(Box::new(CudaReadback {
-                sub: self.transfer_submission(event, lease),
+                sub: self.submission(serial, event, Some(lease)),
                 len: len_bytes,
             })),
-            Err(error) => Err(self.fail_submission(Lane::Download, error)),
+            Err(error) => Err(self.fail_submission(serial, Lane::Download, error)),
         }
     }
 }
