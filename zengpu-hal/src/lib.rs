@@ -22,6 +22,7 @@ mod error;
 mod graphics;
 mod handle;
 mod in_flight;
+mod owned;
 mod request;
 mod submission;
 mod surface;
@@ -70,6 +71,7 @@ pub use handle::{
     TargetHandle, TextureHandle, VideoDecoderHandle, marker,
 };
 pub use in_flight::InFlight;
+pub use owned::Owned;
 pub use types::{
     BackendPreference, BufferUsage, DType, Features, Format, IndexFormat, MemoryUsage,
     PowerPreference, PresentMode, Rect, TextureUsage, Viewport, WaitPolicy,

@@ -402,8 +402,10 @@ impl GpuInstance for CpuInstance {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
-    use zengpu_hal::MemoryUsage;
+    use zengpu_hal::{MemoryUsage, Owned};
 
     fn rw_desc(size: u64) -> BufferDesc {
         BufferDesc {
@@ -411,6 +413,21 @@ mod tests {
             usage: BufferUsage::TRANSFER_DST | BufferUsage::READBACK,
             memory: MemoryUsage::Upload,
         }
+    }
+
+    #[test]
+    fn owned_buffer_lives_until_drop_or_release() {
+        let device = Arc::new(CpuDevice::new());
+        let owned = Owned::new(&*device, device.create_buffer(rw_desc(4)).unwrap());
+        let copy = *owned;
+        assert_eq!(device.buffer_size(copy).unwrap(), 4);
+        drop(owned);
+        assert!(device.buffer_size(copy).is_err());
+
+        let made = device.create_buffer(rw_desc(4)).unwrap();
+        let kept = Owned::new(Arc::clone(&device), made).release();
+        assert_eq!(device.buffer_size(kept).unwrap(), 4);
+        assert_eq!(Arc::strong_count(&device), 1);
     }
 
     #[test]
