@@ -1,12 +1,13 @@
 use std::sync::Arc;
 
+use ash::vk::Handle;
 use ash::{Device, vk};
 use zengpu_hal::{GpuError, Result};
 
 use crate::device::VulkanDeviceInner;
 use crate::swapchain::DeviceContext;
 
-pub const DEPTH_FORMAT: vk::Format = vk::Format::D32_SFLOAT;
+pub(crate) const DEPTH_FORMAT: vk::Format = vk::Format::D32_SFLOAT;
 
 /// Device-local depth image. One per swapchain size, rebuilt on resize. Register it
 /// with `FrameGraph::add_depth_resource`.
@@ -84,17 +85,22 @@ impl DepthTarget {
         (self.extent.width, self.extent.height)
     }
 
-    pub fn view(&self) -> vk::ImageView {
+    pub(crate) fn view(&self) -> vk::ImageView {
         self.view
     }
 
-    /// For FrameGraph barrier tracking.
-    pub fn image(&self) -> vk::Image {
+    pub(crate) fn image(&self) -> vk::Image {
         self.image
     }
 
-    pub(crate) fn raw_extent(&self) -> vk::Extent2D {
-        self.extent
+    /// Raw `VkImageView`.
+    pub fn raw_view(&self) -> u64 {
+        self.view.as_raw()
+    }
+
+    /// Raw `VkImage`.
+    pub fn raw_image(&self) -> u64 {
+        self.image.as_raw()
     }
 }
 

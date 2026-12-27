@@ -19,7 +19,7 @@ pub mod swapchain;
 
 pub use adapter::VulkanAdapter;
 pub use command_list::VulkanCommandList;
-pub use depth_target::{DEPTH_FORMAT, DepthTarget};
+pub use depth_target::DepthTarget;
 pub use device::VulkanDevice;
 pub use frame_graph::{AttachmentUsage, FrameGraph, ResourceId};
 pub use instance::VulkanInstance;

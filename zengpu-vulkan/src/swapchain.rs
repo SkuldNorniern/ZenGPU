@@ -11,6 +11,7 @@
 use std::mem;
 use std::sync::{Arc, Mutex};
 
+use ash::vk::Handle;
 use ash::{Device, khr, vk};
 use zengpu_hal::{GpuError, PresentMode, Result, SurfaceError};
 
@@ -232,20 +233,31 @@ impl Swapchain {
         self.resources.lock().unwrap().extent
     }
 
-    pub fn image_views(&self) -> Vec<vk::ImageView> {
+    pub(crate) fn image_views(&self) -> Vec<vk::ImageView> {
         self.resources.lock().unwrap().image_views.clone()
+    }
+
+    /// Raw `VkImageView` handles, one per swapchain image.
+    pub fn raw_image_views(&self) -> Vec<u64> {
+        self.image_views().iter().map(|v| v.as_raw()).collect()
     }
 
     pub fn image_count(&self) -> usize {
         self.resources.lock().unwrap().images.len()
     }
 
-    pub fn images(&self) -> Vec<vk::Image> {
+    pub(crate) fn images(&self) -> Vec<vk::Image> {
         self.resources.lock().unwrap().images.clone()
     }
 
-    pub fn cmd_buffer(&self, current: usize) -> vk::CommandBuffer {
-        self.cmd_buffers[current]
+    /// Raw `VkImage` handles of the swapchain images.
+    pub fn raw_images(&self) -> Vec<u64> {
+        self.images().iter().map(|i| i.as_raw()).collect()
+    }
+
+    /// Raw `VkCommandBuffer` of in-flight slot `current`, for [`Self::end_frame`].
+    pub fn raw_cmd_buffer(&self, current: usize) -> u64 {
+        self.cmd_buffers[current].as_raw()
     }
 
     /// Wait for the next in-flight slot, then acquire an image. `Skip` (minimised) and `Recreated`
@@ -302,7 +314,8 @@ impl Swapchain {
 
     /// Submit `cmd` and present. `true` if the swapchain was recreated: rebuild framebuffers and
     /// depth before the next frame. No-op (`Ok(false)`) for `Skip` and `Recreated`.
-    pub fn end_frame(&self, frame: &BeginFrame, cmd: vk::CommandBuffer) -> Result<bool> {
+    pub fn end_frame(&self, frame: &BeginFrame, cmd: u64) -> Result<bool> {
+        let cmd = vk::CommandBuffer::from_raw(cmd);
         self.end_frame_using(frame, None, cmd, &[], &mut false)
     }
 
@@ -565,7 +578,9 @@ impl Drop for Swapchain {
 /// Raw Vulkan handles needed to build render-pass-shaped resources on a [`Swapchain`],
 /// from [`Swapchain::context`].
 ///
-/// Raw by design: buffer and image allocation is left to the caller.
+/// Raw by design: buffer and image allocation is left to the caller. Handles are plain `u64`
+/// so any Vulkan binding works: load it from [`Self::raw_get_instance_proc_addr`] and the
+/// instance and device handles.
 #[derive(Clone)]
 pub struct DeviceContext {
     pub(crate) inner: Arc<VulkanDeviceInner>,
@@ -583,18 +598,30 @@ impl DeviceContext {
         &self.inner.device
     }
 
-    pub fn instance(&self) -> &ash::Instance {
-        &self.inner.shared.instance
+    /// `vkGetInstanceProcAddr` the instance was loaded with, as a function pointer address.
+    pub fn raw_get_instance_proc_addr(&self) -> usize {
+        self.inner.shared.entry.static_fn().get_instance_proc_addr as usize
     }
 
-    pub fn physical(&self) -> vk::PhysicalDevice {
-        self.inner.physical
+    /// Raw `VkInstance`.
+    pub fn raw_instance(&self) -> u64 {
+        self.inner.shared.instance.handle().as_raw()
     }
 
-    /// Queue for submit and present. Raw: direct submitters must sync it themselves. ZenGPU's own
-    /// submits use the device queue lock.
-    pub fn queue(&self) -> vk::Queue {
-        self.inner.queue
+    /// Raw `VkDevice`.
+    pub fn raw_device(&self) -> u64 {
+        self.inner.device.handle().as_raw()
+    }
+
+    /// Raw `VkPhysicalDevice`.
+    pub fn raw_physical(&self) -> u64 {
+        self.inner.physical.as_raw()
+    }
+
+    /// Raw `VkQueue` for submit and present. Direct submitters must sync it themselves. ZenGPU's
+    /// own submits use the device queue lock.
+    pub fn raw_queue(&self) -> u64 {
+        self.inner.queue.as_raw()
     }
 
     pub fn queue_family(&self) -> u32 {
@@ -613,7 +640,7 @@ impl DeviceContext {
         self.inner.fill_mode_non_solid
     }
 
-    pub fn memory_properties(&self) -> vk::PhysicalDeviceMemoryProperties {
+    pub(crate) fn memory_properties(&self) -> vk::PhysicalDeviceMemoryProperties {
         unsafe {
             self.inner
                 .shared
@@ -626,10 +653,11 @@ impl DeviceContext {
         Arc::clone(&self.inner)
     }
 
-    /// Records via `f` and waits for completion. Staging uploads and layout transitions.
+    /// Records via `f` into a raw `VkCommandBuffer` and waits for completion. Staging uploads and
+    /// layout transitions.
     pub fn one_shot_submit<F>(&self, record: F) -> Result<()>
     where
-        F: FnOnce(&ash::Device, vk::CommandBuffer) -> Result<()>,
+        F: FnOnce(u64) -> Result<()>,
     {
         let dev = &self.inner.device;
         let pool = unsafe {
@@ -673,7 +701,7 @@ impl DeviceContext {
                 "one_shot begin_command_buffer: {e}"
             )));
         }
-        let result = record(dev, cmd);
+        let result = record(cmd.as_raw());
         unsafe {
             let _ = dev.end_command_buffer(cmd);
         }

@@ -90,29 +90,6 @@ impl OffscreenTarget {
             .map(|t| t.image)
             .unwrap_or(vk::Image::null())
     }
-
-    /// Crate-internal: frame-graph barrier tracking.
-    pub(crate) fn view(&self) -> vk::ImageView {
-        self.textures
-            .lock()
-            .unwrap()
-            .get(self.texture)
-            .map(|t| t.view)
-            .unwrap_or(vk::ImageView::null())
-    }
-
-    pub(crate) fn raw_format(&self) -> vk::Format {
-        self.textures
-            .lock()
-            .unwrap()
-            .get(self.texture)
-            .map(|t| t.format)
-            .unwrap_or(vk::Format::UNDEFINED)
-    }
-
-    pub(crate) fn raw_extent(&self) -> vk::Extent2D {
-        self.extent
-    }
 }
 
 impl Drop for OffscreenTarget {

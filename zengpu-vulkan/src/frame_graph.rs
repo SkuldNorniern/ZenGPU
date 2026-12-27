@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 
 use ash::vk;
+use ash::vk::Handle;
 use zengpu_hal::Result;
 
 use crate::depth_target::DepthTarget;
@@ -29,16 +30,13 @@ pub enum AttachmentUsage {
 
 struct FrameResource {
     image: vk::Image,
-    _view: vk::ImageView,
-    _format: vk::Format,
-    _extent: vk::Extent2D,
     initial_layout: vk::ImageLayout,
     aspect: vk::ImageAspectFlags,
 }
 
 struct PassDef {
     attachments: Vec<(ResourceId, AttachmentUsage)>,
-    record: Box<dyn Fn(vk::CommandBuffer) -> Result<()> + 'static>,
+    record: Box<dyn Fn(u64) -> Result<()> + 'static>,
 }
 
 /// Per-frame render graph: build one each frame, then `execute`.
@@ -48,7 +46,7 @@ struct PassDef {
 /// barrier to `PRESENT_SRC_KHR`.
 ///
 /// The record closures begin and end their render passes themselves. The graph creates no render
-/// passes or framebuffers.
+/// passes or framebuffers. Images, layouts and command buffers are raw Vulkan values.
 pub struct FrameGraph {
     resources: Vec<FrameResource>,
     passes: Vec<PassDef>,
@@ -64,46 +62,37 @@ impl FrameGraph {
         }
     }
 
-    /// Register a color resource. `initial_layout` is the layout before the first pass; `UNDEFINED`
-    /// for transient or new images.
-    pub fn add_resource(
-        &mut self,
-        image: vk::Image,
-        view: vk::ImageView,
-        format: vk::Format,
-        extent: vk::Extent2D,
-        initial_layout: vk::ImageLayout,
-    ) -> ResourceId {
-        let id = ResourceId(self.resources.len());
-        self.resources.push(FrameResource {
-            image,
-            _view: view,
-            _format: format,
-            _extent: extent,
-            initial_layout,
-            aspect: vk::ImageAspectFlags::COLOR,
-        });
-        id
+    /// Register a raw color `VkImage`. `initial_layout` is the raw `VkImageLayout` before the
+    /// first pass; 0 (`UNDEFINED`) for transient or new images.
+    pub fn add_resource(&mut self, image: u64, initial_layout: i32) -> ResourceId {
+        self.push(
+            vk::Image::from_raw(image),
+            vk::ImageLayout::from_raw(initial_layout),
+            vk::ImageAspectFlags::COLOR,
+        )
     }
 
-    /// Register a depth resource, for `AttachmentUsage::DepthWrite`. Use `UNDEFINED` when building
-    /// per frame: `loadOp = CLEAR` discards previous content.
-    pub fn add_depth_resource(
+    /// Register a raw depth `VkImage`, for `AttachmentUsage::DepthWrite`. Use 0 (`UNDEFINED`)
+    /// when building per frame: `loadOp = CLEAR` discards previous content.
+    pub fn add_depth_resource(&mut self, image: u64, initial_layout: i32) -> ResourceId {
+        self.push(
+            vk::Image::from_raw(image),
+            vk::ImageLayout::from_raw(initial_layout),
+            vk::ImageAspectFlags::DEPTH,
+        )
+    }
+
+    fn push(
         &mut self,
         image: vk::Image,
-        view: vk::ImageView,
-        format: vk::Format,
-        extent: vk::Extent2D,
         initial_layout: vk::ImageLayout,
+        aspect: vk::ImageAspectFlags,
     ) -> ResourceId {
         let id = ResourceId(self.resources.len());
         self.resources.push(FrameResource {
             image,
-            _view: view,
-            _format: format,
-            _extent: extent,
             initial_layout,
-            aspect: vk::ImageAspectFlags::DEPTH,
+            aspect,
         });
         id
     }
@@ -111,52 +100,36 @@ impl FrameGraph {
     /// Register a color `OffscreenTarget`. Same as `add_resource` with `initial_layout
     /// = UNDEFINED`.
     pub fn add_offscreen(&mut self, target: &OffscreenTarget) -> ResourceId {
-        let id = ResourceId(self.resources.len());
-        self.resources.push(FrameResource {
-            image: target.image(),
-            _view: target.view(),
-            _format: target.raw_format(),
-            _extent: target.raw_extent(),
-            initial_layout: vk::ImageLayout::UNDEFINED,
-            aspect: vk::ImageAspectFlags::COLOR,
-        });
-        id
+        self.push(
+            target.image(),
+            vk::ImageLayout::UNDEFINED,
+            vk::ImageAspectFlags::COLOR,
+        )
     }
 
     /// Register a `DepthTarget`. Same as `add_depth_resource` with `initial_layout = UNDEFINED`.
     pub fn add_depth(&mut self, target: &DepthTarget) -> ResourceId {
-        let id = ResourceId(self.resources.len());
-        self.resources.push(FrameResource {
-            image: target.image(),
-            _view: target.view(),
-            _format: crate::DEPTH_FORMAT,
-            _extent: target.raw_extent(),
-            initial_layout: vk::ImageLayout::UNDEFINED,
-            aspect: vk::ImageAspectFlags::DEPTH,
-        });
-        id
+        self.push(
+            target.image(),
+            vk::ImageLayout::UNDEFINED,
+            vk::ImageAspectFlags::DEPTH,
+        )
     }
 
     /// Register swapchain image `index`. Same as `add_resource` with `initial_layout = UNDEFINED`.
     pub fn add_swapchain_image(&mut self, sc: &Swapchain, index: u32) -> ResourceId {
-        let i = index as usize;
-        let id = ResourceId(self.resources.len());
-        self.resources.push(FrameResource {
-            image: sc.images()[i],
-            _view: sc.image_views()[i],
-            _format: sc.raw_format(),
-            _extent: sc.raw_extent(),
-            initial_layout: vk::ImageLayout::UNDEFINED,
-            aspect: vk::ImageAspectFlags::COLOR,
-        });
-        id
+        self.push(
+            sc.images()[index as usize],
+            vk::ImageLayout::UNDEFINED,
+            vk::ImageAspectFlags::COLOR,
+        )
     }
 
-    /// Add a render pass. `attachments` lists the resources it reads or writes. `record` begins and
-    /// ends the render pass itself.
+    /// Add a render pass. `attachments` lists the resources it reads or writes. `record` gets the
+    /// raw `VkCommandBuffer` and begins and ends the render pass itself.
     pub fn add_pass<F>(&mut self, attachments: &[(ResourceId, AttachmentUsage)], record: F)
     where
-        F: Fn(vk::CommandBuffer) -> Result<()> + 'static,
+        F: Fn(u64) -> Result<()> + 'static,
     {
         self.passes.push(PassDef {
             attachments: attachments.to_vec(),
@@ -172,7 +145,8 @@ impl FrameGraph {
 
     /// Records all passes into `cmd`: topological sort, barriers where a layout must change, each
     /// pass's `record`, then the present barrier.
-    pub fn execute(&self, cmd: vk::CommandBuffer, ctx: &DeviceContext) -> Result<()> {
+    pub fn execute(&self, cmd: u64, ctx: &DeviceContext) -> Result<()> {
+        let cmd = vk::CommandBuffer::from_raw(cmd);
         let dev = ctx.device();
         let order = self.topo_sort();
         let mut layouts: Vec<vk::ImageLayout> =
@@ -236,7 +210,7 @@ impl FrameGraph {
                 }
             }
 
-            (pass.record)(cmd)?;
+            (pass.record)(cmd.as_raw())?;
 
             for &(ResourceId(res_idx), usage) in &pass.attachments {
                 layouts[res_idx] = post_layout(usage);
