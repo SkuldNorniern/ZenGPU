@@ -14,7 +14,7 @@ use crate::ir::typeck::{
     ComputeTypeCtx, StorageElem, private_array, storage_elem, type_of_compute_expr, u32_vec_lanes,
 };
 use crate::ir::types::{FloatFormat, IntWidth, Signedness, Type, TypeId};
-use crate::ir::validate::check_uniformity;
+use crate::ir::validate::{check_uniformity, reduces_f64};
 use crate::ir::{EntryKind, Module, Mutability, ParamKind};
 
 mod frag;
@@ -271,10 +271,12 @@ struct ZslOrOp {
 struct ZslMinOp {
     template <typename T> __device__ T operator()(T a, T b) const { return a < b ? a : b; }
     __device__ float operator()(float a, float b) const { return fminf(a, b); }
+    __device__ double operator()(double a, double b) const { return fmin(a, b); }
 };
 struct ZslMaxOp {
     template <typename T> __device__ T operator()(T a, T b) const { return a > b ? a : b; }
     __device__ float operator()(float a, float b) const { return fmaxf(a, b); }
+    __device__ double operator()(double a, double b) const { return fmax(a, b); }
 };
 template <typename T, typename Op> __device__ __forceinline__ T zsl_sg_xor_reduce(T v, Op op) {
     for (unsigned int off = warpSize / 2; off > 0; off /= 2) {
@@ -295,8 +297,8 @@ template <typename T> __device__ __forceinline__ T zsl_sg_scan_excl_add(T v) {
     if ((threadIdx.x % warpSize) == 0) excl = T(0);
     return excl;
 }
-template <typename T, typename Op> __device__ __forceinline__ T zsl_wg_reduce(float *scratch_f, unsigned int n, T v, Op op) {
-    T *scratch = reinterpret_cast<T *>(scratch_f);
+template <typename T, typename Op> __device__ __forceinline__ T zsl_wg_reduce(void *scratch_v, unsigned int n, T v, Op op) {
+    T *scratch = reinterpret_cast<T *>(scratch_v);
     __syncthreads();
     scratch[threadIdx.x] = v;
     __syncthreads();
@@ -353,7 +355,7 @@ template <typename T, typename Op> __device__ __forceinline__ T zsl_wg_reduce(fl
         shared_bytes.push(u64::from(shared.len) * c_type_bytes(cty));
     }
     let reduce = if uses_workgroup_reduce {
-        4 * u64::from(block_size)
+        (if reduces_f64(e, &module.types) { 8 } else { 4 }) * u64::from(block_size)
     } else {
         0
     };
@@ -392,7 +394,12 @@ template <typename T, typename Op> __device__ __forceinline__ T zsl_wg_reduce(fl
         }
     }
     if uses_workgroup_reduce {
-        let _ = writeln!(s, "    __shared__ float __zsl_wg_reduce_f32[{block_size}];");
+        let word = if reduces_f64(e, &module.types) {
+            "double"
+        } else {
+            "float"
+        };
+        let _ = writeln!(s, "    __shared__ {word} __zsl_wg_reduce[{block_size}];");
     }
 
     let _ = writeln!(
@@ -939,11 +946,12 @@ fn emit_expr(ctx: &Ctx<'_>, e: &IrExpr) -> Result<String, Diagnostic> {
         IrExpr::LitU32(v) => format!("{v}u"),
         IrExpr::LitU64(v) => format!("{v}ull"),
         IrExpr::LitF32(v) => {
+            let v = *v as f32;
             if v.is_nan() {
                 "__builtin_nanf(\"\")".to_string()
-            } else if *v == f32::INFINITY {
+            } else if v == f32::INFINITY {
                 "__builtin_inff()".to_string()
-            } else if *v == f32::NEG_INFINITY {
+            } else if v == f32::NEG_INFINITY {
                 "(-__builtin_inff())".to_string()
             } else if v.fract() == 0.0 {
                 format!("{v}.0f")
@@ -1284,7 +1292,7 @@ fn emit_expr(ctx: &Ctx<'_>, e: &IrExpr) -> Result<String, Diagnostic> {
                         _ => unreachable!(),
                     };
                     format!(
-                        "zsl_wg_reduce(__zsl_wg_reduce_f32, {}u, {}, {op}())",
+                        "zsl_wg_reduce(__zsl_wg_reduce, {}u, {}, {op}())",
                         ctx.block_size, args_s[0]
                     )
                 }

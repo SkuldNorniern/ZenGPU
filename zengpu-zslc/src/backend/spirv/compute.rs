@@ -56,7 +56,7 @@ use crate::ir::typeck::{
     u8_type, u32_vec_lanes,
 };
 use crate::ir::types::TypeId;
-use crate::ir::validate::check_uniformity;
+use crate::ir::validate::{check_uniformity, reduces_f64};
 use crate::ir::{EntryKind, Module, ParamKind};
 
 mod coop;
@@ -360,7 +360,6 @@ fn lower_compute_inner(module: &Module) -> Result<Vec<u32>, String> {
         None
     };
 
-    let t_ptr_wg_f32 = spv.type_pointer(sc::WORKGROUP, t_f32);
     let explicit = entry.shared.iter().any(|d| d.view_of.is_some());
     if explicit {
         spv.capability(CAP_WG_EXPLICIT_LAYOUT);
@@ -468,7 +467,7 @@ fn lower_compute_inner(module: &Module) -> Result<Vec<u32>, String> {
     }
     let uses_workgroup_reduce = stmts_use_workgroup_reduce(&entry.body);
     let workgroup_reduce_len = local_size[0] * local_size[1] * local_size[2];
-    let workgroup_reduce_var = if uses_workgroup_reduce {
+    let reduce_scratch = if uses_workgroup_reduce {
         if local_size[1] != 1 || local_size[2] != 1 {
             return Err(format!(
                 "ZSL: workgroup_reduce_* requires a 1D workgroup, got local_size {local_size:?}"
@@ -479,17 +478,24 @@ fn lower_compute_inner(module: &Module) -> Result<Vec<u32>, String> {
                 "ZSL: workgroup_reduce_* requires a power-of-two workgroup thread count, got {workgroup_reduce_len}"
             ));
         }
+        let (word, t_word, stride) = if reduces_f64(entry, &module.types) {
+            (f64_id, t_f64, 8)
+        } else {
+            (f32_id, t_f32, 4)
+        };
         let len_const = spv.constant_u32(t_u32, workgroup_reduce_len);
-        let array_ty = spv.type_array(t_f32, len_const);
-        if explicit {
+        let array_ty = spv.type_array(t_word, len_const);
+        let var = if explicit {
             wg_cursor = wg_cursor.next_multiple_of(16);
             let offset = wg_cursor;
-            wg_cursor += workgroup_reduce_len * 4;
-            Some(workgroup_block_var(&mut spv, array_ty, 4, offset))
+            wg_cursor += workgroup_reduce_len * stride;
+            workgroup_block_var(&mut spv, array_ty, stride, offset)
         } else {
             let ptr_ty = spv.type_pointer_global(sc::WORKGROUP, array_ty);
-            Some(spv.global_variable(ptr_ty, sc::WORKGROUP))
-        }
+            spv.global_variable(ptr_ty, sc::WORKGROUP)
+        };
+        let ptr = spv.type_pointer(sc::WORKGROUP, t_word);
+        Some(ReduceScratch { var, ptr, word })
     } else {
         None
     };
@@ -694,10 +700,9 @@ fn lower_compute_inner(module: &Module) -> Result<Vec<u32>, String> {
         group_var,
         subgroup_vars,
         shared,
-        workgroup_reduce_var,
+        reduce_scratch,
         workgroup_reduce_explicit: explicit,
         workgroup_reduce_len,
-        t_ptr_wg_f32,
         local_size,
         const_0_u32,
         locals,
@@ -843,10 +848,9 @@ struct LowerCtx<'a> {
     group_var: Id,
     subgroup_vars: Option<SubgroupVars>,
     shared: HashMap<String, SharedVar>,
-    workgroup_reduce_var: Option<Id>,
+    reduce_scratch: Option<ReduceScratch>,
     workgroup_reduce_explicit: bool,
     workgroup_reduce_len: u32,
-    t_ptr_wg_f32: Id,
     /// Workgroup dimensions, for the linear local index that subgroups and fragment staging are
     /// derived from.
     local_size: [u32; 3],
@@ -1353,7 +1357,7 @@ fn lower_expr(ctx: &mut LowerCtx<'_>, expr: &IrExpr) -> Result<Val, String> {
         }
 
         IrExpr::LitF32(v) => {
-            let id = ctx.spv.constant_f32(ctx.t_f32, *v);
+            let id = ctx.spv.constant_f32(ctx.t_f32, *v as f32);
             Ok(Val { id, ty: ctx.f32_id })
         }
 
@@ -2642,17 +2646,16 @@ fn lower_builtin(ctx: &mut LowerCtx<'_>, func: BuiltinFn, args: &[IrExpr]) -> Re
             }
             let value = lower_expr(ctx, &args[0])?;
             let ty = value.ty;
-            if ![ctx.f32_id, ctx.i32_id, ctx.u32_id].contains(&ty) {
+            if ![ctx.f32_id, ctx.f64_id, ctx.i32_id, ctx.u32_id].contains(&ty) {
                 return Err(format!(
-                    "ZSL: {}() requires an f32, i32 or u32 value",
+                    "ZSL: {}() requires an f32, f64, i32 or u32 value",
                     func.name()
                 ));
             }
-            // The f32 scratch holds integers as their bits.
             let t_val = ctx.spv_ty(ty);
-            let is_float = ty == ctx.f32_id;
-            let var = ctx
-                .workgroup_reduce_var
+            let is_float = ty == ctx.f32_id || ty == ctx.f64_id;
+            let ReduceScratch { var, ptr, word } = ctx
+                .reduce_scratch
                 .expect("stmts_use_workgroup_reduce should have detected this call");
             let n = ctx.workgroup_reduce_len;
 
@@ -2666,13 +2669,9 @@ fn lower_builtin(ctx: &mut LowerCtx<'_>, func: BuiltinFn, args: &[IrExpr]) -> Re
                 .op_control_barrier(barrier_scope, barrier_scope, barrier_semantics);
 
             let chain = reduce_chain(ctx, lid_x);
-            let ptr = ctx.spv.op_access_chain(ctx.t_ptr_wg_f32, var, &chain);
-            let stored = if is_float {
-                value.id
-            } else {
-                ctx.spv.op_bitcast(ctx.t_f32, value.id)
-            };
-            ctx.spv.op_store(ptr, stored);
+            let slot = ctx.spv.op_access_chain(ptr, var, &chain);
+            let stored = into_scratch(ctx, value, word);
+            ctx.spv.op_store(slot, stored);
 
             ctx.spv
                 .op_control_barrier(barrier_scope, barrier_scope, barrier_semantics);
@@ -2689,20 +2688,12 @@ fn lower_builtin(ctx: &mut LowerCtx<'_>, func: BuiltinFn, args: &[IrExpr]) -> Re
                 ctx.spv.label_with_id(true_label);
                 let lid_plus_s = ctx.spv.op_iadd(ctx.t_u32, lid_x, s_const);
                 let chain_lo = reduce_chain(ctx, lid_x);
-                let ptr_lo = ctx.spv.op_access_chain(ctx.t_ptr_wg_f32, var, &chain_lo);
+                let ptr_lo = ctx.spv.op_access_chain(ptr, var, &chain_lo);
                 let ptr_hi = ctx
                     .spv
-                    .op_access_chain(ctx.t_ptr_wg_f32, var, &reduce_chain(ctx, lid_plus_s));
-                let raw_lo = ctx.spv.op_load(ctx.t_f32, ptr_lo);
-                let raw_hi = ctx.spv.op_load(ctx.t_f32, ptr_hi);
-                let (v_lo, v_hi) = if is_float {
-                    (raw_lo, raw_hi)
-                } else {
-                    (
-                        ctx.spv.op_bitcast(t_val, raw_lo),
-                        ctx.spv.op_bitcast(t_val, raw_hi),
-                    )
-                };
+                    .op_access_chain(ptr, var, &reduce_chain(ctx, lid_plus_s));
+                let v_lo = from_scratch(ctx, ptr_lo, word, ty);
+                let v_hi = from_scratch(ctx, ptr_hi, word, ty);
                 let glsl = ctx.glsl_ext;
                 let signed = ty == ctx.i32_id;
                 let combined = match func {
@@ -2723,11 +2714,7 @@ fn lower_builtin(ctx: &mut LowerCtx<'_>, func: BuiltinFn, args: &[IrExpr]) -> Re
                         ctx.spv.op_ext_inst(t_val, glsl, opcode, &[v_lo, v_hi])
                     }
                 };
-                let combined = if is_float {
-                    combined
-                } else {
-                    ctx.spv.op_bitcast(ctx.t_f32, combined)
-                };
+                let combined = into_scratch(ctx, Val { id: combined, ty }, word);
                 ctx.spv.op_store(ptr_lo, combined);
                 ctx.spv.op_branch(merge_label);
 
@@ -2741,14 +2728,9 @@ fn lower_builtin(ctx: &mut LowerCtx<'_>, func: BuiltinFn, args: &[IrExpr]) -> Re
             let zero_const = ctx.spv.constant_u32(ctx.t_u32, 0);
             let ptr_zero = ctx
                 .spv
-                .op_access_chain(ctx.t_ptr_wg_f32, var, &reduce_chain(ctx, zero_const));
-            let raw = ctx.spv.op_load(ctx.t_f32, ptr_zero);
-            let result = if is_float {
-                raw
-            } else {
-                ctx.spv.op_bitcast(t_val, raw)
-            };
-            Ok(Val { id: result, ty })
+                .op_access_chain(ptr, var, &reduce_chain(ctx, zero_const));
+            let id = from_scratch(ctx, ptr_zero, word, ty);
+            Ok(Val { id, ty })
         }
     }
 }
@@ -2815,6 +2797,14 @@ const CAP_WG_EXPLICIT_16BIT: u32 = 4430;
 const NO_CONTRACTION: u32 = 42;
 const GLSL_UNPACK_HALF_2X16: u32 = 62;
 
+/// Shared memory behind `workgroup_reduce_*`: one `word` (f32 or f64) per thread.
+#[derive(Clone, Copy)]
+struct ReduceScratch {
+    var: Id,
+    ptr: Id,
+    word: TypeId,
+}
+
 #[derive(Clone, Copy)]
 struct SharedVar {
     var: Id,
@@ -2835,6 +2825,28 @@ impl SharedVar {
         } else {
             vec![idx]
         }
+    }
+}
+
+/// `val` as the scratch stores it: an f32 word holds integers as their bits, an f64 word converts,
+/// which is exact for every 32-bit value.
+fn into_scratch(ctx: &mut LowerCtx<'_>, val: Val, word: TypeId) -> Id {
+    if val.ty == word || word == ctx.f64_id {
+        coerce(ctx, val, word)
+    } else {
+        ctx.spv.op_bitcast(ctx.t_f32, val.id)
+    }
+}
+
+/// The `ty` value [`into_scratch`] left at `slot`.
+fn from_scratch(ctx: &mut LowerCtx<'_>, slot: Id, word: TypeId, ty: TypeId) -> Id {
+    let t_word = ctx.spv_ty(word);
+    let id = ctx.spv.op_load(t_word, slot);
+    if ty == word || word == ctx.f64_id {
+        coerce(ctx, Val { id, ty: word }, ty)
+    } else {
+        let t_val = ctx.spv_ty(ty);
+        ctx.spv.op_bitcast(t_val, id)
     }
 }
 

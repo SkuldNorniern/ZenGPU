@@ -24,8 +24,19 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    /// Integer operands of `op`. An untyped literal takes the other side's `u64`. Any other mix of
-    /// `u64` and 32-bit values is an error: convert with `u64(…)` or `u32(…)`.
+    /// `expr`, taking on `ty` where it is an untyped literal and `ty` is `u64` or `f64`.
+    pub(super) fn literal_as(&mut self, expr: IrExpr, ty: TypeId) -> IrExpr {
+        if ty == self.types.u64_id() {
+            widen_u64_literal(expr)
+        } else if ty == self.types.f64_id() {
+            widen_f64_literal(expr)
+        } else {
+            expr
+        }
+    }
+
+    /// Operands of `op`. An untyped literal takes the other side's `u64` or `f64`. Any other mix of
+    /// those with 32-bit values is an error: convert with `u64(…)`, `f64(…)` and so on.
     fn int_bin(
         &mut self,
         ctx: &Ctx,
@@ -39,9 +50,12 @@ impl<'a> Parser<'a> {
         let lhs_ty = type_of_compute_expr(&lhs, &tc, &mut self.types);
         let rhs_ty = type_of_compute_expr(&rhs, &tc, &mut self.types);
         if lhs_ty == f64_id || rhs_ty == f64_id {
-            if lhs_ty != rhs_ty {
-                return self
-                    .err("f64 operands must both be f64: write `1.0f64` or convert with `f64(x)`");
+            let (lhs, rhs) = (widen_f64_literal(lhs), widen_f64_literal(rhs));
+            if [&lhs, &rhs]
+                .iter()
+                .any(|e| type_of_compute_expr(e, &tc, &mut self.types) != f64_id)
+            {
+                return self.err("f64 operands must both be f64: convert with `f64(x)`");
             }
             if matches!(op, IrBinOp::BitAnd | IrBinOp::BitOr | IrBinOp::BitXor) {
                 return self.err("`&`, `|` and `^` take integer operands, not f64");
@@ -233,7 +247,7 @@ impl<'a> Parser<'a> {
                 Ok(IrExpr::LitU64(v))
             }
             Some(Tok::Float(v)) => {
-                let v = *v as f32;
+                let v = *v;
                 self.pos += 1;
                 Ok(IrExpr::LitF32(v))
             }
@@ -639,6 +653,17 @@ impl<'a> Parser<'a> {
                 return self.err("i32(x) takes an f32, f64, u32 or i32 value");
             }
         }
+        let f64_id = self.types.f64_id();
+        let tc = ctx.type_ctx();
+        let args = if func == BuiltinFn::F64
+            || args
+                .iter()
+                .any(|a| type_of_compute_expr(a, &tc, &mut self.types) == f64_id)
+        {
+            args.into_iter().map(widen_f64_literal).collect()
+        } else {
+            args
+        };
         self.check_f64_call(ctx, func, &args)?;
         if func == BuiltinFn::Select {
             let tc = ctx.type_ctx();
@@ -772,9 +797,6 @@ impl<'a> Parser<'a> {
                 | BuiltinFn::SubgroupReduceMax
                 | BuiltinFn::SubgroupScanInclusiveAdd
                 | BuiltinFn::SubgroupScanExclusiveAdd
-                | BuiltinFn::WorkgroupReduceAdd
-                | BuiltinFn::WorkgroupReduceMin
-                | BuiltinFn::WorkgroupReduceMax
         );
         if unsupported {
             return self.err(format!("{}() does not take f64 values", func.name()));

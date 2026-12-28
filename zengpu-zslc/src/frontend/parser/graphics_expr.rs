@@ -163,7 +163,7 @@ impl<'a> Parser<'a> {
                 self.parse_g_postfix(ctx, IrExpr::LitU64(v))
             }
             Some(Tok::Float(v)) => {
-                let v = *v as f32;
+                let v = *v;
                 self.pos += 1;
                 self.parse_g_postfix(ctx, IrExpr::LitF32(v))
             }

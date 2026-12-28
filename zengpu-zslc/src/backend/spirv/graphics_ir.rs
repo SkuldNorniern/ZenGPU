@@ -965,7 +965,7 @@ fn lower_value(ctx: &mut Ctx<'_>, expr: &IrExpr) -> R<GVal> {
         }
         IrExpr::LitF64(_) => Err("f64 values are only available in compute shaders".into()),
         IrExpr::LitF32(v) => {
-            let id = ctx.spv.constant_f32(ctx.t_f32, *v);
+            let id = ctx.spv.constant_f32(ctx.t_f32, *v as f32);
             Ok(GVal { id, ty: ctx.f32_id })
         }
         IrExpr::Local(name) => {

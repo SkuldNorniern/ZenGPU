@@ -8,18 +8,47 @@
 
 #![allow(dead_code)]
 
+use std::cell::RefCell;
+
 use crate::frontend::diagnostic::{Diagnostic, DiagnosticCode};
 use crate::frontend::parser::Shader;
 use crate::ir::arena::TypeArena;
-use crate::ir::node::{IrBinOp, IrExpr, IrStmt};
+use crate::ir::node::{BuiltinFn, IrBinOp, IrExpr, IrStmt, stmts_any_expr};
 use crate::ir::typeck::{ComputeTypeCtx, type_of_compute_expr};
 use crate::ir::types::TypeId;
 use crate::ir::uniformity::check_compute_uniformity;
 use crate::ir::{Entry, Module, ParamKind};
 
+/// True if `entry` has a `workgroup_reduce_*` over `f64` values.
+pub(crate) fn reduces_f64(entry: &Entry, types: &TypeArena) -> bool {
+    let ctx = compute_type_ctx(entry);
+    let types = RefCell::new(types.clone());
+    stmts_any_expr(&entry.body, &|e| {
+        let IrExpr::Builtin { func, args } = e else {
+            return false;
+        };
+        let reduces = matches!(
+            func,
+            BuiltinFn::WorkgroupReduceAdd
+                | BuiltinFn::WorkgroupReduceMin
+                | BuiltinFn::WorkgroupReduceMax
+        );
+        let mut types = types.borrow_mut();
+        reduces
+            && args
+                .iter()
+                .any(|a| type_of_compute_expr(a, &ctx, &mut types) == types.f64_id())
+    })
+}
+
 fn compute_type_ctx(entry: &Entry) -> ComputeTypeCtx {
     let mut ctx = ComputeTypeCtx {
         locals: entry.locals.iter().cloned().collect(),
+        shared: entry
+            .shared
+            .iter()
+            .map(|d| (d.name.clone(), d.elem))
+            .collect(),
         ..Default::default()
     };
     for p in &entry.params {

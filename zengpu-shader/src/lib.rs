@@ -78,8 +78,10 @@
 //! ## `f64`
 //!
 //! A scalar, local, shared and buffer element type in compute, on HIP, CUDA, and Vulkan with
-//! `Features::FLOAT64`. Metal refuses it. Literals are `1.5f64`, and conversion is explicit, as in
-//! `f64(x)` or `f32(x)`. Push constants, atomics and reductions have no `f64`.
+//! `Features::FLOAT64`. Metal refuses it. A plain literal such as `1.5` takes `f64` next to an `f64`
+//! value, at full precision, so one kernel text serves `type T = f32` and `f64`. Anything else is
+//! converted explicitly, as in `f64(x)` or `f32(x)`. `workgroup_reduce_*` takes `f64`. Push constants,
+//! atomics and subgroup reductions do not.
 //!
 //! It works with arithmetic, comparisons, `fma`, `abs`, `sign`, `min`, `max`, `clamp`, `mix`, `floor`,
 //! `ceil`, `fract`, `round_even`, `sqrt`, `rsqrt`, `exp`, `log`, `pow` and `tanh`. Vulkan computes the

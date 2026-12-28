@@ -1006,19 +1006,19 @@ int main() {{
         let msl_source = msl::lower_compute(&module)
             .expect("lower workgroup reduce to MSL")
             .source;
-        assert!(hip_source.contains("__shared__ float __zsl_wg_reduce_f32[256]"));
+        assert!(hip_source.contains("__shared__ float __zsl_wg_reduce[256]"));
         assert!(hip_source.contains("fminf(__zsl_v, __zsl_o)"));
         assert!(hip_source.contains("fmaxf(__zsl_v, __zsl_o)"));
-        assert!(hip_source.contains("zsl_wg_reduce<256u, float>(__zsl_wg_reduce_f32, "));
-        assert!(cuda_source.contains("__shared__ float __zsl_wg_reduce_f32[256]"));
-        assert!(cuda_source.contains("zsl_wg_reduce(__zsl_wg_reduce_f32, 256u, "));
+        assert!(hip_source.contains("zsl_wg_reduce<256u, float>(__zsl_wg_reduce, "));
+        assert!(cuda_source.contains("__shared__ float __zsl_wg_reduce[256]"));
+        assert!(cuda_source.contains("zsl_wg_reduce(__zsl_wg_reduce, 256u, "));
         assert!(cuda_source.contains("__syncthreads()"));
-        assert!(msl_source.contains("threadgroup float __zsl_wg_reduce_f32[256]"));
+        assert!(msl_source.contains("threadgroup float __zsl_wg_reduce[256]"));
         assert!(
-            msl_source.contains("zsl_wg_reduce<1, float>(__zsl_wg_reduce_f32, __zsl_lid.x, 256u, ")
+            msl_source.contains("zsl_wg_reduce<1, float>(__zsl_wg_reduce, __zsl_lid.x, 256u, ")
         );
         assert!(
-            msl_source.contains("zsl_wg_reduce<2, float>(__zsl_wg_reduce_f32, __zsl_lid.x, 256u, ")
+            msl_source.contains("zsl_wg_reduce<2, float>(__zsl_wg_reduce, __zsl_lid.x, 256u, ")
         );
         assert!(!msl_source.contains("({"));
         assert!(msl_source.contains("threadgroup_barrier(mem_flags::mem_threadgroup)"));
@@ -1144,10 +1144,10 @@ int main() {{
         let cuda_source = cuda::lower_compute(&module).expect("lower to CUDA").source;
         assert!(hip_source.contains("auto __zsl_v = (v + o);"));
         assert!(hip_source.contains("auto __zsl_v = off;"));
-        assert!(hip_source.contains("zsl_wg_reduce<64u, float>(__zsl_wg_reduce_f32, v, "));
+        assert!(hip_source.contains("zsl_wg_reduce<64u, float>(__zsl_wg_reduce, v, "));
         assert!(cuda_source.contains("zsl_sg_xor_reduce((v + o), ZslAddOp())"));
         assert!(cuda_source.contains("zsl_sg_scan_incl_add(off)"));
-        assert!(cuda_source.contains("zsl_wg_reduce(__zsl_wg_reduce_f32, 64u, v, ZslAddOp())"));
+        assert!(cuda_source.contains("zsl_wg_reduce(__zsl_wg_reduce, 64u, v, ZslAddOp())"));
         for src in [&hip_source, &cuda_source] {
             assert!(!src.contains("auto v ="));
             assert!(!src.contains("auto o ="));
@@ -1176,7 +1176,7 @@ int main() {{
             let IrStmt::AssignBuffer { value: slot, .. } = &mut module.entry.body[0] else {
                 panic!("expected a buffer store as the first statement");
             };
-            *slot = IrExpr::LitF32(value);
+            *slot = IrExpr::LitF32(f64::from(value));
             let hip_source = hip::lower_compute(&module).expect("lower to HIP").source;
             let cuda_source = cuda::lower_compute(&module).expect("lower to CUDA").source;
             assert!(hip_source.contains(expected), "HIP: {hip_source}");
@@ -1507,14 +1507,13 @@ int main() {{
     #[test]
     fn f64_never_mixes_with_f32_silently() {
         for body in [
-            "out[id.x] = a[id.x] + 1.0",
+            "out[id.x] = a[id.x] + f32(1.0)",
             "out[id.x] = a[id.x] * f32(a[id.x])",
             "let z: f32 = a[id.x]",
-            "out[id.x] = min(a[id.x], 1.0)",
+            "out[id.x] = min(a[id.x], f32(1.0))",
             "out[id.x] = f64(a[id.x]) + 1",
             "out[id.x] = a[id.x] << 1u",
             "out[id.x] = fast_exp(a[id.x])",
-            "out[id.x] = workgroup_reduce_add(a[id.x])",
         ] {
             let src = format!(
                 "@workgroup_size(64)\nkernel k(a: device buffer<f64>, out: device mut buffer<f64>, id: global_id) {{ {body} }}"
@@ -1523,6 +1522,51 @@ int main() {{
         }
         let atomic = "@workgroup_size(64)\nkernel k(a: device mut buffer<f64>, id: global_id) { atomic_add(a, id.x, 1.0f64) }";
         assert!(parse_compute(atomic).is_err());
+    }
+
+    #[test]
+    fn plain_float_literals_take_an_f64_operand_at_full_width() {
+        let kernel = |one_tenth: &str, neg: &str| {
+            format!(
+                "@workgroup_size(64)
+                 kernel k(a: device buffer<f64>, out: device mut buffer<f64>, id: global_id) {{
+                     let x = a[id.x]
+                     let y: f64 = {one_tenth}
+                     y = select(x > {one_tenth}, {neg}, max(x, {one_tenth}))
+                     out[id.x] = f64({one_tenth}) + y * ({neg})
+                 }}"
+            )
+        };
+        let plain = parse_compute(&kernel("0.1", "0.0 - 1.7")).expect("plain literals");
+        let typed = parse_compute(&kernel("0.1f64", "0.0f64 - 1.7f64")).expect("f64 literals");
+        assert_eq!(
+            cuda::lower_compute(&plain).expect("CUDA").source,
+            cuda::lower_compute(&typed).expect("CUDA").source,
+        );
+        assert_eq!(
+            spirv::lower_compute(&plain).expect("SPIR-V"),
+            spirv::lower_compute(&typed).expect("SPIR-V"),
+        );
+    }
+
+    #[test]
+    fn workgroup_reduce_takes_f64_next_to_32_bit_values() {
+        let src = "@workgroup_size(64)
+            kernel k(a: device buffer<f64>, out: device mut buffer<f64>, n: device mut buffer<u32>, id: global_id) {
+                let total = workgroup_reduce_add(a[id.x])
+                let top = workgroup_reduce_max(a[id.x])
+                let lanes = workgroup_reduce_add(local_id().x)
+                out[id.x] = total + top
+                n[id.x] = lanes
+            }";
+        let module = parse_compute(src).expect("parse");
+        validate(&spirv::lower_compute(&module).expect("SPIR-V"));
+        for source in [
+            hip::lower_compute(&module).expect("HIP").source,
+            cuda::lower_compute(&module).expect("CUDA").source,
+        ] {
+            assert!(source.contains("__shared__ double __zsl_wg_reduce[64]"));
+        }
     }
 
     #[test]

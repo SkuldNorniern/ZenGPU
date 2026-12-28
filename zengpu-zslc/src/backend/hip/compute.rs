@@ -16,7 +16,7 @@ use crate::ir::typeck::{
     u32_vec_lanes,
 };
 use crate::ir::types::{FloatFormat, IntWidth, Signedness, Type, TypeId};
-use crate::ir::validate::check_uniformity;
+use crate::ir::validate::{check_uniformity, reduces_f64};
 use crate::ir::{EntryKind, Module, Mutability, ParamKind};
 
 mod frag;
@@ -259,10 +259,10 @@ __device__ __forceinline__ unsigned int zsl_load_u32_at(const unsigned int* w, u
 }
 // One exchange between the waves, then shuffles inside each. Pairs the lanes N/2, N/4, .. 1 apart.
 template <unsigned int N, typename T, typename Op>
-__device__ __forceinline__ T zsl_wg_reduce(float* scratch_f, T v, Op op) {
+__device__ __forceinline__ T zsl_wg_reduce(void* scratch_v, T v, Op op) {
     const unsigned int width = warpSize;
     if (N > width) {
-        T* scratch = reinterpret_cast<T*>(scratch_f);
+        T* scratch = reinterpret_cast<T*>(scratch_v);
         __syncthreads();
         scratch[threadIdx.x] = v;
         __syncthreads();
@@ -368,7 +368,12 @@ __device__ __forceinline__ unsigned int zsl_byte_perm(unsigned int a, unsigned i
         }
     }
     if uses_workgroup_reduce {
-        let _ = writeln!(s, "    __shared__ float __zsl_wg_reduce_f32[{block_size}];");
+        let word = if reduces_f64(e, &module.types) {
+            "double"
+        } else {
+            "float"
+        };
+        let _ = writeln!(s, "    __shared__ {word} __zsl_wg_reduce[{block_size}];");
     }
 
     let _ = writeln!(
@@ -889,11 +894,12 @@ fn emit_expr(ctx: &Ctx<'_>, e: &IrExpr) -> Result<String, Diagnostic> {
         IrExpr::LitU32(v) => format!("{v}u"),
         IrExpr::LitU64(v) => format!("{v}ull"),
         IrExpr::LitF32(v) => {
+            let v = *v as f32;
             if v.is_nan() {
                 "__builtin_nanf(\"\")".to_string()
-            } else if *v == f32::INFINITY {
+            } else if v == f32::INFINITY {
                 "__builtin_inff()".to_string()
-            } else if *v == f32::NEG_INFINITY {
+            } else if v == f32::NEG_INFINITY {
                 "(-__builtin_inff())".to_string()
             } else if v.fract() == 0.0 {
                 format!("{v}.0f")
@@ -1235,25 +1241,28 @@ fn emit_expr(ctx: &Ctx<'_>, e: &IrExpr) -> Result<String, Diagnostic> {
                 BuiltinFn::WorkgroupReduceAdd
                 | BuiltinFn::WorkgroupReduceMin
                 | BuiltinFn::WorkgroupReduceMax => {
-                    // The float scratch holds any 32-bit operand type.
-                    let float = expr_is_f32(ctx, &args[0]);
-                    let cty = if float {
+                    // A float scratch holds any 32-bit operand type, a double one any at all.
+                    let cty = if expr_is_f64(ctx, &args[0]) {
+                        "double"
+                    } else if expr_is_f32(ctx, &args[0]) {
                         "float"
                     } else if is_i32(ctx, &args[0]) {
                         "int"
                     } else {
                         "unsigned int"
                     };
-                    let combine = match (func, float) {
+                    let combine = match (func, cty) {
                         (BuiltinFn::WorkgroupReduceAdd, _) => "__zsl_v + __zsl_o",
-                        (BuiltinFn::WorkgroupReduceMin, true) => "fminf(__zsl_v, __zsl_o)",
-                        (BuiltinFn::WorkgroupReduceMax, true) => "fmaxf(__zsl_v, __zsl_o)",
-                        (BuiltinFn::WorkgroupReduceMin, false) => "min(__zsl_v, __zsl_o)",
-                        (BuiltinFn::WorkgroupReduceMax, false) => "max(__zsl_v, __zsl_o)",
+                        (BuiltinFn::WorkgroupReduceMin, "float") => "fminf(__zsl_v, __zsl_o)",
+                        (BuiltinFn::WorkgroupReduceMin, "double") => "fmin(__zsl_v, __zsl_o)",
+                        (BuiltinFn::WorkgroupReduceMax, "float") => "fmaxf(__zsl_v, __zsl_o)",
+                        (BuiltinFn::WorkgroupReduceMax, "double") => "fmax(__zsl_v, __zsl_o)",
+                        (BuiltinFn::WorkgroupReduceMin, _) => "min(__zsl_v, __zsl_o)",
+                        (BuiltinFn::WorkgroupReduceMax, _) => "max(__zsl_v, __zsl_o)",
                         _ => unreachable!(),
                     };
                     format!(
-                        "zsl_wg_reduce<{}u, {cty}>(__zsl_wg_reduce_f32, {}, []({cty} __zsl_v, {cty} __zsl_o) {{ return {combine}; }})",
+                        "zsl_wg_reduce<{}u, {cty}>(__zsl_wg_reduce, {}, []({cty} __zsl_v, {cty} __zsl_o) {{ return {combine}; }})",
                         ctx.block_size, args_s[0]
                     )
                 }

@@ -531,13 +531,10 @@ impl<'a> Parser<'a> {
                         None => rhs,
                     };
                     self.check_frag_assign(ctx, &name, &rhs)?;
-                    let u64_id = self.types.u64_id();
-                    let rhs = if ctx.locals.get(&name) == Some(&u64_id) {
-                        widen_u64_literal(rhs)
-                    } else {
-                        rhs
-                    };
+                    let mut rhs = rhs;
                     if let Some(&local_ty) = ctx.locals.get(&name) {
+                        rhs = self.literal_as(rhs, local_ty);
+                        let u64_id = self.types.u64_id();
                         let rhs_ty = type_of_compute_expr(&rhs, &ctx.type_ctx(), &mut self.types);
                         if (local_ty == u64_id || rhs_ty == u64_id) && rhs_ty != local_ty {
                             return self
@@ -573,12 +570,7 @@ impl<'a> Parser<'a> {
                     let f32_id = self.types.f32_id();
                     let i8_id = self.types.intern(i8_type());
                     let u8_id = self.types.intern(u8_type());
-                    let u64_id = self.types.u64_id();
-                    let rhs = if buffer.elem == u64_id {
-                        widen_u64_literal(rhs)
-                    } else {
-                        rhs
-                    };
+                    let rhs = self.literal_as(rhs, buffer.elem);
                     let expected = if buffer.elem == bf16_id || buffer.elem == f16_id {
                         f32_id
                     } else if buffer.elem == i8_id {
@@ -605,6 +597,7 @@ impl<'a> Parser<'a> {
                         return self.err(format!("`{name}` is not a declared shared array"));
                     };
                     let expected = storage_value_type(&mut self.types, elem);
+                    let rhs = self.literal_as(rhs, expected);
                     if type_of_compute_expr(&rhs, &ctx.type_ctx(), &mut self.types) != expected {
                         return self.err(format!(
                             "assignment to shared array<{}> has incompatible value type",
@@ -625,6 +618,7 @@ impl<'a> Parser<'a> {
                     let Some((elem, _)) = elem else {
                         return self.err(format!("`{array}` is not a private array"));
                     };
+                    let rhs = self.literal_as(rhs, elem);
                     if type_of_compute_expr(&rhs, &ctx.type_ctx(), &mut self.types) != elem {
                         return self.err(format!(
                             "assignment to `{array}` has a different element type"
@@ -682,6 +676,7 @@ impl<'a> Parser<'a> {
                 rename.insert(param.name.clone(), arg_name);
             } else {
                 let arg_expr = self.parse_expr(ctx)?;
+                let arg_expr = self.literal_as(arg_expr, param.ty);
                 if type_of_compute_expr(&arg_expr, &ctx.type_ctx(), &mut self.types) != param.ty {
                     return self.err(format!(
                         "argument for parameter `{}` has the wrong type",
@@ -897,13 +892,11 @@ impl<'a> Parser<'a> {
 
         let init = self.parse_expr(ctx)?;
         let u64_id = self.types.u64_id();
-        let init = if annot == Some(u64_id) {
-            widen_u64_literal(init)
-        } else {
-            init
-        };
         let init = match annot {
-            Some(ty) => self.frag_load_for(ctx, init, ty),
+            Some(ty) => {
+                let init = self.literal_as(init, ty);
+                self.frag_load_for(ctx, init, ty)
+            }
             None => init,
         };
         let is_zero_acc = matches!(

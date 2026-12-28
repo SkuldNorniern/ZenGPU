@@ -478,7 +478,7 @@ fn emit_expr(ctx: &Ctx<'_>, expr: &IrExpr) -> Result<String, Diagnostic> {
         IrExpr::FragLoad { .. } => return Err(super::compute::frag_unsupported("frag_load")),
         IrExpr::LitU32(v) => format!("{v}u"),
         IrExpr::LitU64(_) => return Err(u64_graphics_unsupported()),
-        IrExpr::LitF32(v) => super::compute::msl_float(*v),
+        IrExpr::LitF32(v) => super::compute::msl_float(*v as f32),
         IrExpr::LitF64(_) => return Err(super::compute::f64_unsupported()),
         IrExpr::Local(n) => n.clone(),
         IrExpr::Input(n) if ctx.builtins.contains(n.as_str()) => n.clone(),

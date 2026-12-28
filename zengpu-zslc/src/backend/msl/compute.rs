@@ -336,10 +336,7 @@ inline uint zsl_byte_perm(uint a, uint b, uint sel) {
         }
     }
     if uses_workgroup_reduce {
-        let _ = writeln!(
-            s,
-            "    threadgroup float __zsl_wg_reduce_f32[{block_size}];"
-        );
+        let _ = writeln!(s, "    threadgroup float __zsl_wg_reduce[{block_size}];");
     }
 
     let type_ctx = ComputeTypeCtx {
@@ -790,7 +787,7 @@ fn emit_expr(ctx: &Ctx<'_>, expr: &IrExpr) -> Result<String, Diagnostic> {
         }
         IrExpr::LitU32(v) => format!("{v}u"),
         IrExpr::LitU64(v) => format!("{v}ul"),
-        IrExpr::LitF32(v) => msl_float(*v),
+        IrExpr::LitF32(v) => msl_float(*v as f32),
         IrExpr::LitF64(_) => return Err(f64_unsupported()),
         IrExpr::Local(n) => n.clone(),
         IrExpr::ScalarParam(n) => format!("pc.{n}"),
@@ -959,7 +956,7 @@ fn emit_expr(ctx: &Ctx<'_>, expr: &IrExpr) -> Result<String, Diagnostic> {
                     };
                     let cty = scalar_c_type(ctx, expr_type(ctx, expr));
                     format!(
-                        "zsl_wg_reduce<{op}, {cty}>(__zsl_wg_reduce_f32, __zsl_lid.x, {}u, {cty}({}))",
+                        "zsl_wg_reduce<{op}, {cty}>(__zsl_wg_reduce, __zsl_lid.x, {}u, {cty}({}))",
                         ctx.block_size, a[0]
                     )
                 }

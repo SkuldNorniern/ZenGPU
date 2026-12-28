@@ -10,9 +10,9 @@ pub enum IrExpr {
     LitU32(u32),
     /// Typed as `u64`. Written with the `u64` suffix.
     LitU64(u64),
-    /// Typed as `f32`.
-    LitF32(f32),
-    /// Typed as `f64`. Written with the `f64` suffix.
+    /// Typed as `f32`. Holds the value as written, which is what an `f64` operand takes.
+    LitF32(f64),
+    /// Typed as `f64`. Written with the `f64` suffix, or next to an `f64` value.
     LitF64(f64),
     Local(String),
     ScalarParam(String),

@@ -22,6 +22,31 @@ pub(super) fn widen_u64_literal(expr: IrExpr) -> IrExpr {
     }
 }
 
+/// Float literals become `f64`, and so does arithmetic on nothing but them, as in `0.0 - 1.5`.
+/// Other expressions are unchanged.
+pub(super) fn widen_f64_literal(expr: IrExpr) -> IrExpr {
+    fn literal(expr: &IrExpr) -> bool {
+        match expr {
+            IrExpr::LitF32(_) => true,
+            IrExpr::Neg(inner) => literal(inner),
+            IrExpr::Binary { op, lhs, rhs } => {
+                use IrBinOp::{Add, Div, Mul, Rem, Sub};
+                matches!(op, Add | Sub | Mul | Div | Rem) && literal(lhs) && literal(rhs)
+            }
+            _ => false,
+        }
+    }
+    fn widen(expr: IrExpr) -> IrExpr {
+        match expr {
+            IrExpr::LitF32(v) => IrExpr::LitF64(v),
+            IrExpr::Neg(inner) => IrExpr::Neg(Box::new(widen(*inner))),
+            IrExpr::Binary { op, lhs, rhs } => bin(op, widen(*lhs), widen(*rhs)),
+            other => other,
+        }
+    }
+    if literal(&expr) { widen(expr) } else { expr }
+}
+
 /// Renames `Local`s per `map`. Names absent from `map` stay as they are.
 ///
 /// Also inlines `fn` bodies at call sites.
