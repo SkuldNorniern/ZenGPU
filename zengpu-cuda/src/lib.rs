@@ -5734,9 +5734,29 @@ mod kernel_calls {
     use std::sync::Arc;
 
     use zengpu_hal::{AdapterRequest, DeviceRequest, GpuDevice, GpuInstance};
-    use zengpu_shader::{Batch, Buffer, zsl};
+    use zengpu_shader::{Batch, Buffer, ZslType, zsl};
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq, ZslType)]
+    struct Particle {
+        pos: [f32; 3],
+        side: i32,
+    }
 
     zsl! {
+        /// Swaps neighbours through shared memory and moves them.
+        @workgroup_size(16)
+        kernel swap(all: device mut buffer<Particle>, by: Particle, id: global_id) {
+            shared near: array<Particle, 16>
+            let i = local_id().x
+            near[i] = all[id.x]
+            barrier()
+            let p = near[i ^ 1]
+            for k in 0..3 { p.pos[k] = p.pos[k] + by.pos[1] }
+            p.side = p.side * by.side
+            all[id.x] = p
+        }
+
         @workgroup_size(256)
         kernel ramp(out: device mut buffer<f32>, k: f32, from: i32, id: global_id) {
             out[id.x] = f32(i32(id.x) + from) * k
@@ -5758,6 +5778,29 @@ mod kernel_calls {
                 out[group_id().x] = sum
             }
         }
+    }
+
+    #[test]
+    fn structs_keep_their_layout() {
+        let Some(adapter) = crate::CudaInstance::new().request_adapter(AdapterRequest::default())
+        else {
+            return;
+        };
+        let device: Arc<dyn GpuDevice> = adapter.open(DeviceRequest::default()).unwrap().into();
+        let particle = |i: i32, by: f32, side: i32| Particle {
+            pos: [i as f32 + by, by, 0.5 + by],
+            side: (i - 9) * side,
+        };
+        let from: Vec<_> = (0..32).map(|i| particle(i, 0.0, 1)).collect();
+        let all = Buffer::from_slice(&device, &from).unwrap();
+        let by = Particle {
+            pos: [9.0, 2.0, 9.0],
+            side: -2,
+        };
+        let swap = swap::kernel(&device).unwrap();
+        swap.run_groups(2, swap::Args { all: &all, by }).unwrap();
+        let want: Vec<_> = (0..32).map(|i| particle(i ^ 1, 2.0, -2)).collect();
+        assert_eq!(all.read().unwrap(), want);
     }
 
     #[test]

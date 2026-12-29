@@ -57,7 +57,10 @@ impl Source {
                     self.push(close, g.span_close());
                     self.text.push(' ');
                 }
-                TokenTree::Ident(i) => self.word(&i.to_string(), i.span()),
+                TokenTree::Ident(i) => {
+                    let name = i.to_string();
+                    self.word(name.strip_prefix("r#").unwrap_or(&name), i.span());
+                }
                 TokenTree::Literal(l) => self.word(&l.to_string(), l.span()),
             }
         }

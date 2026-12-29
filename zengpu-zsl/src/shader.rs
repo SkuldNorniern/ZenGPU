@@ -1,11 +1,11 @@
 //! Lowers one entry point for every backend and writes it as a `ZslShader` literal.
 
-use proc_macro::{Span, TokenStream};
+use proc_macro::{Delimiter, Group, Ident, Punct, Spacing, Span, TokenStream, TokenTree};
 
 use zengpu_zslc::backend;
 use zengpu_zslc::frontend::lex::lex;
 use zengpu_zslc::frontend::params;
-use zengpu_zslc::frontend::parser::{Item, Shader, parse_items};
+use zengpu_zslc::frontend::parser::{Item, Shader, missing_type, parse_items};
 use zengpu_zslc::ir::arena::TypeArena;
 use zengpu_zslc::ir::layout::LayoutKind;
 use zengpu_zslc::ir::reflection::{ModuleReflection, reflect_compute, reflect_graphics};
@@ -14,6 +14,31 @@ use zengpu_zslc::ir::{Backend, EntryKind};
 
 use crate::source::Source;
 use crate::tokens;
+
+/// Why a macro call ends early.
+pub enum Stop {
+    /// It first needs the Rust type this code asks for.
+    Fetch(TokenStream),
+    Failed(String, Span),
+}
+
+impl From<(String, Span)> for Stop {
+    fn from((msg, at): (String, Span)) -> Self {
+        Self::Failed(msg, at)
+    }
+}
+
+/// `name! { zsl name input }`: the macro `ZslType` made for the type `name`.
+fn fetch(name: &str, at: Span, zsl: &str, input: TokenStream) -> TokenStream {
+    let ident = |text: &str| TokenTree::Ident(Ident::new(text, at));
+    let mut args = TokenStream::from_iter([ident(zsl), ident(name)]);
+    args.extend(input);
+    TokenStream::from_iter([
+        ident(name),
+        TokenTree::Punct(Punct::new('!', Spacing::Alone)),
+        TokenTree::Group(Group::new(Delimiter::Brace, args)),
+    ])
+}
 
 /// The parsed entry points of a macro call.
 pub struct Block {
@@ -24,12 +49,16 @@ pub struct Block {
 }
 
 impl Block {
-    pub fn parse(input: TokenStream) -> Result<Self, (String, Span)> {
+    /// `Err` holds the code that comes back to `zsl`, the macro read, with a type it named.
+    pub fn parse(input: TokenStream, zsl: &str) -> Result<Self, Stop> {
+        let source = Source::new(input.clone());
+        if let Some((name, at)) = missing_type(&source.text) {
+            return Err(Stop::Fetch(fetch(&name, source.span(at), zsl, input)));
+        }
         let written = input.to_string();
-        let source = Source::new(input);
         let items = parse_items(&source.text, &[]).map_err(|e| {
             let at = e.at.map_or_else(Span::call_site, |at| source.span(at));
-            (format!("ZSL: {}", e.msg), at)
+            Stop::Failed(format!("ZSL: {}", e.msg), at)
         })?;
         let declares = lex(&source.text).is_ok_and(|toks| params::declared(&toks));
         Ok(Self {
@@ -50,15 +79,16 @@ impl Block {
 }
 
 /// The one entry point in `input` as a value.
-pub fn expand(input: TokenStream) -> Result<TokenStream, (String, Span)> {
-    let block = Block::parse(input)?;
+pub fn expand(input: TokenStream) -> Result<TokenStream, Stop> {
+    let block = Block::parse(input, "zsl_shader")?;
     if let Some(second) = block.items.get(1) {
-        return Err((
+        return Err(Stop::Failed(
             "ZSL: `zsl_shader!` takes one entry point; `zsl!` takes many".into(),
             block.source.span(second.at),
         ));
     }
-    tokens(&block.literal(&block.items[0], &block.params)?).map_err(|msg| (msg, Span::call_site()))
+    tokens(&block.literal(&block.items[0], &block.params)?)
+        .map_err(|msg| Stop::Failed(msg, Span::call_site()))
 }
 
 type Outcome<T> = Result<T, String>;

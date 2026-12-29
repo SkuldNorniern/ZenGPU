@@ -7,8 +7,9 @@
 //!
 //! Grammar (compute slice):
 //! ```text
-//! module    := ("module" dotted)? constant* (push | fn | entry)*
+//! module    := ("module" dotted)? constant* (struct | push | fn | entry)*
 //! constant  := see [`crate::frontend::params`]
+//! struct    := see `structs`
 //! push      := "push" Ident "{" (Ident ":" scalar)* "}"
 //! entry     := attr* ("pub" ("(" Ident ")")?)? "kernel" Ident "(" params ")" block
 //! attr      := "@" "workgroup_size" "(" Int ("," Int)* ")"
@@ -33,6 +34,7 @@ mod graphics_expr;
 mod inference;
 mod rewrite;
 mod state;
+mod structs;
 mod types;
 
 #[allow(unused_imports)]
@@ -58,10 +60,12 @@ use graphics_expr::*;
 use inference::*;
 use rewrite::*;
 use state::*;
+use structs::*;
 #[allow(unused_imports)]
 use types::*;
 
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use crate::frontend::lex::{Tok, Token, lex};
 use crate::frontend::params;
@@ -96,6 +100,8 @@ pub struct Item {
     /// Byte offset of the name.
     pub at: usize,
     pub shader: Shader,
+    /// Params that are structs, or buffers of them, and the struct's name.
+    pub structs: Vec<(String, String)>,
 }
 
 /// Every entry point in `src`, in order. They share its constants, push blocks and functions.
@@ -106,6 +112,31 @@ pub fn parse_items(src: &str, set: &[(&str, params::Value)]) -> Result<Vec<Item>
     })?;
     let toks = params::resolve(toks, set)?;
     Parser::new(&toks).parse_items()
+}
+
+/// Where `src` names a type it does not declare, as `buffer<Particle>` or `p: Particle`: the
+/// first such capitalized name and its byte offset.
+pub fn missing_type(src: &str) -> Option<(String, usize)> {
+    let toks = params::resolve(lex(src).ok()?, &[]).ok()?;
+    let tok = |i: usize| toks.get(i).map(|t| &t.tok);
+    let ident = |i: usize| match tok(i) {
+        Some(Tok::Ident(name)) => Some(name.as_str()),
+        _ => None,
+    };
+    let declared = |name: &str| {
+        (1..toks.len())
+            .any(|i| ident(i) == Some(name) && matches!(ident(i - 1), Some("struct" | "push")))
+    };
+    (1..toks.len()).find_map(|i| {
+        let name = ident(i)?;
+        let typed = match tok(i - 1) {
+            Some(Tok::Colon) => true,
+            Some(Tok::Lt) => i > 1 && matches!(ident(i - 2), Some("buffer" | "array")),
+            _ => false,
+        };
+        let capital = name.starts_with(|c: char| c.is_ascii_uppercase());
+        (typed && capital && !declared(name)).then(|| (name.to_string(), toks[i].span.start))
+    })
 }
 
 /// The one entry point in `src`.
@@ -136,6 +167,7 @@ struct Parser<'a> {
     pos: usize,
     /// Field types. Graphics allows a superset, and compute narrows them to scalars.
     pushes: HashMap<String, Vec<(String, TypeId)>>,
+    structs: HashMap<String, Rc<Struct>>,
     /// Compute `fn`s, always inlined at their call site. SPIR-V never sees a call.
     functions: HashMap<String, FunctionDef>,
     /// Per-call-site counter that keeps inlined locals from colliding.
@@ -149,6 +181,7 @@ impl<'a> Parser<'a> {
             toks,
             pos: 0,
             pushes: HashMap::new(),
+            structs: HashMap::new(),
             functions: HashMap::new(),
             call_counter: 0,
             types: TypeArena::new(),

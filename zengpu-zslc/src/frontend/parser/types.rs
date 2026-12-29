@@ -92,13 +92,23 @@ impl<'a> Parser<'a> {
                 return self.err("expected `buffer` in device buffer type");
             }
             self.expect(&Tok::Lt, "`<` in buffer<…>")?;
-            let elem = self.parse_buffer_elem_type()?;
+            let def = self.eat_struct();
+            let elem = match &def {
+                Some(def) => def.word,
+                None => self.parse_buffer_elem_type()?,
+            };
             self.expect(&Tok::Gt, "`>` in buffer<…>")?;
             if elem == self.types.bool_id() {
                 return self.err("buffer<bool> is not supported");
             }
-            ctx.buffers
-                .insert(name.to_string(), BufferSymbol { writable, elem });
+            if let Some(def) = def {
+                let kind = StructKind::Buffer { writable };
+                ctx.structs
+                    .insert(name.to_string(), StructSymbol { def, kind });
+            } else {
+                ctx.buffers
+                    .insert(name.to_string(), BufferSymbol { writable, elem });
+            }
             params.push(PendingParam {
                 name: name.to_string(),
                 kind: PendingParamKind::Buffer {
@@ -148,11 +158,13 @@ impl<'a> Parser<'a> {
                 kind: PendingParamKind::Scalar(ty),
             });
             Ok(())
+        } else if let Some(def) = self.eat_struct() {
+            self.struct_param(ctx, name, def, params)
         } else {
             let struct_name = self.ident()?;
             let Some(fields) = self.pushes.get(&struct_name).cloned() else {
                 return self.err_last(format!(
-                    "unknown type `{struct_name}` (no matching push block)"
+                    "unknown type `{struct_name}` (no struct or push block of that name)"
                 ));
             };
             if ctx.push_param.is_some() {

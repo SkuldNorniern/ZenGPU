@@ -10,110 +10,42 @@ use std::env;
 use std::fs::read_to_string;
 use std::path::Path;
 
+mod derive;
 mod item;
 mod shader;
 mod source;
 
-/// Derives `to_scalars()` for a push struct: fields `u32`, `i32` or `f32` only, in declaration
-/// order. Result goes to `Bindings::scalars`. Import via `use zengpu_shader::ZslPushConst;`.
-#[proc_macro_derive(ZslPushConst)]
-pub fn derive_zsl_push_const(input: TokenStream) -> TokenStream {
-    match push_const_impl(input) {
-        Ok(ts) => ts,
-        Err(msg) => compile_error_tokens(&msg, Span::call_site()),
-    }
-}
+use shader::Stop;
 
-/// Hand-rolled derive, no `syn`/`quote`. `ZslMat4` expands to 16 column-major `Scalar::F32`.
-#[allow(clippy::unwrap_used)]
-fn push_const_impl(input: TokenStream) -> Result<TokenStream, String> {
-    use proc_macro::{Delimiter, TokenTree};
-
-    let mut it = input.into_iter();
-    let mut name: Option<String> = None;
-    let mut fields: Option<proc_macro::Group> = None;
-    while let Some(tt) = it.next() {
-        if let TokenTree::Ident(id) = &tt
-            && id.to_string() == "struct"
-        {
-            match it.next() {
-                Some(TokenTree::Ident(n)) => name = Some(n.to_string()),
-                _ => return Err("ZslPushConst: expected a struct name".into()),
-            }
-            for tt2 in it.by_ref() {
-                if let TokenTree::Group(g) = tt2 {
-                    if g.delimiter() == Delimiter::Brace {
-                        fields = Some(g);
-                    }
-                    break;
-                }
-            }
-            break;
-        }
-    }
-    let name = name.ok_or("ZslPushConst only supports structs")?;
-    let fields = fields.ok_or("ZslPushConst requires a struct with named fields")?;
-
-    let mut exprs: Vec<String> = Vec::new();
-    let mut toks = fields.stream().into_iter().peekable();
-    loop {
-        let fname = match toks.next() {
-            Some(TokenTree::Ident(id)) => id.to_string(),
-            Some(_) => return Err("ZslPushConst: expected a field name".into()),
-            None => break,
-        };
-        match toks.next() {
-            Some(TokenTree::Punct(p)) if p.as_char() == ':' => {}
-            _ => return Err("ZslPushConst: expected `:` after field name".into()),
-        }
-        let mut type_name = String::new();
-        while let Some(tt) = toks.peek() {
-            if matches!(tt, TokenTree::Punct(p) if p.as_char() == ',') {
-                toks.next();
-                break;
-            }
-            let tt = toks.next().unwrap();
-            if type_name.is_empty()
-                && let TokenTree::Ident(id) = &tt
-            {
-                type_name = id.to_string();
-            }
-        }
-        match type_name.as_str() {
-            "u32" => exprs.push(format!(
-                "::zengpu_shader::_zsl_priv::Scalar::U32(self.{fname})"
-            )),
-            "i32" => exprs.push(format!(
-                "::zengpu_shader::_zsl_priv::Scalar::I32(self.{fname})"
-            )),
-            "f32" => exprs.push(format!(
-                "::zengpu_shader::_zsl_priv::Scalar::F32(self.{fname})"
-            )),
-            "ZslMat4" => {
-                for i in 0..16 {
-                    exprs.push(format!(
-                        "::zengpu_shader::_zsl_priv::Scalar::F32(self.{fname}.0[{i}])"
-                    ));
-                }
-            }
-            other => {
-                return Err(format!(
-                    "ZslPushConst fields must be u32, i32, f32, or ZslMat4; got `{other}`"
-                ));
-            }
-        }
-    }
-
-    let n = exprs.len();
-    let body = exprs.join(", ");
-    let code = format!(
-        "impl {name} {{ \
-            pub fn to_scalars(&self) -> [::zengpu_shader::_zsl_priv::Scalar; {n}] {{ [{body}] }} \
-        }}"
-    );
-    with_shader_crate(&code)
-        .parse()
-        .map_err(|_| "ZslPushConst: generated code failed to parse".to_string())
+/// A `#[repr(C)]` struct of numbers as a ZSL type. `zsl!` takes it by name as a param,
+/// `p: Settings`, and as the element of a buffer or shared array, `buffer<Particle>`. The name must
+/// be in scope there, as in Rust.
+///
+/// Fields are `f32`, `u32`, `i32`, `f64` or `u64`, and arrays of them, without padding. It becomes
+/// `Pod`, and unless a field has 8 bytes gets `to_scalars()`, its values for `Bindings::scalars` of
+/// the raw HAL.
+///
+/// ```ignore
+/// #[repr(C)]
+/// #[derive(Clone, Copy, ZslType)]
+/// struct Particle {
+///     pos: [f32; 3],
+///     hits: u32,
+/// }
+///
+/// zsl! {
+///     @workgroup_size(64)
+///     kernel fall(all: device mut buffer<Particle>, dt: f32, id: global_id) {
+///         let p = all[id.x]
+///         p.pos[1] = p.pos[1] - 9.8 * dt
+///         if p.pos[1] < 0.0 { p.hits = p.hits + 1 }
+///         all[id.x] = p
+///     }
+/// }
+/// ```
+#[proc_macro_derive(ZslType)]
+pub fn derive_zsl_type(input: TokenStream) -> TokenStream {
+    derive::expand(input).unwrap_or_else(|(msg, at)| compile_error_tokens(&msg, at))
 }
 
 /// Native ZSL as Rust items. Each kernel becomes a module of its name with `Args`, `kernel(&device)`
@@ -135,7 +67,7 @@ fn push_const_impl(input: TokenStream) -> Result<TokenStream, String> {
 /// ```
 #[proc_macro]
 pub fn zsl(input: TokenStream) -> TokenStream {
-    item::expand(input).unwrap_or_else(|(msg, at)| compile_error_tokens(&msg, at))
+    finish(item::expand(input))
 }
 
 /// One native ZSL entry point as a `ZslShader` value, for code on the raw HAL.
@@ -155,7 +87,14 @@ pub fn zsl(input: TokenStream) -> TokenStream {
 /// ```
 #[proc_macro]
 pub fn zsl_shader(input: TokenStream) -> TokenStream {
-    shader::expand(input).unwrap_or_else(|(msg, at)| compile_error_tokens(&msg, at))
+    finish(shader::expand(input))
+}
+
+fn finish(expanded: Result<TokenStream, Stop>) -> TokenStream {
+    match expanded {
+        Ok(tokens) | Err(Stop::Fetch(tokens)) => tokens,
+        Err(Stop::Failed(msg, at)) => compile_error_tokens(&msg, at),
+    }
 }
 
 /// Text of the generated code to tokens.

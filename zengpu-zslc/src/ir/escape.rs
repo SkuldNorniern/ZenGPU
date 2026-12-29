@@ -3,7 +3,7 @@
 //! of the module that backend lowers, so reflection and diagnostics keep the names as written.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 
 use crate::ir::node::{FragSrc, IrExpr, IrStmt};
 use crate::ir::{GraphicsModule, Module};
@@ -249,19 +249,32 @@ fn type_name(name: &str) -> bool {
     })
 }
 
+/// `p.pos` or `p.pos[1]`, which no other name looks like.
+fn word_of_struct(name: &str) -> bool {
+    name.contains('.')
+}
+
 pub fn taken(name: &str) -> bool {
-    prefixed(name) || type_name(name) || KEYWORDS.contains(&name)
+    word_of_struct(name) || prefixed(name) || type_name(name) || KEYWORDS.contains(&name)
 }
 
 /// A free spelling for every taken name in `names`.
 fn spellings<'a>(names: impl Iterator<Item = &'a str>) -> HashMap<String, String> {
-    let names: HashSet<&str> = names.collect();
+    // sorted, so names that clash get the same spellings in every build
+    let names: BTreeSet<&str> = names.collect();
     let mut map = HashMap::new();
     for &name in &names {
         if !taken(name) {
             continue;
         }
-        let mut new = if prefixed(name) {
+        let mut new = if word_of_struct(name) {
+            let plain = name.replace(['.', '['], "_").replace(']', "");
+            if prefixed(&plain) {
+                format!("u{plain}")
+            } else {
+                plain
+            }
+        } else if prefixed(name) {
             format!("u{name}")
         } else {
             format!("{name}_")

@@ -57,8 +57,8 @@ routines are in ZenBLAS.
 - **HIP:** needs ROCm 5.0 or newer at run time, none to build. Its switches are in the
   `zengpu-hip` docs.
 - **ZSL:** compute, vertex and fragment shaders, with subgroups, atomics, `f16`, `bf16`, `f64` and
-  cooperative matrices. No structs, modules or recursion yet. What each backend takes is in the
-  `zengpu-shader` docs.
+  cooperative matrices. Rust structs with `#[derive(ZslType)]` are types there too. No modules or
+  recursion yet. What each backend takes is in the `zengpu-shader` docs.
 
 ## Examples
 

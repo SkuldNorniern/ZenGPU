@@ -109,7 +109,7 @@ impl CheckedBindings {
         self
     }
 
-    /// The next push constants at once, e.g. `to_scalars()` of a `ZslPushConst` struct.
+    /// The next push constants at once, e.g. `to_scalars()` of a `ZslType` struct.
     pub fn push_constants(mut self, scalars: &[Scalar]) -> Self {
         self.scalars.extend_from_slice(scalars);
         self

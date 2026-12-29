@@ -44,13 +44,52 @@
 //! Compute, vertex and fragment entry points take bindless buffers and push constants, and use vectors,
 //! matrices, `if`, `for`, shared memory, atomics, and subgroup and workgroup reductions. Graphics adds
 //! swizzles, constant arrays, `vertex_index`, `frag_coord`, texture sampling, `discard` and dual-source
-//! output. There are no structs, modules or recursion. Clip space has +y up and depth 0 to 1
+//! output. There are no modules or recursion. Clip space has +y up and depth 0 to 1
 //! on every backend. `frag_coord`, viewports, scissors and textures count y from the top.
 //!
 //! A block holds any number of entry points, `push` blocks and `fn`s, in any order, except that a
 //! `fn` or `push` block comes before its first use. A kernel takes scalars one by one, as
-//! `k: f32`, `n: u32` or `i: i32`, or as a `push` block, whose fields join the others in `Args`.
+//! `k: f32`, `n: u32` or `i: i32`, as a struct, or as a `push` block, whose fields join the others
+//! in `Args`.
 //! `pub kernel` makes the module public.
+//!
+//! ## Structs
+//!
+//! A Rust struct with [`ZslType`] is a type here too, by its Rust name:
+//!
+//! ```
+//! use zengpu_shader::{ZslType, zsl};
+//!
+//! #[repr(C)]
+//! #[derive(Clone, Copy, ZslType)]
+//! struct Particle {
+//!     pos: [f32; 3],
+//!     hits: u32,
+//! }
+//!
+//! #[repr(C)]
+//! #[derive(Clone, Copy, ZslType)]
+//! struct Step {
+//!     by: [f32; 3],
+//! }
+//!
+//! zsl! {
+//!     @workgroup_size(64)
+//!     kernel fall(all: device mut buffer<Particle>, step: Step, id: global_id) {
+//!         let p = all[id.x]
+//!         p.pos[1] = p.pos[1] + step.by[1]
+//!         all[id.x] = p
+//!         if p.pos[1] < 0.0 { all[id.x].hits = p.hits + 1 }
+//!     }
+//! }
+//! ```
+//!
+//! `Args` then has `all: &Buffer<Particle>` and `step: Step`. Shared arrays take structs, `let p:
+//! Particle` starts one zeroed, and an atomic takes a field, as `atomic_add(all[i].hits, 1)`. A
+//! read of one field loads that field alone. Vertex and fragment entry points take none yet, nor do
+//! `fn` params.
+//!
+//! In ZSL text, without Rust types, it is `struct Particle { pos: array<f32, 3>, hits: u32 }`.
 //!
 //! ## Kernel parameters
 //!
@@ -419,45 +458,15 @@ impl ZslShader {
     }
 }
 
-pub use zengpu_zsl::{zsl, zsl_shader};
-
-/// Column-major 4x4 for `#[derive(ZslPushConst)]`. Wrap as `ZslMat4(m.to_cols_array())`. Matches
-/// SPIR-V `ColMajor`.
-#[derive(Debug, Clone, Copy)]
-pub struct ZslMat4(pub [f32; 16]);
+pub use zengpu_zsl::{ZslType, zsl, zsl_shader};
 
 /// For code the macros generate. Semver-exempt; do not use directly.
 #[doc(hidden)]
 pub mod _zsl_priv {
-    pub use super::ZslMat4;
     pub use super::device::SharedDevice;
     pub use super::kernel::{Bind, Bound};
-    pub use zengpu_hal::{Bf16, F16, Result, Scalar};
+    pub use zengpu_hal::{Bf16, F16, Pod, Result, Scalar};
 }
-
-/// Converts a push-constant struct to scalars, for `Bindings::scalars`.
-///
-/// Fields are `u32`, `i32`, `f32` or `ZslMat4`. Returns `[zengpu_hal::Scalar; N]` in field order.
-/// `ZslMat4` is 16 `Scalar::F32` in column-major order.
-///
-/// # Example
-///
-/// ```ignore
-/// use zengpu_shader::{ZslPushConst, ZslMat4};
-///
-/// #[derive(ZslPushConst)]
-/// struct ScalePush {
-///     len: u32,
-///     scale: f32,
-/// }
-///
-/// let push = ScalePush { len: 1024, scale: 2.0 };
-/// device.dispatch(pipeline, Bindings {
-///     scalars: &push.to_scalars(),
-///     ..Default::default()
-/// }, [16, 1, 1])?;
-/// ```
-pub use zengpu_zsl::ZslPushConst;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
@@ -560,69 +569,94 @@ mod zsl_native_tests {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
-mod push_const_derive_tests {
-    use crate::{_zsl_priv::Scalar, ZslMat4, ZslPushConst};
+mod struct_tests {
+    use zengpu_hal::Scalar;
 
-    #[derive(ZslPushConst)]
-    struct ScalePush {
+    use crate::{Buffer, ZslShader, ZslType, zsl, zsl_shader};
+
+    #[repr(C)]
+    #[derive(Clone, Copy, ZslType)]
+    pub struct Settings {
         len: u32,
-        offset: i32,
-        scale: f32,
+        r#type: i32,
+        turn: [[f32; 2]; 2],
     }
 
     #[test]
-    fn to_scalars_types_and_order() {
-        let p = ScalePush {
+    fn scalars_come_in_memory_order() {
+        let settings = Settings {
             len: 1024,
-            offset: -7,
-            scale: 2.5,
+            r#type: -7,
+            turn: [[1.0, 2.0], [3.0, 4.0]],
         };
-        let s = p.to_scalars();
-        assert_eq!(s[0], Scalar::U32(1024));
-        assert_eq!(s[1], Scalar::I32(-7));
-        assert_eq!(s[2], Scalar::F32(2.5));
+        let expected = [
+            Scalar::U32(1024),
+            Scalar::I32(-7),
+            Scalar::F32(1.0),
+            Scalar::F32(2.0),
+            Scalar::F32(3.0),
+            Scalar::F32(4.0),
+        ];
+        assert_eq!(settings.to_scalars(), expected);
     }
 
-    #[derive(ZslPushConst)]
-    struct MvpPush {
-        mvp: ZslMat4,
-    }
+    // a type of the same name as one further out
+    mod inner {
+        use crate::{ZslType, zsl};
 
-    #[derive(ZslPushConst)]
-    struct MixedPush {
-        scale: f32,
-        mvp: ZslMat4,
-        tint: u32,
+        #[repr(C)]
+        #[derive(Clone, Copy, ZslType)]
+        pub struct Settings {
+            pub scale: f32,
+        }
+
+        zsl! {
+            const N: u32 = 4
+            @workgroup_size(N)
+            pub kernel fill(x: device mut buffer<f32>, s: Settings, id: global_id) {
+                x[id.x] = s.scale
+            }
+        }
+
+        #[test]
+        fn the_nearest_type_counts() {
+            assert_eq!(fill::SHADER.reflection.len(), 2);
+            assert_eq!(Settings { scale: 1.0 }.to_scalars().len(), 1);
+        }
     }
 
     #[test]
-    fn mat4_and_mixed_push_expand_in_declaration_order() {
-        let identity = [
-            1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
-        ];
-        let p = MvpPush {
-            mvp: ZslMat4(identity),
+    fn types_and_kernels_of_a_function_fit_together() {
+        #[repr(C)]
+        #[derive(Clone, Copy, ZslType)]
+        struct Local {
+            scale: f32,
+        }
+        zsl! {
+            kernel fill(x: device mut buffer<Local>, s: Local) { x[0] = s x[1].scale = 0.0 }
+        }
+        let args = |x| fill::Args {
+            x,
+            s: Local { scale: 1.0 },
         };
-        let s = p.to_scalars();
-        assert_eq!(s.len(), 16);
-        assert_eq!(s[0], Scalar::F32(1.0));
-        assert_eq!(s[5], Scalar::F32(1.0));
-        assert_eq!(s[10], Scalar::F32(1.0));
-        assert_eq!(s[15], Scalar::F32(1.0));
-        assert_eq!(s[1], Scalar::F32(0.0));
-        assert_eq!(s[4], Scalar::F32(0.0));
+        let _: fn(&'static Buffer<Local>) -> fill::Args<'static> = args;
+        // from another module, where the kernel is public
+        let args = |x| inner::fill::Args {
+            x,
+            s: inner::Settings { scale: 1.0 },
+        };
+        let _: fn(&'static Buffer<f32>) -> inner::fill::Args<'static> = args;
+    }
 
-        let p = MixedPush {
-            scale: 2.0,
-            mvp: ZslMat4([1.0f32; 16]),
-            tint: 255,
-        };
-        let s = p.to_scalars();
-        assert_eq!(s.len(), 18);
-        assert_eq!(s[0], Scalar::F32(2.0));
-        assert_eq!(s[1], Scalar::F32(1.0));
-        assert_eq!(s[16], Scalar::F32(1.0));
-        assert_eq!(s[17], Scalar::U32(255));
+    #[test]
+    fn a_raw_shader_takes_them_too() {
+        const SHADER: ZslShader = zsl_shader!(
+            @workgroup_size(4)
+            kernel fill(x: device mut buffer<f32>, s: Settings, id: global_id) {
+                x[id.x] = s.turn[1][0]
+            }
+        );
+        let names: Vec<_> = SHADER.reflection.iter().map(|p| p.name).collect();
+        assert_eq!(names[..4], ["x", "s.len", "s.type", "s.turn[0][0]"]);
     }
 }

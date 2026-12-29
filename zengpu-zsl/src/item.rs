@@ -1,6 +1,6 @@
 //! `zsl!`: a module for each entry point.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fmt::Write;
 
 use proc_macro::{Delimiter, Group, Ident, Span, TokenStream, TokenTree};
@@ -8,15 +8,15 @@ use proc_macro::{Delimiter, Group, Ident, Span, TokenStream, TokenTree};
 use zengpu_zslc::frontend::parser::{Item, Shader};
 use zengpu_zslc::ir::items::edge;
 use zengpu_zslc::ir::types::{FloatFormat, IntWidth, Signedness, Type, TypeId};
-use zengpu_zslc::ir::{Module, ParamKind};
+use zengpu_zslc::ir::{Module, Param, ParamKind};
 
-use crate::shader::Block;
+use crate::shader::{Block, Stop};
 use crate::tokens;
 
 type Failure = (String, Span);
 
-pub fn expand(input: TokenStream) -> Result<TokenStream, Failure> {
-    let block = Block::parse(input)?;
+pub fn expand(input: TokenStream) -> Result<TokenStream, Stop> {
+    let block = Block::parse(input, "zsl")?;
     let mut out = TokenStream::new();
     for item in &block.items {
         let at = block.source.span(item.at);
@@ -26,12 +26,12 @@ pub fn expand(input: TokenStream) -> Result<TokenStream, Failure> {
             block.literal(item, &block.params)?
         );
         if let Shader::Compute(module) = &item.shader {
-            code.push_str(&call(module).map_err(failed)?);
+            code.push_str(&call(module, &item.structs).map_err(failed)?);
             code.push_str(&items(&block, item, module)?);
         }
         out.extend(
             tokens(&format!(
-                "#[allow(dead_code, missing_docs, unused_variables, clippy::all)] {} mod",
+                "#[allow(dead_code, missing_docs, unused_variables, private_interfaces, private_bounds, clippy::all)] {} mod",
                 item.vis
             ))
             .map_err(failed)?,
@@ -40,16 +40,45 @@ pub fn expand(input: TokenStream) -> Result<TokenStream, Failure> {
             TokenTree::Ident(ident(&item.name, at).map_err(failed)?),
             TokenTree::Group(Group::new(Delimiter::Brace, tokens(&code).map_err(failed)?)),
         ]);
+        let outside = types(&item.name, &item.structs).map_err(failed)?;
+        out.extend(tokens(&outside).map_err(failed)?);
     }
     Ok(out)
 }
 
+/// Struct types as `kernel` names them, given from outside its module: that cannot see into a
+/// function the macro is called in.
+fn types(kernel: &str, structs: &[(String, String)]) -> Result<String, String> {
+    if structs.is_empty() {
+        return Ok(String::new());
+    }
+    let kernel = ident_text(kernel)?;
+    let mut list = String::new();
+    for name in struct_names(structs) {
+        let name = ident_text(name)?;
+        let _ = write!(list, "type {name} = {name}; ");
+    }
+    Ok(format!(
+        "impl {kernel}::Types for {kernel}::Def {{ {list} }}"
+    ))
+}
+
+fn struct_names(structs: &[(String, String)]) -> BTreeSet<&str> {
+    structs.iter().map(|(_, name)| name.as_str()).collect()
+}
+
 /// The kernel's `Args` and how they bind.
-fn call(module: &Module) -> Result<String, String> {
+fn call(module: &Module, structs: &[(String, String)]) -> Result<String, String> {
     let mut fields = String::new();
     // one list for each of the four kinds of binding
     let [mut buffers, mut textures, mut images, mut scalars] = [const { Vec::new() }; 4];
     let mut names = HashSet::new();
+    let mut last = None;
+    let struct_of = |param: &Param| {
+        let name = param.name.split('.').next()?;
+        let found = structs.iter().find(|(param, _)| param == name);
+        found.map(|(_, of)| of.as_str())
+    };
     for param in &module.entry.params {
         if !names.insert(&param.name) {
             return Err(format!(
@@ -57,14 +86,33 @@ fn call(module: &Module) -> Result<String, String> {
                 param.name
             ));
         }
+        // one word of a struct param, `p.pos[1]`: the struct is the field, set when its first
+        // word comes by
+        if let Some((name, word)) = param.name.split_once('.') {
+            let name = ident_text(name)?;
+            let (field, at) = word.split_at(word.find('[').unwrap_or(word.len()));
+            scalars.push(format!(
+                "::core::convert::From::from(args.{name}.{}{at})",
+                ident_text(field)?
+            ));
+            if last != Some(name.clone()) {
+                let of = struct_of(param).ok_or("ZSL: a struct param without its struct")?;
+                let _ = write!(fields, "pub {name}: <Def as Types>::{}, ", ident_text(of)?);
+            }
+            last = Some(name);
+            continue;
+        }
         let name = ident_text(&param.name)?;
         let ty = match &param.kind {
             ParamKind::Buffer { elem, .. } => {
                 buffers.push(format!("args.{name}.slot(device, \"{}\")?", param.name));
-                format!(
-                    "&'a ::zengpu_shader::Buffer<{}>",
-                    element(module, *elem).ok_or("ZSL: no Rust type for a buffer's elements")?
-                )
+                let item = match struct_of(param) {
+                    Some(of) => format!("<Def as Types>::{}", ident_text(of)?),
+                    None => element(module, *elem)
+                        .ok_or("ZSL: no Rust type for a buffer's elements")?
+                        .into(),
+                };
+                format!("&'a ::zengpu_shader::Buffer<{item}>")
             }
             ParamKind::Scalar(ty) => {
                 scalars.push(format!("::core::convert::From::from(args.{name})"));
@@ -84,11 +132,21 @@ fn call(module: &Module) -> Result<String, String> {
         };
         let _ = write!(fields, "pub {name}: {ty}, ");
     }
+    let mut types = String::new();
+    if !structs.is_empty() {
+        // no more visible than a private struct beside the macro call
+        types.push_str("pub(super) trait Types { ");
+        for name in struct_names(structs) {
+            let _ = write!(types, "type {}: ::core::marker::Copy; ", ident_text(name)?);
+        }
+        types.push('}');
+    }
     let plain = buffers.is_empty() && textures.is_empty() && images.is_empty();
     let lifetime = if plain { "" } else { "<'a>" };
     let elided = if plain { "" } else { "<'_>" };
     Ok(format!(
         "#[derive(Clone, Copy)] pub struct Args{lifetime} {{ {fields} }}
+        {types}
         #[doc(hidden)] pub struct Def;
         impl ::zengpu_shader::KernelDef for Def {{
             type Args<'a> = Args{lifetime};
@@ -133,6 +191,7 @@ fn items(block: &Block, item: &Item, module: &Module) -> Result<String, Failure>
             vis: String::new(),
             at: item.at,
             shader: Shader::Compute(edge),
+            structs: Vec::new(),
         };
         format!(
             "::core::option::Option::Some({})",

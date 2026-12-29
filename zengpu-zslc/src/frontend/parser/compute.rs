@@ -2,7 +2,7 @@ use super::*;
 use crate::ir::Occupancy;
 
 /// Largest private array, in elements.
-const MAX_PRIVATE_ARRAY: u64 = 1024;
+const MAX_PRIVATE_ARRAY: u32 = 1024;
 
 impl<'a> Parser<'a> {
     /// At least one entry.
@@ -14,12 +14,15 @@ impl<'a> Parser<'a> {
             }
         }
 
+        self.parse_structs()?;
         let mut items: Vec<Item> = Vec::new();
         while items.is_empty() || self.peek().is_some() {
             if self.at_kw("push") {
                 self.parse_push_block()?;
             } else if self.at_kw("fn") {
                 self.parse_fn_item()?;
+            } else if self.at_kw("struct") {
+                self.skip_struct();
             } else {
                 let item = self.parse_entry()?;
                 if items.iter().any(|other| other.name == item.name) {
@@ -123,8 +126,10 @@ impl<'a> Parser<'a> {
         self.pos += 1;
         let at = self.span().unwrap_or_default();
         let name = self.ident()?;
+        let mut structs = Vec::new();
         let shader = if stage == "kernel" {
-            let mut m = self.parse_kernel_rest(name.clone(), local_size, occupancy)?;
+            let mut m;
+            (m, structs) = self.parse_kernel_rest(name.clone(), local_size, occupancy)?;
             m.backends = backends;
             Shader::Compute(m)
         } else {
@@ -137,6 +142,7 @@ impl<'a> Parser<'a> {
             vis,
             at,
             shader,
+            structs,
         })
     }
 
@@ -145,7 +151,7 @@ impl<'a> Parser<'a> {
         name: String,
         local_size: [u32; 3],
         occupancy: Occupancy,
-    ) -> Result<Module, ParseError> {
+    ) -> Result<(Module, Vec<(String, String)>), ParseError> {
         let mut ctx = Ctx {
             buffers: HashMap::new(),
             scalars: HashMap::new(),
@@ -159,8 +165,15 @@ impl<'a> Parser<'a> {
             shared: HashMap::new(),
             shared_order: Vec::new(),
             textures: HashMap::new(),
+            structs: HashMap::new(),
         };
         let params = self.parse_params(&mut ctx)?;
+        let mut structs: Vec<_> = ctx
+            .structs
+            .iter()
+            .map(|(param, symbol)| (param.clone(), symbol.def.name.clone()))
+            .collect();
+        structs.sort();
         let body = self.parse_block(&mut ctx)?;
 
         let params = params
@@ -196,7 +209,7 @@ impl<'a> Parser<'a> {
             .map(|s| resolve_construct_types_stmt(s, &mut self.types))
             .collect();
 
-        Ok(Module {
+        let module = Module {
             entry: Entry {
                 name,
                 kind: EntryKind::Compute {
@@ -210,7 +223,8 @@ impl<'a> Parser<'a> {
             },
             types: self.types.clone(),
             backends: Vec::new(),
-        })
+        };
+        Ok((module, structs))
     }
 
     fn parse_hint_int(&mut self, attr: &str) -> Result<u32, ParseError> {
@@ -285,6 +299,7 @@ impl<'a> Parser<'a> {
             shared: HashMap::new(),
             shared_order: Vec::new(),
             textures: HashMap::new(),
+            structs: HashMap::new(),
         };
         let mut params = Vec::new();
         while !self.eat(&Tok::RParen) {
@@ -330,6 +345,7 @@ impl<'a> Parser<'a> {
             if ctx.bare.contains(&name)
                 || ctx.buffers.contains_key(&name)
                 || ctx.textures.contains_key(&name)
+                || ctx.structs.contains_key(&name)
             {
                 return self.err_last(format!("duplicate parameter `{name}`"));
             }
@@ -370,7 +386,11 @@ impl<'a> Parser<'a> {
             return self.err("shared declarations require `array<T, N>`");
         }
         self.expect(&Tok::Lt, "`<` in array<T, N>")?;
-        let elem = self.parse_buffer_elem_type()?;
+        let def = self.eat_struct();
+        let elem = match &def {
+            Some(def) => def.word,
+            None => self.parse_buffer_elem_type()?,
+        };
         if elem == self.types.u64_id() {
             return self.err("shared arrays of u64 are not supported");
         }
@@ -384,11 +404,23 @@ impl<'a> Parser<'a> {
             _ => return self.err("shared array length must be a positive u32 literal"),
         };
         self.expect(&Tok::Gt, "`>` in array<T, N>")?;
+        let len = match &def {
+            Some(def) => len.checked_mul(def.words),
+            None => Some(len),
+        };
+        let Some(len) = len else {
+            return self.err("shared array is too large");
+        };
         if ctx.shared.contains_key(&name)
             || ctx.buffers.contains_key(&name)
             || ctx.locals.contains_key(&name)
+            || ctx.structs.contains_key(&name)
         {
             return self.err(format!("duplicate symbol `{name}`"));
+        }
+        if let Some(def) = def {
+            let kind = StructKind::Shared;
+            ctx.structs.insert(name.clone(), StructSymbol { def, kind });
         }
         ctx.shared_order.push(name.clone());
         ctx.shared.insert(
@@ -468,6 +500,9 @@ impl<'a> Parser<'a> {
 
     pub(super) fn parse_stmt(&mut self, ctx: &mut Ctx) -> Result<Vec<IrStmt>, ParseError> {
         if self.eat_kw("let") {
+            if let Some(stmts) = self.parse_struct_let(ctx)? {
+                return Ok(stmts);
+            }
             return Ok(vec![self.parse_let(ctx)?]);
         }
         if self.eat_kw("if") {
@@ -548,6 +583,9 @@ impl<'a> Parser<'a> {
             if self.functions.contains_key(&name) {
                 return self.parse_fn_call_stmt(&name, ctx);
             }
+        }
+        if let Some(place) = self.parse_place(ctx)? {
+            return self.parse_place_assign(ctx, place);
         }
         let lhs = self.parse_expr(ctx)?;
         if self.eat(&Tok::Eq) {
@@ -806,9 +844,21 @@ impl<'a> Parser<'a> {
         op: AtomicOp,
     ) -> Result<(String, IrExpr, IrExpr, Option<IrExpr>, TypeId), ParseError> {
         self.expect(&Tok::LParen, "`(` after atomic")?;
-        let buf = self.ident()?;
-        self.expect(&Tok::Comma, "`,` after atomic buffer")?;
-        let index = self.parse_expr(ctx)?;
+        // a struct's field, or a buffer and an index
+        let field = match self.parse_place(ctx)? {
+            Some(place) => Some(self.atomic_place(&place)?),
+            None => None,
+        };
+        let (buf, index, symbol) = match field {
+            Some((buf, index, symbol)) => (buf, index, Some(symbol)),
+            None => {
+                let buf = self.ident()?;
+                self.expect(&Tok::Comma, "`,` after atomic buffer")?;
+                let index = self.parse_expr(ctx)?;
+                let symbol = ctx.buffers.get(&buf).copied();
+                (buf, index, symbol)
+            }
+        };
         self.expect(&Tok::Comma, "`,` after atomic index")?;
         let first = self.parse_expr(ctx)?;
         let (value, compare) = if op == AtomicOp::CompareExchange {
@@ -818,7 +868,7 @@ impl<'a> Parser<'a> {
             (first, None)
         };
         self.expect(&Tok::RParen, "`)` after atomic arguments")?;
-        let Some(buffer) = ctx.buffers.get(&buf).copied() else {
+        let Some(buffer) = symbol else {
             return self.err(format!("`{buf}` is not a device buffer"));
         };
         if !buffer.writable {
@@ -966,6 +1016,20 @@ impl<'a> Parser<'a> {
     fn parse_private_array_type(&mut self) -> Result<TypeId, ParseError> {
         self.expect(&Tok::Lt, "`<` in array<T, N>")?;
         let element = self.parse_scalar_type()?;
+        self.expect(&Tok::Comma, "`,` in array<T, N>")?;
+        let Some(&Tok::Int(len)) = self.peek() else {
+            return self.err("private array length must be a literal");
+        };
+        self.pos += 1;
+        self.expect(&Tok::Gt, "`>` in array<T, N>")?;
+        self.private_array_of(element, len.try_into().unwrap_or(u32::MAX))
+    }
+
+    pub(super) fn private_array_of(
+        &mut self,
+        element: TypeId,
+        len: u32,
+    ) -> Result<TypeId, ParseError> {
         let (f32_id, f64_id, u32_id, i32_id) = (
             self.types.f32_id(),
             self.types.f64_id(),
@@ -975,17 +1039,11 @@ impl<'a> Parser<'a> {
         if ![f32_id, f64_id, u32_id, i32_id].contains(&element) {
             return self.err("private arrays hold f32, f64, u32 or i32");
         }
-        self.expect(&Tok::Comma, "`,` in array<T, N>")?;
-        let len = match self.peek() {
-            Some(Tok::Int(v)) if (1..=MAX_PRIVATE_ARRAY).contains(v) => *v as u32,
-            _ => {
-                return self.err(format!(
-                    "private array length must be a literal from 1 to {MAX_PRIVATE_ARRAY}"
-                ));
-            }
-        };
-        self.pos += 1;
-        self.expect(&Tok::Gt, "`>` in array<T, N>")?;
+        if !(1..=MAX_PRIVATE_ARRAY).contains(&len) {
+            return self.err(format!(
+                "private arrays hold 1 to {MAX_PRIVATE_ARRAY} elements"
+            ));
+        }
         Ok(self.types.intern(Type::Array {
             element,
             length: ArrayLen::Const(len),

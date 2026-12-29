@@ -1905,7 +1905,23 @@ mod kernel_calls {
         AdapterRequest, AddressMode, Bindings, BufferDesc, BufferUsage, DeviceRequest, DispatchOp,
         F16, Format, GpuDevice, GpuError, GpuInstance, MemoryUsage, Op, Queue, SamplerDesc,
     };
-    use zengpu_shader::{Batch, Buffer, Image, Sampler, Texture, finish, zsl};
+    use zengpu_shader::{Batch, Buffer, Image, Sampler, Texture, ZslType, finish, zsl};
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq, ZslType)]
+    struct Particle {
+        pos: [f32; 3],
+        hits: u32,
+        side: i32,
+        turn: [[f32; 2]; 2],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, ZslType)]
+    struct Step {
+        by: [f32; 3],
+        side: i32,
+    }
 
     zsl! {
         const TILE: u32 = 8
@@ -1916,6 +1932,34 @@ mod kernel_calls {
         @workgroup_size(256)
         kernel ramp(out: device mut buffer<f32>, k: f32, p: Shift, id: global_id) {
             out[id.x] = f32(id.x) * k + p.by
+        }
+
+        /// Moves each particle, and `pick[i]`'s to place `i` of `out`.
+        @workgroup_size(64)
+        kernel fall(all: device buffer<Particle>, pick: device buffer<u32>, out: device mut buffer<Particle>, step: Step, id: global_id) {
+            let p = all[pick[id.x]]
+            let way = step
+            for i in 0..3 { p.pos[i] = p.pos[i] + way.by[i] }
+            if p.pos[1] < 0.0 { p.hits = p.hits + 1 }
+            p.side = p.side * step.side
+            p.turn[1][0] = p.turn[0][1]
+            out[id.x] = p
+            out[id.x].turn[id.x % 2][1] = 9.0
+        }
+
+        /// Swaps neighbours in shared memory, and counts them all in the first.
+        @workgroup_size(16)
+        kernel swap(all: device mut buffer<Particle>, id: global_id) {
+            shared near: array<Particle, 16>
+            let i = local_id().x
+            near[i] = all[id.x]
+            barrier()
+            let blank: Particle
+            let p = near[i ^ 1]
+            p.side = blank.side + i32(blank.hits)
+            all[id.x] = p
+            barrier()
+            atomic_add(all[0].hits, 1)
         }
 
         fn squared(out v: f32) { v = v * v }
@@ -1978,6 +2022,7 @@ mod kernel_calls {
     fn check(device: Arc<dyn GpuDevice>) {
         let device = &device;
         items_run_once_each_and_nothing_past_them(device);
+        structs_keep_their_layout(device);
         whole_groups_share_memory(device);
         a_batch_runs_in_order(device);
         a_batch_waits_for_another_queue(device);
@@ -2070,6 +2115,57 @@ mod kernel_calls {
         drop(repeat);
         near(at(&picture, 0.49), 0.0);
         near(at(&picture, 1.25), 0.0);
+    }
+
+    fn structs_keep_their_layout(device: &Arc<dyn GpuDevice>) {
+        let particle = |i: u32| {
+            let at = i as f32;
+            Particle {
+                pos: [at, at - 40.0, 0.5],
+                hits: i,
+                side: i as i32 - 50,
+                turn: [[1.0, at], [3.0, 4.0]],
+            }
+        };
+        let from: Vec<_> = (0..100).map(particle).collect();
+        let all = Buffer::from_slice(device, &from).unwrap();
+        let pick: Vec<u32> = (0..70).map(|i| (i * 7) % 100).collect();
+        let pick_buffer = Buffer::from_slice(device, &pick).unwrap();
+        let out = Buffer::from_slice(device, &[particle(3); 72]).unwrap();
+        let args = fall::Args {
+            all: &all,
+            pick: &pick_buffer,
+            out: &out,
+            step: Step {
+                by: [1.0, -2.0, 0.25],
+                side: -3,
+            },
+        };
+        let fall = fall::kernel(device).unwrap();
+        fall.run(pick.len(), args).unwrap();
+        let mut want: Vec<_> = pick
+            .iter()
+            .enumerate()
+            .map(|(i, &pick)| {
+                let mut p = particle(pick);
+                p.pos = [p.pos[0] + 1.0, p.pos[1] - 2.0, 0.75];
+                p.hits += u32::from(p.pos[1] < 0.0);
+                p.side *= -3;
+                p.turn[1][0] = p.turn[0][1];
+                p.turn[i % 2][1] = 9.0;
+                p
+            })
+            .collect();
+        want.extend([particle(3); 2]);
+        assert_eq!(out.read().unwrap(), want);
+
+        let near = Buffer::from_slice(device, &from[..32]).unwrap();
+        let swap = swap::kernel(device).unwrap();
+        swap.run_groups(2, swap::Args { all: &near }).unwrap();
+        let mut want: Vec<_> = (0..32).map(|i| particle(i ^ 1)).collect();
+        want.iter_mut().for_each(|p| p.side = 0);
+        want[0].hits += 32;
+        assert_eq!(near.read().unwrap(), want);
     }
 
     fn a_batch_waits_for_another_queue(device: &Arc<dyn GpuDevice>) {

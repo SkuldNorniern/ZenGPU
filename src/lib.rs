@@ -76,7 +76,7 @@ pub use zengpu_hal as hal;
 pub use zengpu_shader as shader;
 
 /// Kernels for every backend, compiled at build time. The language: [`shader`].
-pub use zengpu_shader::zsl;
+pub use zengpu_shader::{ZslType, zsl};
 
 pub use zengpu_shader::{
     Batch, Buffer, Count, DeviceRef, Image, ItemKernel, Kernel, KernelDef, Sampler, Texture,
