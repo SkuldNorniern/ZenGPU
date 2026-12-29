@@ -4704,6 +4704,22 @@ mod tests {
         dev.destroy_texture(tex);
     }
 
+    /// A blit on a compute queue loses the device.
+    #[test]
+    fn generate_mipmaps_needs_a_graphics_queue() {
+        let Some(dev) = try_device() else { return };
+        let tex = dev
+            .create_texture(TextureDesc {
+                mip_levels: 4,
+                usage: TextureUsage::TRANSFER_SRC | TextureUsage::TRANSFER_DST,
+                ..tex_desc(zengpu_hal::TexDim::D2)
+            })
+            .unwrap();
+        let err = dev.generate_mipmaps(tex).unwrap_err();
+        assert!(matches!(err, GpuError::UnsupportedFeatures(_)), "{err:?}");
+        dev.destroy_texture(tex);
+    }
+
     #[test]
     fn generate_mipmaps_builds_full_chain() {
         let Some(dev) = try_graphics_device() else {

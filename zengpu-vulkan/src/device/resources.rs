@@ -185,37 +185,44 @@ impl VulkanDevice {
             TexDim::D3 => vk::ImageViewType::TYPE_3D,
             TexDim::Cube => vk::ImageViewType::CUBE,
         };
-        let view = unsafe {
-            match self.inner.device.create_image_view(
-                &vk::ImageViewCreateInfo {
-                    image,
-                    view_type,
-                    format,
-                    subresource_range: vk::ImageSubresourceRange {
-                        aspect_mask: if depth_stencil {
-                            if desc.format == Format::Depth24PlusStencil8
-                                && !desc.usage.contains(TextureUsage::SAMPLED)
-                            {
-                                vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL
+        let copies = vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
+        let copy_only = copies.contains(usage);
+        // Vulkan takes no view of an image that is only copied
+        let view = if copy_only {
+            vk::ImageView::null()
+        } else {
+            unsafe {
+                match self.inner.device.create_image_view(
+                    &vk::ImageViewCreateInfo {
+                        image,
+                        view_type,
+                        format,
+                        subresource_range: vk::ImageSubresourceRange {
+                            aspect_mask: if depth_stencil {
+                                if desc.format == Format::Depth24PlusStencil8
+                                    && !desc.usage.contains(TextureUsage::SAMPLED)
+                                {
+                                    vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL
+                                } else {
+                                    vk::ImageAspectFlags::DEPTH
+                                }
                             } else {
-                                vk::ImageAspectFlags::DEPTH
-                            }
-                        } else {
-                            vk::ImageAspectFlags::COLOR
+                                vk::ImageAspectFlags::COLOR
+                            },
+                            base_mip_level: 0,
+                            level_count: mip_levels,
+                            base_array_layer: 0,
+                            layer_count: array_layers,
                         },
-                        base_mip_level: 0,
-                        level_count: mip_levels,
-                        base_array_layer: 0,
-                        layer_count: array_layers,
+                        ..Default::default()
                     },
-                    ..Default::default()
-                },
-                None,
-            ) {
-                Ok(v) => v,
-                Err(e) => {
-                    self.inner.device.destroy_image(image, None);
-                    return Err(GpuError::Backend(format!("vkCreateImageView: {e}")));
+                    None,
+                ) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.inner.device.destroy_image(image, None);
+                        return Err(GpuError::Backend(format!("vkCreateImageView: {e}")));
+                    }
                 }
             }
         };
@@ -428,7 +435,7 @@ impl VulkanDevice {
         let mut textures = self.textures.lock().unwrap();
         let tex = textures.get_mut(texture)?;
         // A 2D-array view is not a `sampler2D`; arrays go through `bind_texture_array`.
-        if tex.array_view {
+        if tex.array_view || !tex.usage.contains(vk::ImageUsageFlags::SAMPLED) {
             return None;
         }
         let samplers = self.samplers.lock().unwrap();
@@ -1021,11 +1028,12 @@ impl VulkanDevice {
 
     /// Mip chain from the base level by sequential blits, each level half the last.
     pub(crate) fn generate_mipmaps_impl(&self, texture: TextureHandle) -> Result<()> {
-        let (image, extent, depth, mip_levels, array_layers, resting) = {
+        let (image, extent, depth, mip_levels, array_layers, resting, written) = {
             let textures = self.textures.lock().unwrap();
             let tex = textures.get(texture).ok_or_else(|| {
                 GpuError::Backend("generate_mipmaps: stale texture handle".to_string())
             })?;
+            let written = (0..tex.array_layers).all(|layer| tex.is_ready(0, layer));
             (
                 tex.image,
                 tex.extent,
@@ -1033,6 +1041,7 @@ impl VulkanDevice {
                 tex.mip_levels,
                 tex.array_layers,
                 tex.resting,
+                written,
             )
         };
         if mip_levels < 2 {
@@ -1050,8 +1059,15 @@ impl VulkanDevice {
                 let next_height = (mip_height / 2).max(1);
                 let next_depth = (mip_depth / 2).max(1);
 
+                let first = match written {
+                    true => resting,
+                    false => vk::ImageLayout::UNDEFINED,
+                };
                 let to_src = vk::ImageMemoryBarrier {
-                    old_layout: vk::ImageLayout::UNDEFINED,
+                    old_layout: match level {
+                        0 => first,
+                        _ => vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    },
                     new_layout: vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                     src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
                     dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,

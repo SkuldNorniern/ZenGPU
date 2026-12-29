@@ -42,9 +42,10 @@ unsafe extern "system" fn vulkan_debug_callback(
     _user: *mut c_void,
 ) -> vk::Bool32 {
     let msg = unsafe { CStr::from_ptr((*data).p_message) }.to_string_lossy();
-    #[cfg(test)]
-    eprintln!("[Vulkan validation] {msg}");
-    if severity.contains(vk::DebugUtilsMessageSeverityFlagsEXT::ERROR) {
+    if log::max_level() == log::LevelFilter::Off {
+        // someone asked for these, so they show without a logger too
+        eprintln!("[Vulkan validation] {msg}");
+    } else if severity.contains(vk::DebugUtilsMessageSeverityFlagsEXT::ERROR) {
         log::error!("[Vulkan] {msg}");
     } else {
         log::warn!("[Vulkan] {msg}");
@@ -272,7 +273,8 @@ impl VulkanInstance {
         Self::create(true, false)
     }
 
-    /// [`Self::new`] with the Khronos validation layer, if installed. Messages go to `log`.
+    /// [`Self::new`] with the Khronos validation layer, if installed. Messages go to `log`,
+    /// or to stderr without a logger.
     pub fn new_validated() -> zengpu_hal::Result<Self> {
         Self::create(false, true)
     }

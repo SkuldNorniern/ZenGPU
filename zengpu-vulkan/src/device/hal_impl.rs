@@ -552,6 +552,10 @@ impl GpuDevice for VulkanDevice {
                 needed: "TRANSFER_SRC | TRANSFER_DST",
             }));
         }
+        if !self.inner.graphics {
+            // blits run on graphics queues alone
+            return Err(GpuError::UnsupportedFeatures(Features::GRAPHICS));
+        }
         self.generate_mipmaps_impl(texture)
     }
 
