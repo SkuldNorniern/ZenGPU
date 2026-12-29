@@ -430,6 +430,7 @@ pub enum CullMode {
     Back,
 }
 
+/// The turn of a front triangle's corners, as seen on screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FrontFace {
     #[default]

@@ -2,7 +2,7 @@
 //!
 //! Shaders come from ZSL (`zsl_shader!(..).msl`). Bindings follow ZSL's MSL: push constants at
 //! `[[buffer(16)]]`, the bindless texture table at `[[buffer(17)]]` for graphics; buffers then push
-//! constants for compute. Vertex shaders flip clip-space y, so a ZSL shader draws as on Vulkan.
+//! constants for compute.
 //!
 //! Other platforms build, find no adapters, and every call fails.
 
@@ -1340,12 +1340,12 @@ mod graphics_tests {
     use crate::{MetalDevice, MetalInstance};
     use zengpu_hal::{
         Bindings, BlendState, BufferDesc, BufferHandle, BufferUsage, ColorAttachment,
-        ColorTargetState, CompareFn, DepthAttachment, DepthState, DeviceRequest, FilterMode,
-        Format, GpuDevice, GraphicsDevice, GraphicsPipelineDesc, IndexFormat, LoadOp, MemoryUsage,
-        PipelineHandle, PrimitiveTopology, RasterState, RenderCommands, RenderPassDesc,
-        SamplerDesc, Scalar, ShaderDesc, StepMode, TargetHandle, TexDim, TextureDesc,
-        TextureHandle, TextureUsage, VertexAttribute, VertexFormat, VertexLayout, Viewport,
-        ViewportScissor,
+        ColorTargetState, CompareFn, CullMode, DepthAttachment, DepthState, DeviceRequest,
+        FilterMode, Format, FrontFace, GpuDevice, GraphicsDevice, GraphicsPipelineDesc,
+        IndexFormat, LoadOp, MemoryUsage, PipelineHandle, PrimitiveTopology, RasterState,
+        RenderCommands, RenderPassDesc, SamplerDesc, Scalar, ShaderDesc, StepMode, TargetHandle,
+        TexDim, TextureDesc, TextureHandle, TextureUsage, VertexAttribute, VertexFormat,
+        VertexLayout, Viewport, ViewportScissor,
     };
     use zengpu_shader::{ZslShader, zsl_shader};
 
@@ -1582,6 +1582,18 @@ mod graphics_tests {
         blend: Option<BlendState>,
         depth: Option<DepthState>,
     ) -> PipelineHandle {
+        raster_pipeline(dev, vs, fs, layouts, blend, depth, RasterState::default())
+    }
+
+    fn raster_pipeline(
+        dev: &MetalDevice,
+        vs: &ZslShader,
+        fs: &ZslShader,
+        layouts: &[VertexLayout<'_>],
+        blend: Option<BlendState>,
+        depth: Option<DepthState>,
+        raster: RasterState,
+    ) -> PipelineHandle {
         let v = dev
             .create_shader(ShaderDesc::msl(vs.msl.unwrap()))
             .expect("vertex shader");
@@ -1601,7 +1613,7 @@ mod graphics_tests {
                 depth_format: depth.map(|_| Format::Depth32Float),
                 depth: depth.unwrap_or_default(),
                 stencil: None,
-                raster: RasterState::default(),
+                raster,
                 samples: 1,
             })
             .expect("pipeline");
@@ -1653,7 +1665,7 @@ mod graphics_tests {
         fragment fs() -> f32x4 { f32x4(1.0, 0.0, 0.0, 1.0) }
     );
 
-    /// ZSL clip space has +y down, as on Vulkan: y in -1..0 is the top half.
+    /// Clip space has +y up: y in 0..1 is the top half.
     /// Count driven draws on the GPU: a left and a right half, the count read from a buffer.
     /// 0 draws nothing, 1 the left, 2 and anything past `max_draws` both.
     /// A timestamp before a pass and one inside it, which Apple GPUs take where the pass ends;
@@ -1899,11 +1911,51 @@ mod graphics_tests {
     }
 
     #[test]
-    fn clip_space_y_points_down() {
+    fn front_faces_are_told_by_their_turn_on_screen() {
+        // bottom left, bottom right, top left
+        const COUNTER_CLOCKWISE: ZslShader = zsl_shader!(
+            vertex vs(vi: vertex_index) -> f32x4 {
+                f32x4(f32(vi & 1) * 4.0 - 1.0, f32(vi >> 1) * 4.0 - 1.0, 0.0, 1.0)
+            }
+        );
+        let Some(dev) = open() else { return };
+        let (tex, target) = color_target(&dev, 4, 4);
+        for (front_face, want) in [(FrontFace::Ccw, RED), (FrontFace::Cw, BLACK)] {
+            let raster = RasterState {
+                cull: CullMode::Back,
+                front_face,
+                ..Default::default()
+            };
+            let p = raster_pipeline(&dev, &COUNTER_CLOCKWISE, &RED_FS, &[], None, None, raster);
+            let mut cmd = dev.create_command_list().expect("list");
+            let mut color = [ColorAttachment {
+                target,
+                load: LoadOp::DontCare,
+                store: true,
+                sample_after: false,
+            }];
+            cmd.begin_render_pass(&pass(
+                target,
+                LoadOp::clear_rgb(0.0, 0.0, 0.0),
+                None,
+                &mut color,
+            ));
+            cmd.set_pipeline(p);
+            cmd.set_viewport_scissor(viewport(4, 4));
+            cmd.draw(0..3, 0..1);
+            cmd.end_render_pass();
+            dev.submit_and_wait(cmd).expect("submit");
+            let px = pixels(&dev, tex, 4, 4);
+            assert!(px.iter().all(|p| *p == want), "{front_face:?}: {px:?}");
+        }
+    }
+
+    #[test]
+    fn clip_space_y_points_up() {
         const TOP_HALF: ZslShader = zsl_shader!(
             vertex vs(vi: vertex_index) -> f32x4 {
                 let corner = f32x2(f32((26 >> vi) & 1), f32((52 >> vi) & 1))
-                f32x4(corner.x * 2.0 - 1.0, corner.y - 1.0, 0.0, 1.0)
+                f32x4(corner.x * 2.0 - 1.0, corner.y, 0.0, 1.0)
             }
         );
         let Some(dev) = open() else { return };
@@ -2028,7 +2080,7 @@ mod graphics_tests {
         const QUAD_VS: ZslShader = zsl_shader!(
             vertex vs(vi: vertex_index) -> (f32x4, f32x2) {
                 let corner = f32x2(f32((26 >> vi) & 1), f32((52 >> vi) & 1))
-                (f32x4(corner * 2.0 - 1.0, 0.0, 1.0), corner)
+                (f32x4(corner * f32x2(2.0, -2.0) + f32x2(-1.0, 1.0), 0.0, 1.0), corner)
             }
         );
         const SAMPLE_FS: ZslShader = zsl_shader!(
@@ -2100,7 +2152,7 @@ mod graphics_tests {
         const QUAD_VS: ZslShader = zsl_shader!(
             vertex vs(vi: vertex_index) -> (f32x4, f32x2) {
                 let corner = f32x2(f32((26 >> vi) & 1), f32((52 >> vi) & 1))
-                (f32x4(corner * 2.0 - 1.0, 0.0, 1.0), corner)
+                (f32x4(corner * f32x2(2.0, -2.0) + f32x2(-1.0, 1.0), 0.0, 1.0), corner)
             }
         );
         const TINTED_FS: ZslShader = zsl_shader!(
@@ -2160,7 +2212,7 @@ mod graphics_tests {
         const QUAD_VS: ZslShader = zsl_shader!(
             vertex vs(vi: vertex_index) -> (f32x4, f32x2) {
                 let corner = f32x2(f32((26 >> vi) & 1), f32((52 >> vi) & 1))
-                (f32x4(corner * 2.0 - 1.0, 0.0, 1.0), corner)
+                (f32x4(corner * f32x2(2.0, -2.0) + f32x2(-1.0, 1.0), 0.0, 1.0), corner)
             }
         );
         const TINTED_FS: ZslShader = zsl_shader!(
@@ -2392,7 +2444,7 @@ mod graphics_tests {
         const QUAD_VS: ZslShader = zsl_shader!(
             vertex vs(vi: vertex_index) -> (f32x4, f32x2) {
                 let corner = f32x2(f32((26 >> vi) & 1), f32((52 >> vi) & 1))
-                (f32x4(corner * 2.0 - 1.0, 0.0, 1.0), corner)
+                (f32x4(corner * f32x2(2.0, -2.0) + f32x2(-1.0, 1.0), 0.0, 1.0), corner)
             }
         );
         const COMPARE_FS: ZslShader = zsl_shader!(

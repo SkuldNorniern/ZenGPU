@@ -264,7 +264,6 @@ pub fn lower_graphics(module: &GraphicsModule) -> Result<MslShader, Diagnostic> 
         }
         s.push_str("    VsOut out;\n");
         let _ = writeln!(s, "    out.position = {};", emit_expr(&ctx, &e.ret[0])?);
-        s.push_str("    out.position.y = -out.position.y;\n");
         for i in 0..e.varyings.len() {
             let _ = writeln!(s, "    out.vary{i} = {};", emit_expr(&ctx, &e.ret[i + 1])?);
         }
@@ -827,7 +826,6 @@ mod tests {
                 .contains("out.position = (pc.mvp * float4(in.pos, 1.0));")
         );
         assert!(m.source.contains("out.vary0 = in.col;"));
-        assert!(m.source.contains("out.position.y = -out.position.y;"));
         let _ = metal_compiles(&m.source);
     }
 

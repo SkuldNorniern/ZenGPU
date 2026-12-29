@@ -191,12 +191,10 @@ pub(crate) fn cull(mode: CullMode) -> MTLCullMode {
     }
 }
 
-/// ZSL vertex shaders flip clip y on Metal to match Vulkan's +y down. The flip mirrors triangles:
-/// winding reads opposite on screen.
 pub(crate) fn winding(face: FrontFace) -> MTLWinding {
     match face {
-        FrontFace::Ccw => MTLWinding::Clockwise,
-        FrontFace::Cw => MTLWinding::CounterClockwise,
+        FrontFace::Ccw => MTLWinding::CounterClockwise,
+        FrontFace::Cw => MTLWinding::Clockwise,
     }
 }
 

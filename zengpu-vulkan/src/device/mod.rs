@@ -1517,7 +1517,7 @@ mod tests {
     const QUAD_VS: zengpu_shader::ZslShader = zengpu_shader::zsl_shader!(
         vertex vs(vi: vertex_index) -> (f32x4, f32x2) {
             let corner = f32x2(f32((26 >> vi) & 1), f32((52 >> vi) & 1))
-            (f32x4(corner * 2.0 - 1.0, 0.0, 1.0), corner)
+            (f32x4(corner * f32x2(2.0, -2.0) + f32x2(-1.0, 1.0), 0.0, 1.0), corner)
         }
     );
     const HALF_RED_FS: zengpu_shader::ZslShader = zengpu_shader::zsl_shader!(

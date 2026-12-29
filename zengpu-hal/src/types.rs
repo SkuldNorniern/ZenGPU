@@ -456,6 +456,7 @@ impl Rect {
     }
 }
 
+/// Where clip space lands, in pixels from the top left. Clip `y = 1` is the top edge, `y`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Viewport {
     pub x: f32,

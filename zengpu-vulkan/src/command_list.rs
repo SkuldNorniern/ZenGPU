@@ -1371,11 +1371,12 @@ impl RenderCommands for VulkanCommandList {
         if !self.can_set("set_viewport_scissor outside a render pass") {
             return;
         }
+        // upside down: Vulkan's own clip space has +y down
         let viewport = vk::Viewport {
             x: vs.viewport.x,
-            y: vs.viewport.y,
+            y: vs.viewport.y + vs.viewport.height,
             width: vs.viewport.width,
-            height: vs.viewport.height,
+            height: -vs.viewport.height,
             min_depth: vs.viewport.min_depth,
             max_depth: vs.viewport.max_depth,
         };

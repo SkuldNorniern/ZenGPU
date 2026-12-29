@@ -16,8 +16,8 @@ use zengpu::hal::{
     Acquire, Bindings, BufferDesc, BufferHandle, BufferUsage, ColorAttachment, ColorTargetState,
     CompareFn, DepthAttachment, DepthState, DeviceRequest, Format, Frame, GpuDevice,
     GraphicsDevice, GraphicsPipelineDesc, IndexFormat, LoadOp, MemoryUsage, PipelineHandle, Pod,
-    PresentMode, PrimitiveTopology, RasterState, Rect, RenderCommands, RenderPassDesc, Scalar,
-    Surface, SurfaceConfig, TargetHandle, VertexAttribute, VertexFormat, VertexLayout, Viewport,
+    PresentMode, PrimitiveTopology, RasterState, RenderCommands, RenderPassDesc, Scalar, Surface,
+    SurfaceConfig, TargetHandle, VertexAttribute, VertexFormat, VertexLayout, Viewport,
     ViewportScissor, WindowHandles, as_bytes,
 };
 use zengpu::native::{NativeDepthTarget, NativeDevice, NativeInstance, NativeSurface, shader};
@@ -140,10 +140,7 @@ fn rotate_x(a: f32) -> Mat4 {
     m
 }
 
-/// Builds a right-handed perspective projection with depth mapped to 0..1 (Vulkan).
-///
-/// No Y-flip here. The viewport has a negative height (`y = H, height = -H`) instead, so CCW faces
-/// stay CCW on screen.
+/// Builds a right-handed perspective projection with depth mapped to 0..1.
 fn perspective(fovy: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
     let f = 1.0 / (fovy * 0.5).tan();
     let mut m = [0.0f32; 16];
@@ -353,20 +350,8 @@ impl ApplicationHandler for App {
                         });
                         list.set_pipeline(render.pipeline);
                         list.set_viewport_scissor(ViewportScissor {
-                            viewport: Viewport {
-                                x: 0.0,
-                                y: height as f32,
-                                width: width as f32,
-                                height: -(height as f32),
-                                min_depth: 0.0,
-                                max_depth: 1.0,
-                            },
-                            scissor: Some(Rect {
-                                x: 0.0,
-                                y: 0.0,
-                                width: width as f32,
-                                height: height as f32,
-                            }),
+                            viewport: Viewport::new(width as f32, height as f32),
+                            scissor: None,
                         });
                         list.bind(Bindings {
                             scalars: &scalars,

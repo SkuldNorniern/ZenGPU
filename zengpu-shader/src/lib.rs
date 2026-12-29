@@ -44,8 +44,8 @@
 //! Compute, vertex and fragment entry points take bindless buffers and push constants, and use vectors,
 //! matrices, `if`, `for`, shared memory, atomics, and subgroup and workgroup reductions. Graphics adds
 //! swizzles, constant arrays, `vertex_index`, `frag_coord`, texture sampling, `discard` and dual-source
-//! output. There are no structs, modules or recursion. Clip space is Vulkan's, +y down, on every
-//! backend.
+//! output. There are no structs, modules or recursion. Clip space has +y up and depth 0 to 1
+//! on every backend. `frag_coord`, viewports, scissors and textures count y from the top.
 //!
 //! A block holds any number of entry points, `push` blocks and `fn`s, in any order, except that a
 //! `fn` or `push` block comes before its first use. A kernel takes scalars one by one, as

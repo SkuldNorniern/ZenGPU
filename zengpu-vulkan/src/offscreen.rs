@@ -136,8 +136,8 @@ mod zsl_parity_tests {
     use crate::{OffscreenTarget, VulkanDevice, VulkanInstance};
     use std::{ops::Range, time::Duration};
     use zengpu_hal::{
-        Bindings, BufferDesc, BufferUsage, ColorAttachment, ColorTargetState, DepthState,
-        DeviceRequest, Format, GpuDevice, GraphicsDevice, GraphicsPipelineDesc, LoadOp,
+        Bindings, BufferDesc, BufferUsage, ColorAttachment, ColorTargetState, CullMode, DepthState,
+        DeviceRequest, Format, FrontFace, GpuDevice, GraphicsDevice, GraphicsPipelineDesc, LoadOp,
         MemoryUsage, PipelineHandle, PrimitiveTopology, RasterState, RenderCommands,
         RenderPassDesc, SamplerDesc, Scalar, TexDim, TextureDesc, TextureHandle, TextureRegion,
         TextureUsage, TextureWrite, Viewport, ViewportScissor,
@@ -153,6 +153,15 @@ mod zsl_parity_tests {
     }
 
     fn pipeline(dev: &VulkanDevice, vs: &ZslShader, fs: &ZslShader) -> PipelineHandle {
+        raster_pipeline(dev, vs, fs, RasterState::default())
+    }
+
+    fn raster_pipeline(
+        dev: &VulkanDevice,
+        vs: &ZslShader,
+        fs: &ZslShader,
+        raster: RasterState,
+    ) -> PipelineHandle {
         let v = dev
             .create_shader(vs.spirv_desc().unwrap())
             .expect("vertex shader");
@@ -171,7 +180,7 @@ mod zsl_parity_tests {
             depth_format: None,
             depth: DepthState::default(),
             stencil: None,
-            raster: RasterState::default(),
+            raster,
             samples: 1,
         })
         .expect("pipeline")
@@ -338,12 +347,12 @@ mod zsl_parity_tests {
     }
 
     #[test]
-    fn clip_space_y_points_down() {
+    fn clip_space_y_points_up() {
         let _guard = crate::test_gpu_lock();
         const TOP_HALF: ZslShader = zsl_shader!(
             vertex vs(vi: vertex_index) -> f32x4 {
                 let corner = f32x2(f32((26 >> vi) & 1), f32((52 >> vi) & 1))
-                f32x4(corner.x * 2.0 - 1.0, corner.y - 1.0, 0.0, 1.0)
+                f32x4(corner.x * 2.0 - 1.0, corner.y, 0.0, 1.0)
             }
         );
         let Some(dev) = open() else { return };
@@ -357,6 +366,32 @@ mod zsl_parity_tests {
                 [0, 0, 0, 255]
             };
             assert_eq!(*p, want, "pixel {i} (row {})", i / 4);
+        }
+    }
+
+    #[test]
+    fn front_faces_are_told_by_their_turn_on_screen() {
+        let _guard = crate::test_gpu_lock();
+        // bottom left, bottom right, top left
+        const COUNTER_CLOCKWISE: ZslShader = zsl_shader!(
+            vertex vs(vi: vertex_index) -> f32x4 {
+                f32x4(f32(vi & 1) * 4.0 - 1.0, f32(vi >> 1) * 4.0 - 1.0, 0.0, 1.0)
+            }
+        );
+        let Some(dev) = open() else { return };
+        let target = OffscreenTarget::new(&dev, Format::Rgba8Unorm, 4, 4).expect("target");
+        for (front_face, want) in [
+            (FrontFace::Ccw, [255, 0, 0, 255]),
+            (FrontFace::Cw, [0, 0, 0, 255]),
+        ] {
+            let raster = RasterState {
+                cull: CullMode::Back,
+                front_face,
+                ..Default::default()
+            };
+            let p = raster_pipeline(&dev, &COUNTER_CLOCKWISE, &RED_FS, raster);
+            let px = draw_ranges(&dev, &target, p, Bindings::default(), 0..3, 0..1);
+            assert!(px.iter().all(|p| *p == want), "{front_face:?}: {px:?}");
         }
     }
 
@@ -466,7 +501,7 @@ mod zsl_parity_tests {
         const QUAD_VS: ZslShader = zsl_shader!(
             vertex vs(vi: vertex_index) -> (f32x4, f32x2) {
                 let corner = f32x2(f32((26 >> vi) & 1), f32((52 >> vi) & 1))
-                (f32x4(corner * 2.0 - 1.0, 0.0, 1.0), corner)
+                (f32x4(corner * f32x2(2.0, -2.0) + f32x2(-1.0, 1.0), 0.0, 1.0), corner)
             }
         );
         const TINTED_FS: ZslShader = zsl_shader!(
@@ -622,7 +657,7 @@ mod zsl_parity_tests {
         const QUAD_VS: ZslShader = zsl_shader!(
             vertex vs(vi: vertex_index) -> (f32x4, f32x2) {
                 let corner = f32x2(f32((26 >> vi) & 1), f32((52 >> vi) & 1))
-                (f32x4(corner * 2.0 - 1.0, 0.0, 1.0), corner)
+                (f32x4(corner * f32x2(2.0, -2.0) + f32x2(-1.0, 1.0), 0.0, 1.0), corner)
             }
         );
         const LAYER_FS: ZslShader = zsl_shader!(
