@@ -12,8 +12,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use ash::{Device, vk};
 use zengpu_hal::{
-    BufferDesc, BufferHandle, BufferUsage, Format, GpuDevice, GpuError, MemoryUsage, Result,
-    Submission, TextureHandle, TextureRegion, TextureWrite, UsageError,
+    BufferDesc, BufferHandle, BufferUsage, Format, GpuDevice, GpuError, MemoryUsage, Point, Result,
+    TextureHandle, TextureRegion, TextureWrite, UsageError,
 };
 
 use super::{VulkanDevice, VulkanTexture};
@@ -239,7 +239,8 @@ impl VulkanDevice {
     /// Busy spans and reservations currently being filled remain owned until a
     /// later call. The next upload lazily allocates staging again.
     pub fn trim_staging_memory(&self) -> u64 {
-        self.reap_orphans();
+        // what a lost device still holds stays
+        let _ = self.reap();
         let completed = self.inner.serials.completed();
         let mut ring = self.staging.lock().unwrap();
         ring.reclaim(completed);
@@ -276,7 +277,7 @@ impl VulkanDevice {
         )
     }
 
-    pub(crate) fn write_textures_impl(&self, writes: &[TextureWrite<'_>]) -> Result<Submission> {
+    pub(crate) fn write_textures_impl(&self, writes: &[TextureWrite<'_>]) -> Result<Point> {
         if writes.is_empty() {
             return Err(GpuError::InvalidUsage(UsageError::BindingMismatch(
                 "write_textures needs at least one write".into(),
@@ -302,11 +303,11 @@ impl VulkanDevice {
         } else {
             self.staging.lock().unwrap().settle(staging, base, serial);
         }
-        let (submission, _) = submitted?;
+        let (point, _) = submitted?;
         for write in writes {
             self.mark_ready(write.texture, write.region);
         }
-        Ok(submission)
+        Ok(point)
     }
 
     /// Copies `writes` into staging now and records them at the next flush.
@@ -357,7 +358,13 @@ impl VulkanDevice {
         Ok(())
     }
 
-    fn settle_staging(&self, staging: BufferHandle, base: u64, own_buffer: bool, serial: u64) {
+    pub(super) fn settle_staging(
+        &self,
+        staging: BufferHandle,
+        base: u64,
+        own_buffer: bool,
+        serial: u64,
+    ) {
         if own_buffer {
             let kept = self.staging.lock().unwrap().settle_spare(staging, serial);
             if !kept {
@@ -368,13 +375,13 @@ impl VulkanDevice {
         }
     }
 
-    /// Submits every queued write in one command buffer. `None` when nothing waited.
-    pub(crate) fn flush_queued_writes(&self) -> Result<Option<Submission>> {
+    /// Submits every queued write in one command buffer. `Point::DONE` when none waited.
+    pub(crate) fn flush_queued_writes(&self) -> Result<Point> {
         // held until the submit is out: a thread whose writes another one took must not go first
         let _flushing = self.flushing.lock().unwrap();
         let queued = mem::take(&mut *self.queued.lock().unwrap());
         if queued.groups.is_empty() {
-            return Ok(None);
+            return Ok(Point::DONE);
         }
         let mut initialized = HashSet::new();
         let mut recorded: Vec<(vk::Buffer, Vec<Placed>)> = Vec::with_capacity(queued.groups.len());
@@ -417,7 +424,7 @@ impl VulkanDevice {
             .unwrap()
             .submits
             .fetch_add(1, Ordering::Relaxed);
-        let submitted = self.one_shot_submit_tracked(&uses, |dev, cmd| {
+        let submitted = self.submit_transfer(&uses, |dev, cmd| {
             for (buffer, placed) in &recorded {
                 record_buffer_to_images(dev, cmd, *buffer, placed, graphics);
             }
@@ -427,11 +434,11 @@ impl VulkanDevice {
         for group in &queued.groups {
             self.settle_staging(group.staging, group.base, group.own_buffer, serial);
         }
-        let (submission, _) = submitted?;
+        let (point, _) = submitted?;
         for (texture, region) in done {
             self.mark_ready(texture, region);
         }
-        Ok(Some(submission))
+        Ok(point)
     }
 
     fn fill_and_submit(
@@ -439,7 +446,7 @@ impl VulkanDevice {
         writes: &[TextureWrite<'_>],
         sizes: &[u64],
         (staging, base): (BufferHandle, u64),
-    ) -> Result<(Submission, u64)> {
+    ) -> Result<(Point, u64)> {
         let mut placed = Vec::with_capacity(writes.len());
         let mut initialized = HashSet::with_capacity(writes.len());
         let mut at = base;
@@ -470,7 +477,7 @@ impl VulkanDevice {
             .unwrap()
             .submits
             .fetch_add(1, Ordering::Relaxed);
-        self.one_shot_submit_tracked(&[staging.index()], |dev, cmd| {
+        self.submit_transfer(&[staging.index()], |dev, cmd| {
             record_buffer_to_images(dev, cmd, staging_vk, &placed, graphics);
             Ok(())
         })
@@ -483,7 +490,7 @@ impl VulkanDevice {
         bytes_per_row: u32,
         texture: TextureHandle,
         region: TextureRegion,
-    ) -> Result<Submission> {
+    ) -> Result<Point> {
         self.flush_queued_writes()?;
         let format = self.texture_format(texture)?;
         reject_packed(format)?;
@@ -503,7 +510,7 @@ impl VulkanDevice {
         }];
         let vk_buffer = self.vk_buffer(buffer)?;
         let graphics = self.inner.graphics;
-        let (submission, _) = self.one_shot_submit_tracked(&[buffer.index()], |dev, cmd| {
+        let (point, _) = self.submit_transfer(&[buffer.index()], |dev, cmd| {
             let staged = barrier::buffer(
                 vk_buffer,
                 offset,
@@ -527,7 +534,7 @@ impl VulkanDevice {
             Ok(())
         })?;
         self.mark_ready(texture, region);
-        Ok(submission)
+        Ok(point)
     }
 
     pub(crate) fn copy_texture_region_to_buffer_impl(
@@ -537,7 +544,7 @@ impl VulkanDevice {
         buffer: BufferHandle,
         offset: u64,
         bytes_per_row: u32,
-    ) -> Result<Submission> {
+    ) -> Result<Point> {
         self.flush_queued_writes()?;
         let format = self.texture_format(texture)?;
         reject_packed(format)?;
@@ -549,7 +556,7 @@ impl VulkanDevice {
         let was_ready = self.is_ready(texture, region);
         let vk_buffer = self.vk_buffer(buffer)?;
         let graphics = self.inner.graphics;
-        let (submission, _) = self.one_shot_submit_tracked(&[buffer.index()], |dev, cmd| {
+        let (point, _) = self.submit_transfer(&[buffer.index()], |dev, cmd| {
             let from = if was_ready {
                 resting
             } else {
@@ -610,7 +617,7 @@ impl VulkanDevice {
             Ok(())
         })?;
         self.mark_ready(texture, region);
-        Ok(submission)
+        Ok(point)
     }
 
     /// Copies layers `0..layers` of every mip the two share, on the device. Growing a layered
@@ -620,7 +627,7 @@ impl VulkanDevice {
         src: TextureHandle,
         dst: TextureHandle,
         layers: u32,
-    ) -> Result<Submission> {
+    ) -> Result<Point> {
         self.flush_queued_writes()?;
         let invalid = |msg: String| GpuError::InvalidUsage(UsageError::BindingMismatch(msg));
         let (src_image, src_resting, dst_image, dst_resting, format, extent, mips) = {
@@ -677,7 +684,7 @@ impl VulkanDevice {
             layer_count: layers,
         };
         let graphics = self.inner.graphics;
-        let (submission, _) = self.one_shot_submit_tracked(&[], |dev, cmd| {
+        let (point, _) = self.submit_transfer(&[], |dev, cmd| {
             let wide = vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE;
             let before = [
                 barrier::image(
@@ -778,7 +785,7 @@ impl VulkanDevice {
                 );
             }
         }
-        Ok(submission)
+        Ok(point)
     }
 
     /// Bytes a write takes in staging, rows packed.
@@ -886,8 +893,8 @@ impl VulkanDevice {
 
     /// Room for `len` bytes: in the ring, an idle overflow buffer, or a new allocation.
     /// The boolean marks overflow buffers, which are settled separately from ring spans.
-    fn stage(&self, len: u64) -> Result<(BufferHandle, u64, bool)> {
-        self.reap_orphans();
+    pub(super) fn stage(&self, len: u64) -> Result<(BufferHandle, u64, bool)> {
+        self.reap()?;
         let completed = self.inner.serials.completed();
         let mut ring = self.staging.lock().unwrap();
         ring.reclaim(completed);
@@ -1435,14 +1442,17 @@ mod tests {
                 (&data, 8)
             };
             device
-                .write_textures(&[TextureWrite {
-                    texture,
-                    region: TextureRegion::rect(0, 0, 2, 2),
-                    data: upload,
-                    bytes_per_row: pitch,
-                }])
-                .expect("upload")
-                .wait(Duration::from_secs(5))
+                .wait(
+                    device
+                        .write_textures(&[TextureWrite {
+                            texture,
+                            region: TextureRegion::rect(0, 0, 2, 2),
+                            data: upload,
+                            bytes_per_row: pitch,
+                        }])
+                        .expect("upload"),
+                    Duration::from_secs(5),
+                )
                 .expect("upload done");
             {
                 let ring = native.staging.lock().unwrap();
@@ -1457,15 +1467,18 @@ mod tests {
                 );
             }
             device
-                .copy_texture_region_to_buffer(
-                    texture,
-                    TextureRegion::rect(0, 0, 2, 2),
-                    readback,
-                    0,
-                    8,
+                .wait(
+                    device
+                        .copy_texture_region_to_buffer(
+                            texture,
+                            TextureRegion::rect(0, 0, 2, 2),
+                            readback,
+                            0,
+                            8,
+                        )
+                        .expect("copy"),
+                    Duration::from_secs(5),
                 )
-                .expect("copy")
-                .wait(Duration::from_secs(5))
                 .expect("readback done");
             assert_eq!(device.read_buffer(readback, 0, 16).expect("pixels"), data);
         }
@@ -1477,14 +1490,17 @@ mod tests {
             assert!(ring.blocks.is_empty() && ring.spares.is_empty());
         }
         device
-            .write_textures(&[TextureWrite {
-                texture,
-                region: TextureRegion::rect(0, 0, 2, 2),
-                data: &[42; 16],
-                bytes_per_row: 8,
-            }])
-            .expect("upload after trimming")
-            .wait(Duration::from_secs(5))
+            .wait(
+                device
+                    .write_textures(&[TextureWrite {
+                        texture,
+                        region: TextureRegion::rect(0, 0, 2, 2),
+                        data: &[42; 16],
+                        bytes_per_row: 8,
+                    }])
+                    .expect("upload after trimming"),
+                Duration::from_secs(5),
+            )
             .expect("done");
         device.destroy_buffer(readback);
         device.destroy_texture(texture);
@@ -1621,9 +1637,12 @@ mod tests {
             // The readback flushes what it must see.
             for (texture, bytes) in textures.iter().zip(&data) {
                 device
-                    .copy_texture_region_to_buffer(*texture, region, readback, 0, 128)
-                    .expect("copy")
-                    .wait(Duration::from_secs(5))
+                    .wait(
+                        device
+                            .copy_texture_region_to_buffer(*texture, region, readback, 0, 128)
+                            .expect("copy"),
+                        Duration::from_secs(5),
+                    )
                     .expect("done");
                 assert_eq!(
                     device.read_buffer(readback, 0, 4096).expect("pixels"),
@@ -1644,7 +1663,7 @@ mod tests {
             after_warmup,
             "steady uploads reuse their staging"
         );
-        assert!(device.flush_texture_writes().expect("flush").is_none());
+        assert!(device.flush_texture_writes().expect("flush") == Point::DONE);
         device.destroy_buffer(readback);
         for texture in textures {
             device.destroy_texture(texture);
@@ -1703,9 +1722,12 @@ mod tests {
                     }])
                     .expect("queue");
                 device
-                    .copy_texture_region_to_buffer(texture, region, readback, 0, 128)
-                    .expect("copy")
-                    .wait(Duration::from_secs(5))
+                    .wait(
+                        device
+                            .copy_texture_region_to_buffer(texture, region, readback, 0, 128)
+                            .expect("copy"),
+                        Duration::from_secs(5),
+                    )
                     .expect("done");
                 let got = device.read_buffer(readback, 0, 4096).expect("pixels");
                 assert!(got == data, "thread {thread} round {round}");

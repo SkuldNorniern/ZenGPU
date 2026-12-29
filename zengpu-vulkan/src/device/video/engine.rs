@@ -107,15 +107,15 @@ impl Engine {
         slot: usize,
         origin: (u32, u32),
         targets: &[Target; 2],
-    ) -> Result<Submission> {
+    ) -> Result<Point> {
         let link = Link {
             timeline: self.timeline,
             wait: self.submitted,
             signal: self.submitted + 1,
         };
-        let submission = device.copy_picture(&self.session, slot, origin, targets, link)?;
+        let point = device.copy_picture(&self.session, slot, origin, targets, link)?;
         self.submitted = link.signal;
-        Ok(submission)
+        Ok(point)
     }
 
     /// Frees everything. The GPU must be done with it.

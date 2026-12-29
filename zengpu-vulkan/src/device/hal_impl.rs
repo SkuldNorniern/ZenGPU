@@ -1,26 +1,16 @@
 use super::*;
 use std::ptr::NonNull;
 use zengpu_hal::{
-    BackendPreference, ComputeCaps, DType, Format, FormatCaps, MmaShape, PipelineStats,
-    ReadSubmission, Reduction, TextureRead, TextureReadback, TextureRegion, TextureWrite,
-    TransferCaps, VideoCodec, VideoDecodeCaps, VideoDecoderHandle, VideoInfo, VideoPlanes,
+    BackendPreference, ComputeCaps, DType, Format, FormatCaps, MmaShape, PipelineStats, Readback,
+    Reduction, TextureRead, TextureReadback, TextureRegion, TextureWrite, TransferCaps, VideoCodec,
+    VideoDecodeCaps, VideoDecoderHandle, VideoInfo, VideoPlanes,
 };
 
 impl GpuDevice for VulkanDevice {
-    fn submit_read_buffer(
-        &self,
-        buffer: BufferHandle,
-        offset: u64,
-        len: u64,
-    ) -> Result<ReadSubmission> {
+    fn submit_read_buffer(&self, buffer: BufferHandle, offset: u64, len: u64) -> Result<Readback> {
         self.submit_read_buffer_impl(buffer, offset, len)
     }
-    fn submit_write_buffer(
-        &self,
-        buffer: BufferHandle,
-        offset: u64,
-        data: &[u8],
-    ) -> Result<Submission> {
+    fn submit_write_buffer(&self, buffer: BufferHandle, offset: u64, data: &[u8]) -> Result<Point> {
         self.submit_write_buffer_impl(buffer, offset, data)
     }
     fn backend(&self) -> BackendPreference {
@@ -186,7 +176,7 @@ impl GpuDevice for VulkanDevice {
         decoder: VideoDecoderHandle,
         units: &[&[u8]],
         planes: VideoPlanes,
-    ) -> Result<Submission> {
+    ) -> Result<Point> {
         self.decode_video_impl(decoder, units, planes)
     }
 
@@ -575,7 +565,7 @@ impl GpuDevice for VulkanDevice {
         self.release_storage_layer_impl(texture, layer)
     }
 
-    fn write_textures(&self, writes: &[TextureWrite<'_>]) -> Result<Submission> {
+    fn write_textures(&self, writes: &[TextureWrite<'_>]) -> Result<Point> {
         self.write_textures_impl(writes)
     }
 
@@ -583,7 +573,7 @@ impl GpuDevice for VulkanDevice {
         self.queue_texture_writes_impl(writes)
     }
 
-    fn flush_texture_writes(&self) -> Result<Option<Submission>> {
+    fn flush_texture_writes(&self) -> Result<Point> {
         self.flush_queued_writes()
     }
 
@@ -606,7 +596,7 @@ impl GpuDevice for VulkanDevice {
         bytes_per_row: u32,
         texture: TextureHandle,
         region: TextureRegion,
-    ) -> Result<Submission> {
+    ) -> Result<Point> {
         self.copy_buffer_to_texture_impl(buffer, offset, bytes_per_row, texture, region)
     }
 
@@ -617,7 +607,7 @@ impl GpuDevice for VulkanDevice {
         buffer: BufferHandle,
         offset: u64,
         bytes_per_row: u32,
-    ) -> Result<Submission> {
+    ) -> Result<Point> {
         self.copy_texture_region_to_buffer_impl(texture, region, buffer, offset, bytes_per_row)
     }
 
@@ -626,7 +616,7 @@ impl GpuDevice for VulkanDevice {
         src: TextureHandle,
         dst: TextureHandle,
         layers: u32,
-    ) -> Result<Submission> {
+    ) -> Result<Point> {
         self.copy_texture_layers_impl(src, dst, layers)
     }
 

@@ -1,53 +1,33 @@
-//! Submission-owned staging for asynchronous buffer readback.
+//! Async buffer writes and reads, through the staging pools textures use.
 
+use super::readback::Landing;
 use super::*;
 use crate::barrier;
-use zengpu_hal::{CompletedReadback, GpuReadback, ReadSubmission};
-
-/// Removed from the resource table before submission; its raw allocation is
-/// retained by the fence state and, for reads, by the returned readback job.
-pub(super) struct AsyncBuffer {
-    inner: Arc<VulkanDeviceInner>,
-    buffer: VulkanBuffer,
-}
-
-impl Drop for AsyncBuffer {
-    fn drop(&mut self) {
-        // The final owner is released only after completion, or before a failed
-        // submission reaches the queue. Readback memory is always coherent.
-        unsafe {
-            if !self.buffer.mapped.is_null() {
-                self.inner.device.unmap_memory(self.buffer.memory);
-            }
-            self.inner.device.destroy_buffer(self.buffer.buffer, None);
-            self.inner.device.free_memory(self.buffer.memory, None);
-        }
-    }
-}
+use zengpu_hal::{CompletedReadback, GpuReadback, Readback};
 
 struct VulkanReadback {
-    work: Submission,
-    storage: Arc<AsyncBuffer>,
+    landing: Landing,
     skip: usize,
     len: usize,
 }
 
-impl GpuSubmission for VulkanReadback {
-    fn poll(&self) -> Result<SubmissionStatus> {
-        self.work.poll()
+impl Pending for VulkanReadback {
+    fn is_done(&self) -> Result<bool> {
+        self.landing.is_done()
     }
+
     fn wait(&self, timeout: Duration) -> Result<()> {
-        self.work.wait(timeout)
+        self.landing.wait(timeout)
     }
 }
 
 impl GpuReadback for VulkanReadback {
     fn into_bytes(self: Box<Self>) -> Result<Vec<u8>> {
+        let bytes = self.landing.bytes(self.skip as u64, self.len)?;
         let mut out = Vec::new();
         out.try_reserve_exact(self.len)
             .map_err(|_| GpuError::OutOfMemory(MemoryUsage::Readback))?;
-        out.resize(self.len, 0);
-        self.read_into(&mut out)?;
+        out.extend_from_slice(bytes);
         Ok(out)
     }
 
@@ -61,16 +41,7 @@ impl GpuReadback for VulkanReadback {
                 ),
             )));
         }
-        self.work.wait(Duration::MAX)?;
-        // SAFETY: the completed transfer wrote this mapped, host-coherent range.
-        // The job owns its allocation and the caller uniquely borrows dst.
-        unsafe {
-            copy_nonoverlapping(
-                self.storage.buffer.mapped.add(self.skip),
-                dst.as_mut_ptr(),
-                self.len,
-            );
-        }
+        dst.copy_from_slice(self.landing.bytes(self.skip as u64, self.len)?);
         Ok(())
     }
 }
@@ -98,8 +69,6 @@ fn copy_span(offset: u64, len: u64, size: u64) -> Result<(u64, u64, usize)> {
 }
 
 impl VulkanDevice {
-    /// Copies `data` into its own staging buffer and queues the copy into `target`, without
-    /// waiting. A buffer the host maps is written straight away. Later submits see the data.
     /// Holds a blocking read or write back until the work that uses `buffer` is done. Mapped
     /// memory is touched right after. Other memory goes through a copy on the main queue, which
     /// follows what runs there without a wait.
@@ -116,13 +85,15 @@ impl VulkanDevice {
         }
     }
 
+    /// Copies `data` into staging and queues the copy into `target`, without
+    /// waiting. A buffer the host maps is written straight away. Later submits see the data.
     pub(super) fn submit_write_buffer_impl(
         &self,
         target: BufferHandle,
         offset: u64,
         data: &[u8],
-    ) -> Result<Submission> {
-        self.reap_orphans();
+    ) -> Result<Point> {
+        self.reap()?;
         let (mapped, size) = {
             let buffers = self.buffers.lock().unwrap();
             let buffer = buffers.get(target).ok_or_else(|| stale(target, &buffers))?;
@@ -142,31 +113,36 @@ impl VulkanDevice {
         // a busy mapped target takes the queued copy, which runs after the work still reading it
         if data.is_empty() || (mapped && !self.slot_busy(target.index())) {
             self.write_buffer(target, offset, data)?;
-            return Ok(Box::new(zengpu_hal::CompletedSubmission));
+            return Ok(Point::DONE);
         }
-        let staging = self.create_buffer(BufferDesc {
-            size: data.len() as u64,
-            usage: BufferUsage::TRANSFER_SRC,
-            memory: MemoryUsage::Upload,
-        })?;
-        let allocation = self
-            .buffers
-            .lock()
-            .unwrap()
-            .remove(staging)
-            .ok_or_else(|| GpuError::Backend("upload staging handle disappeared".into()))?;
-        let storage = Arc::new(AsyncBuffer {
-            inner: Arc::clone(&self.inner),
-            buffer: allocation,
-        });
-        if storage.buffer.mapped.is_null() {
-            return Err(GpuError::Backend(
-                "upload memory is not host visible".into(),
-            ));
-        }
-        // SAFETY: the staging buffer is mapped, as long as `data`, and nothing else uses it.
+        let len = data.len() as u64;
+        let (staging, at, own_buffer) = self.stage(len)?;
+        let submitted = self.copy_staged(target, offset, data, (staging, at));
+        let serial = submitted.as_ref().map_or(0, |(_, serial)| *serial);
+        self.settle_staging(staging, at, own_buffer, serial);
+        submitted.map(|(point, _)| point)
+    }
+
+    /// Fills the staging span at `staging` with `data` and queues its copy into `target`.
+    fn copy_staged(
+        &self,
+        target: BufferHandle,
+        offset: u64,
+        data: &[u8],
+        (staging, at): (BufferHandle, u64),
+    ) -> Result<(Point, u64)> {
+        let len = data.len() as u64;
+        let (input, mapped) = {
+            let buffers = self.buffers.lock().unwrap();
+            let staged = buffers.get(staging).filter(|b| !b.mapped.is_null());
+            staged
+                .map(|b| (b.buffer, b.mapped))
+                .ok_or_else(|| GpuError::Backend("upload memory is not host visible".into()))?
+        };
+        // SAFETY: the span [at, at + len) of this mapping is reserved for `data` until it settles,
+        // which keeps the buffer too.
         unsafe {
-            copy_nonoverlapping(data.as_ptr(), storage.buffer.mapped, data.len());
+            copy_nonoverlapping(data.as_ptr(), mapped.add(at as usize), data.len());
         }
         self.wait_async_use(target.index())?;
         let buffers = self.buffers.lock().unwrap();
@@ -174,44 +150,35 @@ impl VulkanDevice {
             .get(target)
             .ok_or_else(|| stale(target, &buffers))?
             .buffer;
-        let input = storage.buffer.buffer;
         let graphics = self.inner.graphics;
-        let len = data.len() as u64;
-        let (work, _) = self.submit_tracked(
-            &[target.index()],
-            Some(Arc::clone(&storage)),
-            None,
-            |device, cmd| {
-                let (users, access) = barrier::buffer_users(graphics);
-                barrier::before_write(device, cmd, output, offset, len);
-                let after =
-                    barrier::buffer(output, offset, len, vk::AccessFlags::TRANSFER_WRITE, access);
-                unsafe {
-                    device.cmd_copy_buffer(
-                        cmd,
-                        input,
-                        output,
-                        &[vk::BufferCopy {
-                            src_offset: 0,
-                            dst_offset: offset,
-                            size: len,
-                        }],
-                    );
-                    barrier::submit(
-                        device,
-                        cmd,
-                        vk::PipelineStageFlags::TRANSFER,
-                        users,
-                        &[],
-                        &[after],
-                        &[],
-                    );
-                }
-                Ok(())
-            },
-        )?;
-        drop(buffers);
-        Ok(work)
+        self.submit_recorded(&[target.index(), staging.index()], None, |device, cmd| {
+            let (users, access) = barrier::buffer_users(graphics);
+            barrier::before_write(device, cmd, output, offset, len);
+            let after =
+                barrier::buffer(output, offset, len, vk::AccessFlags::TRANSFER_WRITE, access);
+            unsafe {
+                device.cmd_copy_buffer(
+                    cmd,
+                    input,
+                    output,
+                    &[vk::BufferCopy {
+                        src_offset: at,
+                        dst_offset: offset,
+                        size: len,
+                    }],
+                );
+                barrier::submit(
+                    device,
+                    cmd,
+                    vk::PipelineStageFlags::TRANSFER,
+                    users,
+                    &[],
+                    &[after],
+                    &[],
+                );
+            }
+            Ok(())
+        })
     }
 
     pub(super) fn submit_read_buffer_impl(
@@ -219,8 +186,7 @@ impl VulkanDevice {
         source: BufferHandle,
         offset: u64,
         len: u64,
-    ) -> Result<ReadSubmission> {
-        self.reap_orphans();
+    ) -> Result<Readback> {
         // Validate before allocating. Recheck the full handle after allocation,
         // and keep the table locked through queue submission and lifetime tracking.
         let validate =
@@ -238,36 +204,12 @@ impl VulkanDevice {
         if len == 0 {
             return Ok(Box::new(CompletedReadback::new(Vec::new())));
         }
-        let staging = self.create_buffer(BufferDesc {
-            size: span,
-            usage: BufferUsage::TRANSFER_DST,
-            memory: MemoryUsage::Readback,
-        })?;
-        let allocation = self
-            .buffers
-            .lock()
-            .unwrap()
-            .remove(staging)
-            .ok_or_else(|| GpuError::Backend("readback staging handle disappeared".into()))?;
-        let storage = Arc::new(AsyncBuffer {
-            inner: Arc::clone(&self.inner),
-            buffer: allocation,
-        });
-        if storage.buffer.mapped.is_null() {
-            return Err(GpuError::Backend(
-                "readback memory is not host visible".into(),
-            ));
-        }
-        self.wait_async_use(source.index())?;
-        let buffers = self.buffers.lock().unwrap();
-        validate(&buffers)?;
-        let input = buffers.get(source).expect("source was validated").buffer;
-        let output = storage.buffer.buffer;
-        let (work, _) = self.submit_tracked(
-            &[source.index()],
-            Some(Arc::clone(&storage)),
-            None,
-            |device, cmd| {
+        let landing = self.land(span, |output| {
+            self.wait_async_use(source.index())?;
+            let buffers = self.buffers.lock().unwrap();
+            validate(&buffers)?;
+            let input = buffers.get(source).expect("source was validated").buffer;
+            self.submit_recorded(&[source.index()], None, |device, cmd| {
                 // Earlier writers of the source range are unknown here, so the source stage stays broad.
                 let before = barrier::buffer(
                     input,
@@ -314,11 +256,10 @@ impl VulkanDevice {
                     );
                 }
                 Ok(())
-            },
-        )?;
+            })
+        })?;
         Ok(Box::new(VulkanReadback {
-            work,
-            storage,
+            landing,
             skip,
             len: len as usize,
         }))
@@ -443,29 +384,6 @@ mod tests {
     }
 
     #[test]
-    fn transient_fence_errors_keep_readback_resources_until_idle() {
-        let _guard = crate::test_gpu_lock();
-        let Some(device) = device() else { return };
-        let source = buffer(&*device, 4, BufferUsage::READBACK, MemoryUsage::Upload);
-        device.write_buffer(source, 0, &[1, 2, 3, 4]).unwrap();
-        let read = device.submit_read_buffer(source, 0, 4).unwrap();
-        let native = device.as_any().downcast_ref::<VulkanDevice>().unwrap();
-        *FORCED_FENCE_STATUS_ERROR.lock().unwrap() = Some(vk::Result::ERROR_OUT_OF_HOST_MEMORY);
-        drop(read);
-        assert_eq!(native.orphans.lock().unwrap().len(), 1);
-        *FORCED_FENCE_STATUS_ERROR.lock().unwrap() = Some(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
-        native.reap_orphans();
-        assert_eq!(
-            native.orphans.lock().unwrap().len(),
-            1,
-            "query errors do not complete work"
-        );
-        native.wait_idle().unwrap();
-        assert!(native.orphans.lock().unwrap().is_empty());
-        device.destroy_buffer(source);
-    }
-
-    #[test]
     fn dropping_async_reads_keeps_staging_alive_until_completion() {
         let _guard = crate::test_gpu_lock();
         let Some(device) = device() else { return };
@@ -481,6 +399,6 @@ mod tests {
         device.destroy_buffer(source);
         let native = device.as_any().downcast_ref::<VulkanDevice>().unwrap();
         native.wait_idle().unwrap();
-        assert!(native.orphans.lock().unwrap().is_empty());
+        assert_eq!(native.points.last(Queue::Main), Point::DONE);
     }
 }

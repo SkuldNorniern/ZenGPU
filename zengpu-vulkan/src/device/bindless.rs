@@ -63,7 +63,7 @@ pub(super) struct BindlessState {
     pub(super) level_view_capacity: u32,
     /// Whether the `u64` SSBO table at `SSBO_BINDING_U64` exists in the layout.
     pub(super) u64_table: bool,
-    pub(super) level_slots: Arc<Mutex<LevelSlots>>,
+    pub(super) level_slots: Mutex<LevelSlots>,
     pub(super) bound_textures: Mutex<Vec<bool>>,
 }
 
@@ -395,7 +395,7 @@ pub(super) fn create_bindless(
         storage_capacity: stor_cap,
         level_view_capacity: lv_cap,
         u64_table: atomic_u64,
-        level_slots: Arc::new(Mutex::new(LevelSlots::new(stor_cap, lv_cap))),
+        level_slots: Mutex::new(LevelSlots::new(stor_cap, lv_cap)),
         bound_textures: Mutex::new(vec![false; tex_cap as usize]),
     })
 }

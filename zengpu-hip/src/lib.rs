@@ -42,13 +42,13 @@ use std::time::{Duration, Instant};
 
 use zengpu_hal::{
     AdapterInfo, AdapterRequest, BackendPreference, BufferCopyOp, BufferDesc, BufferHandle,
-    BufferUsage, CompletedReadback, CompletedSubmission, ComputeCaps, ComputePipelineDesc, DType,
-    DeviceLimits, DeviceRequest, DeviceType, DispatchOp, Features, GpuAdapter, GpuDevice, GpuError,
-    GpuInstance, GpuReadback, GpuSubmission, HalCapabilities, HostBuffer, HostTransfer, InFlight,
-    MemoryBudget, MemoryUsage, MmaShape, Op, PeerCopyOp, PipelineHandle, PipelineStats, Point,
-    PowerPreference, QueryPoolHandle, Queue, ReadSubmission, Result, SamplerDesc, SamplerHandle,
-    Scalar, ShaderDesc, ShaderHandle, ShaderSource, SlotMap, Submission, SubmissionStatus,
-    TextureDesc, TextureHandle, Timeline, UsageError, WaitPolicy, marker,
+    BufferUsage, CompletedReadback, ComputeCaps, ComputePipelineDesc, DType, DeviceLimits,
+    DeviceRequest, DeviceType, DispatchOp, Features, GpuAdapter, GpuDevice, GpuError, GpuInstance,
+    GpuReadback, HalCapabilities, HostBuffer, HostTransfer, InFlight, MemoryBudget, MemoryUsage,
+    MmaShape, Op, PeerCopyOp, Pending, PipelineHandle, PipelineStats, Point, PowerPreference,
+    QueryPoolHandle, Queue, Readback, Result, SamplerDesc, SamplerHandle, Scalar, ShaderDesc,
+    ShaderHandle, ShaderSource, SlotMap, TextureDesc, TextureHandle, Timeline, UsageError,
+    WaitPolicy, marker,
 };
 
 mod hip_layout {
@@ -1224,7 +1224,7 @@ impl Drop for HipCore {
             hipStreamSynchronize(self.upload);
             hipStreamSynchronize(self.side);
         }
-        for queue in [Queue::Main, Queue::Compute, Queue::Copy] {
+        for queue in Queue::ALL {
             // the resources behind them are drained below
             drop(self.timeline.settle(self.timeline.last(queue)));
         }
@@ -1304,11 +1304,11 @@ impl HipSubmission {
     }
 }
 
-impl GpuSubmission for HipSubmission {
-    fn poll(&self) -> Result<SubmissionStatus> {
+impl Pending for HipSubmission {
+    fn is_done(&self) -> Result<bool> {
         if let Some(event) = self.event()? {
             match self.core.reached(&event) {
-                Ok(false) => return Ok(SubmissionStatus::Pending),
+                Ok(false) => return Ok(false),
                 Ok(true) => self.close()?,
                 Err(error) => {
                     self.close()?;
@@ -1316,7 +1316,7 @@ impl GpuSubmission for HipSubmission {
                 }
             }
         }
-        Ok(SubmissionStatus::Complete)
+        Ok(true)
     }
 
     fn wait(&self, timeout: Duration) -> Result<()> {
@@ -1361,9 +1361,9 @@ impl HipReadback {
     }
 }
 
-impl GpuSubmission for HipReadback {
-    fn poll(&self) -> Result<SubmissionStatus> {
-        self.sub.poll()
+impl Pending for HipReadback {
+    fn is_done(&self) -> Result<bool> {
+        self.sub.is_done()
     }
 
     fn wait(&self, timeout: Duration) -> Result<()> {
@@ -1646,11 +1646,11 @@ impl HipDevice {
             self.core.synchronize()?;
             if upload {
                 self.write_buffer(buffer, offset, host.as_bytes())?;
-                return Ok(HostTransfer::new(Box::new(CompletedSubmission), host));
+                return Ok(HostTransfer::done(host));
             }
             let mut host = host;
             self.read_buffer_into(buffer, offset, host.as_bytes_mut())?;
-            return Ok(HostTransfer::new(Box::new(CompletedSubmission), host));
+            return Ok(HostTransfer::done(host));
         };
         let host_ptr = pinned.ptr();
         let len = pinned.len();
@@ -1884,8 +1884,8 @@ impl GpuDevice for HipDevice {
     }
 
     fn write_buffer(&self, buffer: BufferHandle, offset: u64, data: &[u8]) -> Result<()> {
-        self.submit_write_buffer(buffer, offset, data)?
-            .wait(Duration::MAX)
+        let written = self.submit_write_buffer(buffer, offset, data)?;
+        self.wait(written, Duration::MAX)
     }
 
     fn read_buffer(&self, buffer: BufferHandle, offset: u64, len: u64) -> Result<Vec<u8>> {
@@ -2216,23 +2216,25 @@ impl GpuDevice for HipDevice {
         self.transfer(buffer, offset, host, false)
     }
 
-    fn submit_write_buffer(
-        &self,
-        buffer: BufferHandle,
-        offset: u64,
-        data: &[u8],
-    ) -> Result<Submission> {
+    fn submit_write_buffer(&self, buffer: BufferHandle, offset: u64, data: &[u8]) -> Result<Point> {
         let buf = self.core.buffer(buffer)?;
         let offset = checked_range(offset, data.len() as u64, buf.size, "write")?;
         if data.is_empty() {
-            return Ok(Box::new(CompletedSubmission));
+            return Ok(Point::DONE);
         }
+        self.core.reap(1)?;
         self.core.activate()?;
         let lease = self.core.pinned.lease(data.len())?;
         let staging = lease.ptr();
         let touched = [(buf.ptr as usize, true)];
         let lane = self.core.write_lane(buf.ptr as usize)?;
-        let sub = self.core.record(lane, Some(lease), &touched, |core| {
+        let queue = match lane {
+            Lane::Compute => Queue::Main,
+            _ => Queue::Upload,
+        };
+        // held until the point is out, so points follow stream order
+        let _queue = lock(&self.core.queue)?;
+        let (serial, event) = self.core.enqueue(lane, &touched, |core| {
             let stream = core.lane_stream(lane);
             for (i, chunk) in data.chunks(STAGE_CHUNK).enumerate() {
                 let at = i * STAGE_CHUNK;
@@ -2254,15 +2256,15 @@ impl GpuDevice for HipDevice {
             }
             Ok(())
         })?;
-        Ok(Box::new(sub))
+        let work = Work {
+            serial,
+            event,
+            _lease: Some(Arc::new(lease)),
+        };
+        Ok(self.core.timeline.push(queue, work))
     }
 
-    fn submit_read_buffer(
-        &self,
-        buffer: BufferHandle,
-        offset: u64,
-        len: u64,
-    ) -> Result<ReadSubmission> {
+    fn submit_read_buffer(&self, buffer: BufferHandle, offset: u64, len: u64) -> Result<Readback> {
         let buf = self.core.buffer(buffer)?;
         if !buf.usage.contains(BufferUsage::READBACK) {
             return Err(GpuError::InvalidUsage(UsageError::MissingUsage {
@@ -3659,7 +3661,7 @@ extern "C" __global__ void increment(unsigned int* out) {
         device.destroy_pipeline(pipeline);
         device.destroy_shader(shader);
         download.wait(Duration::from_secs(10)).unwrap();
-        assert_eq!(download.poll().unwrap(), SubmissionStatus::Complete);
+        assert!(download.is_done().unwrap());
         let host = download.into_host().unwrap();
         assert_eq!(host.as_bytes().as_ptr() as usize, original);
         assert_eq!(host.as_bytes(), 42u32.to_ne_bytes().repeat(64));
@@ -4199,10 +4201,7 @@ extern "C" __global__ void slow_copy(const float* in, float* out, unsigned int n
         assert_eq!(floats(&copied.into_bytes().unwrap()), floats(&first));
         let now = device.submit_read_buffer(x, 0, size).unwrap();
         assert_eq!(now.into_bytes().unwrap(), second);
-        for sub in [write, rewrite] {
-            sub.wait(Duration::from_secs(10)).unwrap();
-        }
-        for point in [add, spin] {
+        for point in [write, rewrite, add, spin] {
             device.wait(point, Duration::from_secs(10)).unwrap();
         }
         for p in [copy, slow] {

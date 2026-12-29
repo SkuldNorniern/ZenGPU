@@ -25,7 +25,7 @@ impl Decoder {
         _: &VideoUnit,
         _: &[&[u8]],
         _: VideoPlanes,
-    ) -> Result<Submission> {
+    ) -> Result<Point> {
         match *self {}
     }
 }

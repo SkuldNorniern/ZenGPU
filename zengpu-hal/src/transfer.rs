@@ -2,7 +2,7 @@ use std::any::Any;
 use std::mem::forget;
 use std::time::Duration;
 
-use crate::{GpuError, GpuSubmission, Result, Submission, SubmissionStatus};
+use crate::{GpuError, Pending, Result};
 
 /// Caller-owned host storage. HIP allocations are pinned; the default storage is a `Vec<u8>`.
 /// Transfer handles own this storage until completion, so even forgetting a handle is safe.
@@ -27,44 +27,44 @@ impl GpuHostBuffer for Vec<u8> {
     }
 }
 
-/// A transfer into or out of caller-provided host storage. Poll or wait, then take the same
+/// A transfer into or out of caller-provided host storage. Wait, then take the same
 /// allocation back with `into_host`. Dropping a pending transfer waits for completion.
 pub struct HostTransfer {
-    submission: Submission,
+    work: Option<Box<dyn Pending>>,
     host: Option<HostBuffer>,
 }
 
 impl HostTransfer {
-    /// Backend constructor. `submission` must cover every GPU access to `host`.
-    pub fn new(submission: Submission, host: HostBuffer) -> Self {
+    /// For backends. `work` must cover every GPU access to `host`.
+    pub fn new(work: Box<dyn Pending>, host: HostBuffer) -> Self {
         Self {
-            submission,
+            work: Some(work),
             host: Some(host),
         }
     }
 
-    pub fn poll(&self) -> Result<SubmissionStatus> {
-        self.submission.poll()
+    /// A transfer that is over already.
+    pub fn done(host: HostBuffer) -> Self {
+        Self {
+            work: None,
+            host: Some(host),
+        }
     }
 
+    /// Whether the GPU is done. Never waits.
+    pub fn is_done(&self) -> Result<bool> {
+        self.work.as_ref().map_or(Ok(true), |work| work.is_done())
+    }
+
+    /// Fails with `GpuError::Timeout` once `timeout` is over; it can be waited for again.
     pub fn wait(&self, timeout: Duration) -> Result<()> {
-        self.submission.wait(timeout)
+        self.work.as_ref().map_or(Ok(()), |work| work.wait(timeout))
     }
 
     /// Waits for completion and returns the original allocation for reading or reuse.
     pub fn into_host(mut self) -> Result<HostBuffer> {
         self.wait(Duration::MAX)?;
         self.host.take().ok_or(GpuError::DeviceLost)
-    }
-}
-
-impl GpuSubmission for HostTransfer {
-    fn poll(&self) -> Result<SubmissionStatus> {
-        self.poll()
-    }
-
-    fn wait(&self, timeout: Duration) -> Result<()> {
-        self.wait(timeout)
     }
 }
 
@@ -105,14 +105,10 @@ mod tests {
         }
     }
 
-    struct Pending(Arc<AtomicUsize>, bool);
-    impl GpuSubmission for Pending {
-        fn poll(&self) -> Result<SubmissionStatus> {
-            Ok(if self.0.load(Ordering::SeqCst) == 0 {
-                SubmissionStatus::Pending
-            } else {
-                SubmissionStatus::Complete
-            })
+    struct Work(Arc<AtomicUsize>, bool);
+    impl Pending for Work {
+        fn is_done(&self) -> Result<bool> {
+            Ok(self.0.load(Ordering::SeqCst) != 0)
         }
         fn wait(&self, timeout: Duration) -> Result<()> {
             if self.1 {
@@ -131,14 +127,14 @@ mod tests {
         let bytes = vec![1, 2, 3];
         let ptr = bytes.as_ptr() as usize;
         let host = Box::new(TrackedHost(bytes, Arc::clone(&state)));
-        let sub = Box::new(Pending(Arc::clone(&state), fail));
+        let sub = Box::new(Work(Arc::clone(&state), fail));
         (HostTransfer::new(sub, host), state, ptr)
     }
 
     #[test]
     fn timeout_preserves_storage_and_into_host_returns_original_allocation() {
         let (transfer, state, ptr) = transfer(false);
-        assert_eq!(transfer.poll().unwrap(), SubmissionStatus::Pending);
+        assert!(!transfer.is_done().unwrap());
         assert!(matches!(
             transfer.wait(Duration::ZERO),
             Err(GpuError::Timeout)

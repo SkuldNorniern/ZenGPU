@@ -16,9 +16,13 @@ pub enum Queue {
     Main,
     Compute,
     Copy,
+    /// Host writes, on a backend that runs them beside the others. Ops given to it run on `Main`.
+    Upload,
 }
 
-const QUEUES: usize = 3;
+impl Queue {
+    pub const ALL: [Self; 4] = [Self::Main, Self::Compute, Self::Copy, Self::Upload];
+}
 
 /// The end of one submission, from `GpuDevice::submit`. Plain data: copy it, keep it, drop it.
 /// Wait for it on the host, or hand it to a later submit to wait on the GPU.
@@ -72,7 +76,7 @@ struct Lane<W> {
 /// submission has finished, like an event or a fence.
 pub struct Timeline<W> {
     device: u32,
-    lanes: [Lane<W>; QUEUES],
+    lanes: [Lane<W>; Queue::ALL.len()],
 }
 
 impl<W: Clone> Timeline<W> {

@@ -38,7 +38,6 @@ impl VulkanDevice {
         self.drain_in_flight(idle_through);
         self.settle_reached()?;
         self.recover_raw_waits()?;
-        self.reap_orphans();
         self.collect_garbage();
         Ok(())
     }
@@ -403,95 +402,6 @@ impl VulkanDevice {
             self.recycle_raw(pending.pop().expect("last entry exists"));
         }
         Ok(())
-    }
-
-    pub(crate) fn one_shot_submit_tracked<F>(
-        &self,
-        uses: &[u32],
-        record: F,
-    ) -> Result<(Submission, u64)>
-    where
-        F: FnOnce(&Device, vk::CommandBuffer) -> Result<()>,
-    {
-        self.reap_orphans();
-        self.submit_tracked(uses, None, None, record)
-    }
-
-    /// Records `record` and submits it to the main queue, in turn with the video queue if `link`
-    /// says so. Returns the submission and its serial.
-    pub(super) fn submit_tracked<F>(
-        &self,
-        uses: &[u32],
-        retained: Option<Arc<buffer_transfer::AsyncBuffer>>,
-        link: Option<video::Link>,
-        record: F,
-    ) -> Result<(Submission, u64)>
-    where
-        F: FnOnce(&Device, vk::CommandBuffer) -> Result<()>,
-    {
-        let cmd = self.record(&self.cmd_list_pool, record)?;
-        let fence = match self.fence_pool.acquire() {
-            Ok(fence) => fence,
-            Err(error) => {
-                self.cmd_list_pool.release(cmd);
-                return Err(error);
-            }
-        };
-        let cmds = [cmd];
-        let mut submit_info = vk::SubmitInfo::default().command_buffers(&cmds);
-        let (timeline, wait, signal) = link.map_or(Default::default(), |link| {
-            ([link.timeline], [link.wait], [link.signal])
-        });
-        let mut timeline_info = vk::TimelineSemaphoreSubmitInfo::default()
-            .wait_semaphore_values(&wait)
-            .signal_semaphore_values(&signal);
-        if link.is_some() {
-            submit_info = submit_info
-                .wait_semaphores(&timeline)
-                .wait_dst_stage_mask(&[vk::PipelineStageFlags::ALL_COMMANDS])
-                .signal_semaphores(&timeline)
-                .push_next(&mut timeline_info);
-        }
-        let submitted = {
-            let _queue = self.inner.queue_lock.lock().unwrap();
-            unsafe {
-                self.inner
-                    .device
-                    .queue_submit(self.inner.queue, &[submit_info], fence)
-            }
-            .map_err(|e| map_vk_err("vkQueueSubmit", e))
-            .map(|()| self.inner.serials.next())
-        };
-        let serial = match submitted {
-            Ok(serial) => serial,
-            Err(e) => {
-                self.fence_pool.release(fence);
-                self.cmd_list_pool.release(cmd);
-                return Err(e);
-            }
-        };
-        self.lifetime.lock().unwrap().mark_used(uses, serial);
-
-        let submission: Submission = Box::new(VulkanSubmission {
-            serial,
-            inner: Arc::clone(&self.inner),
-            fence_pool: Arc::clone(&self.fence_pool),
-            cmd_pool: Arc::clone(&self.cmd_list_pool),
-            buffers: Arc::clone(&self.buffers),
-            textures: Arc::clone(&self.textures),
-            samplers: Arc::clone(&self.samplers),
-            pipelines: Arc::clone(&self.pipelines),
-            level_slots: Arc::clone(&self.bindless.level_slots),
-            stand_in: Arc::clone(&self.stand_in),
-            lifetime: Arc::clone(&self.lifetime),
-            orphans: Arc::clone(&self.orphans),
-            state: Mutex::new(VulkanSubmissionState {
-                fence: Some(fence),
-                cmd: Some(cmd),
-                retained,
-            }),
-        });
-        Ok((submission, serial))
     }
 
     pub(super) fn find_memory_type(

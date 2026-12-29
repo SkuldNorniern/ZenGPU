@@ -25,12 +25,12 @@ use std::{env, fs, io, process, ptr, slice};
 
 use zengpu_hal::{
     AdapterInfo, AdapterRequest, BackendPreference, BufferDesc, BufferHandle, BufferUsage,
-    CompletedReadback, CompletedSubmission, ComputeCaps, ComputePipelineDesc, DType, DeviceLimits,
-    DeviceRequest, DeviceType, Features, GpuAdapter, GpuDevice, GpuError, GpuInstance, GpuReadback,
-    GpuSubmission, HalCapabilities, InFlight, MemoryBudget, MmaShape, Op, PipelineHandle, Point,
-    QueryPoolHandle, Queue, ReadSubmission, Result, SamplerDesc, SamplerHandle, Scalar, ShaderDesc,
-    ShaderHandle, ShaderSource, SlotMap, Submission, SubmissionStatus, TextureDesc, TextureHandle,
-    Timeline, Timelines, UsageError, WaitPolicy, marker,
+    CompletedReadback, ComputeCaps, ComputePipelineDesc, DType, DeviceLimits, DeviceRequest,
+    DeviceType, Features, GpuAdapter, GpuDevice, GpuError, GpuInstance, GpuReadback,
+    HalCapabilities, InFlight, MemoryBudget, MmaShape, Op, Pending, PipelineHandle, Point,
+    QueryPoolHandle, Queue, Readback, Result, SamplerDesc, SamplerHandle, Scalar, ShaderDesc,
+    ShaderHandle, ShaderSource, SlotMap, TextureDesc, TextureHandle, Timeline, Timelines,
+    UsageError, WaitPolicy, marker,
 };
 
 use error::cu;
@@ -1983,11 +1983,13 @@ pub struct CudaDevice {
 /// Open submissions before a submit looks for finished ones.
 const OPEN_SUBMITS: usize = 32;
 
-/// One submission on the compute stream.
+/// One submission behind a point: ops on `Queue::Main`, host writes on `Queue::Upload`.
 #[derive(Clone)]
 struct Work {
     serial: u64,
     event: Arc<OwnedEvent>,
+    /// Staging of a host write.
+    _lease: Option<Arc<PinnedLease>>,
 }
 
 /// Open devices, so one can wait for a point of another.
@@ -1997,21 +1999,22 @@ static TIMELINES: Timelines<Work> = Timelines::new();
 unsafe impl Send for CudaDevice {}
 unsafe impl Sync for CudaDevice {}
 
-struct CudaSubmission {
+/// An async buffer read. Its bytes are in `lease` once `event` is reached.
+struct CudaReadback {
     serial: u64,
     shared: Arc<CudaShared>,
     tables: Arc<CudaTables>,
+    /// `None` once closed.
     event: Mutex<Option<Arc<OwnedEvent>>>,
-    /// Pinned block of an async transfer. Held until this submission drops, so a readback's bytes
-    /// stay valid until taken.
-    lease: Option<PinnedLease>,
+    lease: PinnedLease,
+    len: usize,
 }
 
 // SAFETY: CUevent is opaque and every operation enters the serialized context.
-unsafe impl Send for CudaSubmission {}
-unsafe impl Sync for CudaSubmission {}
+unsafe impl Send for CudaReadback {}
+unsafe impl Sync for CudaReadback {}
 
-impl CudaSubmission {
+impl CudaReadback {
     fn event(&self) -> Result<Option<Arc<OwnedEvent>>> {
         Ok(self.event.lock().map_err(|_| GpuError::DeviceLost)?.clone())
     }
@@ -2026,15 +2029,15 @@ impl CudaSubmission {
     }
 }
 
-impl GpuSubmission for CudaSubmission {
-    fn poll(&self) -> Result<SubmissionStatus> {
+impl Pending for CudaReadback {
+    fn is_done(&self) -> Result<bool> {
         if let Some(event) = self.event()? {
             if !self.shared.reached(&event)? {
-                return Ok(SubmissionStatus::Pending);
+                return Ok(false);
             }
             self.finish()?;
         }
-        Ok(SubmissionStatus::Complete)
+        Ok(true)
     }
 
     fn wait(&self, timeout: Duration) -> Result<()> {
@@ -2046,7 +2049,7 @@ impl GpuSubmission for CudaSubmission {
     }
 }
 
-impl Drop for CudaSubmission {
+impl Drop for CudaReadback {
     fn drop(&mut self) {
         let Ok(event) = self.event.get_mut() else {
             return;
@@ -2057,22 +2060,6 @@ impl Drop for CudaSubmission {
         let _ = self.shared.bind().and_then(|()| wait_event(ev.ev));
         drop(ev);
         self.tables.finish(&self.shared, self.serial);
-    }
-}
-
-/// Handle to an async buffer readback. Bytes are in the lease of `sub`, valid once `sub` completes.
-struct CudaReadback {
-    sub: CudaSubmission,
-    len: usize,
-}
-
-impl GpuSubmission for CudaReadback {
-    fn poll(&self) -> Result<SubmissionStatus> {
-        self.sub.poll()
-    }
-
-    fn wait(&self, timeout: Duration) -> Result<()> {
-        self.sub.wait(timeout)
     }
 }
 
@@ -2091,14 +2078,9 @@ impl GpuReadback for CudaReadback {
                 dst.len()
             )));
         }
-        self.sub.wait(Duration::MAX)?;
-        let Some(lease) = self.sub.lease.as_ref() else {
-            return Err(GpuError::Backend(
-                "cuda: readback has no staging block".into(),
-            ));
-        };
+        self.wait(Duration::MAX)?;
         // SAFETY: the transfer into this block completed (waited above), and the block stays leased
-        let staged = unsafe { slice::from_raw_parts(lease.block.ptr as *const u8, self.len) };
+        let staged = unsafe { slice::from_raw_parts(self.lease.block.ptr as *const u8, self.len) };
         copy_host(dst, staged);
         Ok(())
     }
@@ -2141,8 +2123,13 @@ impl CudaTables {
 
 impl Drop for CudaDevice {
     fn drop(&mut self) {
-        let _ = self.shared.with_current(|| self.shared.sync_stream());
-        self.settle(self.timeline.last(Queue::Main));
+        let _ = self.shared.with_current(|| {
+            self.shared.sync_stream()?;
+            cu(unsafe { sys::cuStreamSynchronize(self.shared.upload_stream) })
+        });
+        for queue in Queue::ALL {
+            self.settle(self.timeline.last(queue));
+        }
         let buffers: Vec<CudaBuffer> = self.tables.buffers.lock().unwrap().drain().collect();
         let shaders: Vec<CudaShader> = self.tables.shaders.lock().unwrap().drain().collect();
         let pipelines: Vec<CudaPipeline> = self.tables.pipelines.lock().unwrap().drain().collect();
@@ -2189,17 +2176,18 @@ impl CudaDevice {
         }
     }
 
-    /// Closes finished work once at least `long` submissions are open.
-    fn reap(&self, long: usize) -> Result<()> {
+    /// Closes finished work on `queue` once at least `long` submissions are open there.
+    fn reap(&self, queue: Queue, long: usize) -> Result<()> {
         let done = |work: &Work| self.shared.reached(&work.event);
-        for work in self.timeline.settle_done(Queue::Main, long, done)? {
+        for work in self.timeline.settle_done(queue, long, done)? {
             self.tables.finish(&self.shared, work.serial);
         }
         Ok(())
     }
 
     fn alloc_buffer(&self, desc: BufferDesc, host: bool) -> Result<BufferHandle> {
-        self.reap(1)?;
+        self.reap(Queue::Main, 1)?;
+        self.reap(Queue::Upload, 1)?;
         self.shared.with_current(|| {
             let mut ptr: u64 = 0;
             let len = driver_len(desc.size)?;
@@ -2565,21 +2553,6 @@ impl CudaDevice {
         last.ok_or_else(|| GpuError::Backend("cuda: empty upload".into()))
     }
 
-    fn submission(
-        &self,
-        serial: u64,
-        event: Arc<OwnedEvent>,
-        lease: Option<PinnedLease>,
-    ) -> CudaSubmission {
-        CudaSubmission {
-            serial,
-            shared: Arc::clone(&self.shared),
-            tables: Arc::clone(&self.tables),
-            event: Mutex::new(Some(event)),
-            lease,
-        }
-    }
-
     fn transfer_target(&self, buffer: BufferHandle, offset: u64, len: u64) -> Result<CudaBuffer> {
         let cb = self
             .tables
@@ -2768,8 +2741,8 @@ impl GpuDevice for CudaDevice {
 
     // Like HIP: ordered behind pending work on `buffer` by its hazard events, not refused.
     fn write_buffer(&self, buffer: BufferHandle, offset: u64, data: &[u8]) -> Result<()> {
-        self.submit_write_buffer(buffer, offset, data)?
-            .wait(Duration::MAX)
+        let written = self.submit_write_buffer(buffer, offset, data)?;
+        self.wait(written, Duration::MAX)
     }
 
     fn read_buffer(&self, buffer: BufferHandle, offset: u64, len: u64) -> Result<Vec<u8>> {
@@ -2989,15 +2962,28 @@ impl GpuDevice for CudaDevice {
         }
     }
 
-    /// Every queue is the compute stream.
-    fn submit(&self, _queue: Queue, ops: &[Op<'_>], waits: &[Point]) -> Result<Point> {
-        self.reap(OPEN_SUBMITS)?;
+    /// Every queue is the compute stream, but `Queue::Upload` without ops.
+    fn submit(&self, queue: Queue, ops: &[Op<'_>], waits: &[Point]) -> Result<Point> {
+        let upload = queue == Queue::Upload && ops.is_empty();
+        let queue = if upload { Queue::Upload } else { Queue::Main };
+        self.reap(queue, OPEN_SUBMITS)?;
         let mut after = Vec::new();
         for &point in waits {
-            // own points are before this one on the same stream
-            if !self.timeline.owns(point) {
+            // own points of this queue are before it on the same stream
+            if !(self.timeline.owns(point) && point.queue() == queue) {
                 after.extend(TIMELINES.find(point)?);
             }
+        }
+        if upload {
+            return self.shared.with_current(|| {
+                for work in &after {
+                    // SAFETY: as below.
+                    cu(unsafe {
+                        sys::cuStreamWaitEvent(self.shared.upload_stream, work.event.ev, 0)
+                    })?;
+                }
+                Ok(self.timeline.last(queue))
+            });
         }
         let serial = self.begin_submission()?;
         let queued = self.shared.with_current(|| {
@@ -3012,7 +2998,14 @@ impl GpuDevice for CudaDevice {
                 _ => Err(GpuError::Unsupported("cuda: indirect dispatch".into())),
             });
             let event = self.compute_plan(&plan, ops.len(), resolve_error)?;
-            Ok(self.timeline.push(Queue::Main, Work { serial, event }))
+            Ok(self.timeline.push(
+                queue,
+                Work {
+                    serial,
+                    event,
+                    _lease: None,
+                },
+            ))
         });
         queued.map_err(|error| self.fail_submission(serial, Lane::Compute, error))
     }
@@ -3036,16 +3029,12 @@ impl GpuDevice for CudaDevice {
         Ok(())
     }
 
-    fn submit_write_buffer(
-        &self,
-        buffer: BufferHandle,
-        offset: u64,
-        data: &[u8],
-    ) -> Result<Submission> {
+    fn submit_write_buffer(&self, buffer: BufferHandle, offset: u64, data: &[u8]) -> Result<Point> {
         if data.is_empty() {
             self.transfer_target(buffer, offset, 0)?;
-            return Ok(Box::new(CompletedSubmission));
+            return Ok(Point::DONE);
         }
+        self.reap(Queue::Upload, 1)?;
         let cb = self.transfer_target(buffer, offset, data.len() as u64)?;
         let stream = self.shared.stream(Lane::Upload);
         let serial = self.begin_submission()?;
@@ -3063,20 +3052,19 @@ impl GpuDevice for CudaDevice {
                 let _ = cu(unsafe { sys::cuStreamSynchronize(stream) });
                 return Err(error);
             }
-            Ok((event, lease))
+            Ok(self.timeline.push(
+                Queue::Upload,
+                Work {
+                    serial,
+                    event,
+                    _lease: Some(Arc::new(lease)),
+                },
+            ))
         });
-        match queued {
-            Ok((event, lease)) => Ok(Box::new(self.submission(serial, event, Some(lease)))),
-            Err(error) => Err(self.fail_submission(serial, Lane::Upload, error)),
-        }
+        queued.map_err(|error| self.fail_submission(serial, Lane::Upload, error))
     }
 
-    fn submit_read_buffer(
-        &self,
-        buffer: BufferHandle,
-        offset: u64,
-        len: u64,
-    ) -> Result<ReadSubmission> {
+    fn submit_read_buffer(&self, buffer: BufferHandle, offset: u64, len: u64) -> Result<Readback> {
         let cb = self.transfer_target(buffer, offset, len)?;
         if !cb.usage.contains(BufferUsage::READBACK) {
             return Err(GpuError::InvalidUsage(UsageError::MissingUsage {
@@ -3121,7 +3109,11 @@ impl GpuDevice for CudaDevice {
         });
         match queued {
             Ok((event, lease)) => Ok(Box::new(CudaReadback {
-                sub: self.submission(serial, event, Some(lease)),
+                serial,
+                shared: Arc::clone(&self.shared),
+                tables: Arc::clone(&self.tables),
+                event: Mutex::new(Some(event)),
+                lease,
                 len: len_bytes,
             })),
             Err(error) => Err(self.fail_submission(serial, Lane::Download, error)),
@@ -4263,7 +4255,7 @@ mod tests {
         });
         held.recv().unwrap();
         let start = Instant::now();
-        write.wait(Duration::from_secs(5)).unwrap();
+        device.wait(write, Duration::from_secs(5)).unwrap();
         assert!(start.elapsed() < Duration::from_secs(1));
         holder.join().unwrap();
         device.destroy_buffer(buf);
@@ -5522,7 +5514,7 @@ extern "C" __global__ void slow_copy(const float* in, float* out, unsigned int n
         let got = f32_values(&readback.into_bytes().unwrap());
         let expected: Vec<f32> = (0..N).map(|i| i as f32 + 2.0).collect();
         assert_eq!(got, expected);
-        write.wait(Duration::from_secs(5)).unwrap();
+        device.wait(write, Duration::from_secs(5)).unwrap();
         device.wait(kernel, Duration::from_secs(5)).unwrap();
 
         device.destroy_pipeline(pipeline);
@@ -5595,7 +5587,7 @@ extern "C" __global__ void slow_copy(const float* in, float* out, unsigned int n
         let readback = device.submit_read_buffer(y, 0, size).unwrap();
         assert_eq!(f32_values(&readback.into_bytes().unwrap()), old);
         device.wait(kernel, Duration::from_secs(10)).unwrap();
-        write.wait(Duration::from_secs(10)).unwrap();
+        device.wait(write, Duration::from_secs(10)).unwrap();
 
         let check = device.submit_read_buffer(x, 0, size).unwrap();
         assert_eq!(f32_values(&check.into_bytes().unwrap()), new);
@@ -5643,7 +5635,7 @@ extern "C" __global__ void slow_copy(const float* in, float* out, unsigned int n
             .submit_write_buffer(z, 0, &f32_bytes((0..N).map(|_| -1.0)))
             .unwrap();
         device.wait(kernel, Duration::from_secs(10)).unwrap();
-        write.wait(Duration::from_secs(10)).unwrap();
+        device.wait(write, Duration::from_secs(10)).unwrap();
         let readback = device.submit_read_buffer(y, 0, size).unwrap();
         assert_eq!(f32_values(&readback.into_bytes().unwrap()), old);
 
@@ -5670,7 +5662,7 @@ extern "C" __global__ void slow_copy(const float* in, float* out, unsigned int n
         let write = device.submit_write_buffer(buf, 0, &data).unwrap();
         let readback = device.submit_read_buffer(buf, 0, SIZE as u64).unwrap();
         assert!(readback.into_bytes().unwrap() == data);
-        write.wait(Duration::from_secs(10)).unwrap();
+        device.wait(write, Duration::from_secs(10)).unwrap();
         device.destroy_buffer(buf);
     }
 
@@ -5699,7 +5691,7 @@ extern "C" __global__ void slow_copy(const float* in, float* out, unsigned int n
             .unwrap()
             .into_bytes()
             .unwrap();
-        write.wait(Duration::from_secs(10)).unwrap();
+        device.wait(write, Duration::from_secs(10)).unwrap();
         assert!(back[..OFFSET].iter().all(|&b| b == 0xEE));
         assert!(back[OFFSET..OFFSET + LEN] == data);
         assert!(back[OFFSET + LEN..].iter().all(|&b| b == 0xEE));
@@ -5731,7 +5723,7 @@ extern "C" __global__ void slow_copy(const float* in, float* out, unsigned int n
             .read_into(&mut got)
             .unwrap();
         assert!(got == expected);
-        write.wait(Duration::from_secs(5)).unwrap();
+        device.wait(write, Duration::from_secs(5)).unwrap();
         device.destroy_buffer(buf);
     }
 }

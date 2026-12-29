@@ -1,37 +1,22 @@
+//! Work that owns bytes on the host. All other work ends at a [`Point`](crate::Point).
+
 use std::time::Duration;
 
 use crate::{GpuError, Result, UsageError};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SubmissionStatus {
-    Pending,
-    Complete,
-}
+/// Started work that keeps host memory until it is done. Drop it at any time: the memory outlives
+/// the GPU's use of it.
+pub trait Pending: Send + Sync {
+    /// Whether the GPU is done. Never waits.
+    fn is_done(&self) -> Result<bool>;
 
-/// Work given to the device. Each one answers only for its own work, so a late completion is never
-/// taken for newer work.
-///
-/// Backends keep native resources and descriptor slots alive until completion. Destroying a
-/// handle while work is pending invalidates it immediately, but native destruction and slot
-/// reuse may be deferred.
-pub trait GpuSubmission: Send + Sync {
-    fn poll(&self) -> Result<SubmissionStatus>;
-
-    /// Waits for the work to finish, or returns early on timeout.
-    ///
-    /// A timeout does not cancel the GPU work. The handle stays valid and can be polled or waited
-    /// on again.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`GpuError::Timeout`](crate::GpuError::Timeout) on expiry.
+    /// Blocks until the GPU is done. Fails with [`GpuError::Timeout`] once `timeout` is over; the
+    /// work goes on and can be waited for again.
     fn wait(&self, timeout: Duration) -> Result<()>;
 }
 
-pub type Submission = Box<dyn GpuSubmission>;
-
 /// Bytes are taken once the read has completed.
-pub trait GpuReadback: GpuSubmission {
+pub trait GpuReadback: Pending {
     /// Waits for completion if needed.
     fn into_bytes(self: Box<Self>) -> Result<Vec<u8>>;
 
@@ -39,10 +24,10 @@ pub trait GpuReadback: GpuSubmission {
     fn read_into(self: Box<Self>, dst: &mut [u8]) -> Result<()>;
 }
 
-pub type ReadSubmission = Box<dyn GpuReadback>;
+pub type Readback = Box<dyn GpuReadback>;
 
 /// Texel bytes of a batch of regions, kept in the backend's staging memory until drop.
-pub trait GpuTextureReadback: GpuSubmission {
+pub trait GpuTextureReadback: Pending {
     /// Regions in the batch, in the order they were asked for.
     fn region_count(&self) -> usize;
 
@@ -69,21 +54,7 @@ pub trait GpuTextureReadback: GpuSubmission {
 
 pub type TextureReadback = Box<dyn GpuTextureReadback>;
 
-/// Synchronous and reference backends return a handle that is already complete.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct CompletedSubmission;
-
-impl GpuSubmission for CompletedSubmission {
-    fn poll(&self) -> Result<SubmissionStatus> {
-        Ok(SubmissionStatus::Complete)
-    }
-
-    fn wait(&self, _timeout: Duration) -> Result<()> {
-        Ok(())
-    }
-}
-
-/// Already complete. This is the case for synchronous and reference backends.
+/// Bytes that are there already, from a backend that reads at once.
 pub struct CompletedReadback {
     bytes: Vec<u8>,
 }
@@ -94,9 +65,9 @@ impl CompletedReadback {
     }
 }
 
-impl GpuSubmission for CompletedReadback {
-    fn poll(&self) -> Result<SubmissionStatus> {
-        Ok(SubmissionStatus::Complete)
+impl Pending for CompletedReadback {
+    fn is_done(&self) -> Result<bool> {
+        Ok(true)
     }
 
     fn wait(&self, _timeout: Duration) -> Result<()> {
@@ -130,17 +101,17 @@ mod tests {
 
     #[test]
     fn completed_readback_returns_bytes_and_rejects_wrong_sized_destinations() {
-        let readback: ReadSubmission = Box::new(CompletedReadback::new(vec![1, 2, 3]));
-        assert_eq!(readback.poll().unwrap(), SubmissionStatus::Complete);
+        let readback: Readback = Box::new(CompletedReadback::new(vec![1, 2, 3]));
+        assert!(readback.is_done().unwrap());
         assert_eq!(readback.into_bytes().unwrap(), vec![1, 2, 3]);
 
-        let readback: ReadSubmission = Box::new(CompletedReadback::new(vec![4, 5]));
+        let readback: Readback = Box::new(CompletedReadback::new(vec![4, 5]));
         let mut dst = [0u8; 2];
         readback.read_into(&mut dst).unwrap();
         assert_eq!(dst, [4, 5]);
 
         for len in [0, 1, 3] {
-            let readback: ReadSubmission = Box::new(CompletedReadback::new(vec![4, 5]));
+            let readback: Readback = Box::new(CompletedReadback::new(vec![4, 5]));
             let mut dst = vec![9; len];
             assert!(readback.read_into(&mut dst).is_err());
             assert_eq!(dst, vec![9; len]);

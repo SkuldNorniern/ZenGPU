@@ -24,12 +24,12 @@ use objc::{msg_send, sel, sel_impl};
 use zengpu_hal::{
     BackendPreference, BufferCopyOp, BufferDesc, BufferHandle, BufferUsage, ComputeCaps,
     ComputePipelineDesc, DType, DeviceLimits, DispatchOp, Features, Format, FormatCaps, GpuDevice,
-    GpuError, GpuSubmission, HalCapabilities, Handle, IndirectDispatchOp, MathMode, MemoryBudget,
-    MmaShape, Op, PipelineHandle, Point, QueryPoolHandle, Queue, ReadbackStats, Reduction, Result,
+    GpuError, HalCapabilities, Handle, IndirectDispatchOp, MathMode, MemoryBudget, MmaShape, Op,
+    Pending, PipelineHandle, Point, QueryPoolHandle, Queue, ReadbackStats, Reduction, Result,
     SamplerDesc, SamplerHandle, Scalar, ShaderDesc, ShaderHandle, ShaderSource, SlotMap,
-    Submission, SubmissionStatus, TargetHandle, TexDim, TextureDesc, TextureHandle, TextureRead,
-    TextureReadback, TextureRegion, TextureUsage, TextureWrite, Timeline, Timelines, TransferCaps,
-    UsageError, VideoCodec, VideoDecodeCaps, VideoDecoderHandle, VideoInfo, VideoPlanes, marker,
+    TargetHandle, TexDim, TextureDesc, TextureHandle, TextureRead, TextureReadback, TextureRegion,
+    TextureUsage, TextureWrite, Timeline, Timelines, TransferCaps, UsageError, VideoCodec,
+    VideoDecodeCaps, VideoDecoderHandle, VideoInfo, VideoPlanes, marker,
 };
 
 use super::convert;
@@ -365,6 +365,13 @@ impl Inner {
         Ok(running == 0)
     }
 
+    /// Commits `cmd` and returns the point where it is done.
+    pub(crate) fn send(&self, cmd: CommandBuffer) -> Result<Point> {
+        self.settle(self.points.last(Queue::Main))?;
+        self.commit(&cmd);
+        Ok(self.points.push(Queue::Main, cmd))
+    }
+
     pub(crate) fn wait_idle(&self) -> Result<()> {
         let last = lock(&self.last_submit)?.take();
         if let Some(cmd) = last {
@@ -440,7 +447,7 @@ impl Drop for DepthTarget {
     }
 }
 
-/// Holds committed copies still in flight, which keeps their resources alive.
+/// Committed work, which keeps its resources alive.
 ///
 /// Dropping one never waits.
 pub(crate) struct MetalSubmission {
@@ -449,25 +456,25 @@ pub(crate) struct MetalSubmission {
 }
 
 impl MetalSubmission {
-    pub(crate) fn boxed(inner: &Arc<Inner>, cmds: Vec<CommandBuffer>) -> Submission {
-        Box::new(Self {
+    pub(crate) fn new(inner: &Arc<Inner>, cmds: Vec<CommandBuffer>) -> Self {
+        Self {
             inner: Arc::clone(inner),
             cmds,
-        })
+        }
     }
 }
 
-impl GpuSubmission for MetalSubmission {
-    fn poll(&self) -> Result<SubmissionStatus> {
-        let mut status = SubmissionStatus::Complete;
+impl Pending for MetalSubmission {
+    fn is_done(&self) -> Result<bool> {
+        let mut done = true;
         for cmd in &self.cmds {
             match cmd.status() {
                 MTLCommandBufferStatus::Completed => {}
                 MTLCommandBufferStatus::Error => self.inner.check(cmd)?,
-                _ => status = SubmissionStatus::Pending,
+                _ => done = false,
             }
         }
-        Ok(status)
+        Ok(done)
     }
 
     /// A timeout too long to add to the clock waits with no deadline.
@@ -480,7 +487,7 @@ impl GpuSubmission for MetalSubmission {
         };
         let completions = &self.inner.completions;
         let mut count = lock(&completions.count)?;
-        while self.poll()? == SubmissionStatus::Pending {
+        while !self.is_done()? {
             let now = Instant::now();
             if now >= deadline {
                 return Err(GpuError::Timeout);
@@ -1492,14 +1499,16 @@ impl GpuDevice for MetalDevice {
                 "metal: texture row size overflow".into(),
             ))
         })?;
-        self.copy_texture_region_to_buffer(
-            texture,
-            TextureRegion::rect(0, 0, desc.width, desc.height),
-            buffer,
-            0,
-            row,
-        )?
-        .wait(Duration::MAX)
+        self.wait(
+            self.copy_texture_region_to_buffer(
+                texture,
+                TextureRegion::rect(0, 0, desc.width, desc.height),
+                buffer,
+                0,
+                row,
+            )?,
+            Duration::MAX,
+        )
     }
 
     fn destroy_buffer(&self, buffer: BufferHandle) {
@@ -1625,7 +1634,7 @@ impl GpuDevice for MetalDevice {
         self.write_region(texture, region, data, 0)
     }
 
-    fn write_textures(&self, writes: &[TextureWrite<'_>]) -> Result<Submission> {
+    fn write_textures(&self, writes: &[TextureWrite<'_>]) -> Result<Point> {
         if writes.is_empty() {
             return Err(UsageError::BindingMismatch(
                 "metal: write_textures needs at least one write".into(),
@@ -1657,8 +1666,7 @@ impl GpuDevice for MetalDevice {
             }
             blit.end_encoding();
         });
-        self.inner.commit(&cmd);
-        Ok(MetalSubmission::boxed(&self.inner, vec![cmd]))
+        self.inner.send(cmd)
     }
 
     fn video_decode_caps(&self, codec: VideoCodec) -> Option<VideoDecodeCaps> {
@@ -1682,7 +1690,7 @@ impl GpuDevice for MetalDevice {
         decoder: VideoDecoderHandle,
         units: &[&[u8]],
         planes: VideoPlanes,
-    ) -> Result<Submission> {
+    ) -> Result<Point> {
         self.decode_video_impl(decoder, units, planes)
     }
 
@@ -1713,7 +1721,7 @@ impl GpuDevice for MetalDevice {
         bytes_per_row: u32,
         texture: TextureHandle,
         region: TextureRegion,
-    ) -> Result<Submission> {
+    ) -> Result<Point> {
         let (tex, desc) = self.texture(texture)?;
         let layout = transfer::texture_layout(
             &desc,
@@ -1751,8 +1759,7 @@ impl GpuDevice for MetalDevice {
             );
             blit.end_encoding();
         });
-        self.inner.commit(&cmd);
-        Ok(MetalSubmission::boxed(&self.inner, vec![cmd]))
+        self.inner.send(cmd)
     }
 
     fn copy_texture_region_to_buffer(
@@ -1762,7 +1769,7 @@ impl GpuDevice for MetalDevice {
         buffer: BufferHandle,
         offset: u64,
         bytes_per_row: u32,
-    ) -> Result<Submission> {
+    ) -> Result<Point> {
         let (tex, desc) = self.texture(texture)?;
         let layout = transfer::texture_layout(
             &desc,
@@ -1800,8 +1807,7 @@ impl GpuDevice for MetalDevice {
             );
             blit.end_encoding();
         });
-        self.inner.commit(&cmd);
-        Ok(MetalSubmission::boxed(&self.inner, vec![cmd]))
+        self.inner.send(cmd)
     }
 
     fn generate_mipmaps(&self, texture: TextureHandle) -> Result<()> {
@@ -2073,10 +2079,7 @@ impl GpuDevice for MetalDevice {
     }
 
     fn wait(&self, point: Point, timeout: Duration) -> Result<()> {
-        let work = MetalSubmission {
-            inner: Arc::clone(&self.inner),
-            cmds: self.inner.points.up_to(point)?,
-        };
+        let work = MetalSubmission::new(&self.inner, self.inner.points.up_to(point)?);
         let waited = work.wait(timeout);
         self.inner.settle(point)?;
         waited

@@ -99,7 +99,7 @@ impl Decoder {
         lane: &VideoLane,
         packets: &[&[u8]],
         planes: VideoPlanes,
-    ) -> Result<Submission> {
+    ) -> Result<Point> {
         let &[packet] = packets else {
             return Err(GpuError::Video("one AV1 packet at a time".into()));
         };
@@ -130,8 +130,8 @@ impl Decoder {
         packet: &[u8],
         steps: &[Step],
         targets: Option<&[Target; 2]>,
-    ) -> Result<Option<Submission>> {
-        let mut submission = None;
+    ) -> Result<Option<Point>> {
+        let mut point = None;
         for step in steps {
             match step {
                 Step::Decode(frame) => {
@@ -141,12 +141,12 @@ impl Decoder {
                 Step::Show(picture) => {
                     if let Some(targets) = targets {
                         let shown = self.engine.show(device, picture.slot, (0, 0), targets)?;
-                        submission = Some(shown);
+                        point = Some(shown);
                     }
                 }
             }
         }
-        Ok(submission)
+        Ok(point)
     }
 
     /// Makes the session right for `frame`.

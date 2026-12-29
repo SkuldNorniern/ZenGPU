@@ -215,9 +215,9 @@ impl VulkanDevice {
         origin: (u32, u32),
         targets: &[Target; 2],
         link: Link,
-    ) -> Result<Submission> {
+    ) -> Result<Point> {
         self.flush_queued_writes()?;
-        self.reap_orphans();
+        self.reap()?;
         let (source, layer) = session.output(slot);
         let range = source.layers(layer, 1);
         let (users, access) = barrier::image_users(self.inner.graphics);
@@ -229,7 +229,7 @@ impl VulkanDevice {
             vk::AccessFlags::TRANSFER_READ,
             vk::AccessFlags::TRANSFER_WRITE,
         );
-        let (submission, _) = self.submit_tracked(&[], None, Some(link), |dev, cmd| {
+        let (point, _) = self.submit_recorded(&[], Some(link), |dev, cmd| {
             let undefined = vk::ImageLayout::UNDEFINED;
             let mut before = vec![barrier::image(
                 source.image,
@@ -294,7 +294,7 @@ impl VulkanDevice {
                 zengpu_hal::TextureRegion::rect(0, 0, width, height),
             );
         }
-        Ok(submission)
+        Ok(point)
     }
 }
 

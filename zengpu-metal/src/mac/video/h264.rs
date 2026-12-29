@@ -97,7 +97,7 @@ impl Decoder {
         unit: &VideoUnit,
         units: &[&[u8]],
         planes: VideoPlanes,
-    ) -> Result<Submission> {
+    ) -> Result<Point> {
         let all = slices(units)?;
         let mut header = self.prepare(units, all[0])?;
         let info = self.info()?;

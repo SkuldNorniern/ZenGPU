@@ -1,4 +1,5 @@
-//! `read_textures`: many regions, one submission, one host-cached staging buffer from a pool.
+//! Host-cached staging of async reads, from a pool, and `read_textures`: many regions through one
+//! submission and one staging buffer.
 
 use std::collections::HashMap;
 use std::result::Result as StdResult;
@@ -9,10 +10,11 @@ use std::time::Duration;
 
 use ash::vk;
 use zengpu_hal::{
-    GpuError, GpuSubmission, GpuTextureReadback, MemoryUsage, ReadbackStats, Result, Submission,
-    SubmissionStatus, TextureRead, TextureReadback, TextureRegion, UsageError,
+    GpuError, GpuTextureReadback, MemoryUsage, Pending, Point, ReadbackStats, Result, TextureRead,
+    TextureReadback, TextureRegion, UsageError,
 };
 
+use super::compute::MainWork;
 use super::transfer::{buffer_image_copy, region_in, reject_packed, stale_texture, subresource};
 use super::{VulkanDevice, VulkanDeviceInner};
 use crate::barrier;
@@ -203,38 +205,18 @@ impl Drop for ReadPool {
     }
 }
 
-struct VulkanTextureReadback {
-    work: Submission,
+/// Staging a submitted copy writes. Back to its pool on drop, where it waits for the copy.
+pub(super) struct Landing {
+    work: MainWork,
     pool: Arc<ReadPool>,
     /// `Some` until drop.
     staging: Option<Staging>,
-    /// Offset and length of each region.
-    spans: Vec<(u64, usize)>,
     invalidated: OnceLock<StdResult<(), vk::Result>>,
 }
 
-impl GpuSubmission for VulkanTextureReadback {
-    fn poll(&self) -> Result<SubmissionStatus> {
-        self.work.poll()
-    }
-
-    fn wait(&self, timeout: Duration) -> Result<()> {
-        self.work.wait(timeout)
-    }
-}
-
-impl GpuTextureReadback for VulkanTextureReadback {
-    fn region_count(&self) -> usize {
-        self.spans.len()
-    }
-
-    fn bytes(&self, index: usize) -> Result<&[u8]> {
-        let &(offset, len) = self.spans.get(index).ok_or_else(|| {
-            GpuError::InvalidUsage(UsageError::BindingMismatch(format!(
-                "region {index} of a read of {}",
-                self.spans.len()
-            )))
-        })?;
+impl Landing {
+    /// `len` bytes from `offset`, once the copy is done.
+    pub(super) fn bytes(&self, offset: u64, len: usize) -> Result<&[u8]> {
         self.work.wait(Duration::MAX)?;
         let staging = self.staging.as_ref().ok_or(GpuError::DeviceLost)?;
         if !staging.coherent {
@@ -252,17 +234,60 @@ impl GpuTextureReadback for VulkanTextureReadback {
                 })
                 .map_err(|e| map_vk_err("vkInvalidateMappedMemoryRanges", e))?;
         }
-        // SAFETY: the span lies in the mapping, the GPU is done writing it, and the staging buffer
+        assert!(offset + len as u64 <= staging.size);
+        // SAFETY: the range lies in the mapping, the GPU is done writing it, and the staging buffer
         // is not reused while `self` holds it.
         Ok(unsafe { from_raw_parts(staging.mapped.add(offset as usize), len) })
     }
 }
 
-impl Drop for VulkanTextureReadback {
+impl Pending for Landing {
+    fn is_done(&self) -> Result<bool> {
+        self.work.is_done()
+    }
+
+    fn wait(&self, timeout: Duration) -> Result<()> {
+        self.work.wait(timeout)
+    }
+}
+
+impl Drop for Landing {
     fn drop(&mut self) {
         if let Some(staging) = self.staging.take() {
             self.pool.give(staging);
         }
+    }
+}
+
+struct VulkanTextureReadback {
+    landing: Landing,
+    /// Offset and length of each region.
+    spans: Vec<(u64, usize)>,
+}
+
+impl Pending for VulkanTextureReadback {
+    fn is_done(&self) -> Result<bool> {
+        self.landing.is_done()
+    }
+
+    fn wait(&self, timeout: Duration) -> Result<()> {
+        self.landing.wait(timeout)
+    }
+}
+
+impl GpuTextureReadback for VulkanTextureReadback {
+    fn region_count(&self) -> usize {
+        self.spans.len()
+    }
+
+    fn bytes(&self, index: usize) -> Result<&[u8]> {
+        let &(offset, len) = self.spans.get(index).ok_or_else(|| {
+            GpuError::InvalidUsage(UsageError::BindingMismatch(format!(
+                "region {index} of a read of {}",
+                self.spans.len()
+            )))
+        })?;
+        self.landing.bytes(offset, len)
     }
 }
 
@@ -306,18 +331,30 @@ impl VulkanDevice {
             (spans, end)
         };
         self.flush_queued_writes()?;
-        self.reap_orphans();
-        let mut staging = self.read_pool.take(total)?;
-        match self.submit_reads(reads, &spans, staging.buffer, total) {
-            Ok((work, serial)) => {
+        let landing = self.land(total, |staging| {
+            self.read_pool.submits.fetch_add(1, Ordering::Relaxed);
+            self.submit_reads(reads, &spans, staging, total)
+        })?;
+        Ok(Box::new(VulkanTextureReadback { landing, spans }))
+    }
+
+    /// Staging of at least `len` bytes, which the work of `submit` writes. Takes table locks.
+    pub(super) fn land(
+        &self,
+        len: u64,
+        submit: impl FnOnce(vk::Buffer) -> Result<(Point, u64)>,
+    ) -> Result<Landing> {
+        self.reap()?;
+        let mut staging = self.read_pool.take(len)?;
+        match submit(staging.buffer) {
+            Ok((point, serial)) => {
                 staging.serial = serial;
-                Ok(Box::new(VulkanTextureReadback {
-                    work,
+                Ok(Landing {
+                    work: MainWork::new(&self.inner, point),
                     pool: Arc::clone(&self.read_pool),
                     staging: Some(staging),
-                    spans,
                     invalidated: OnceLock::new(),
-                }))
+                })
             }
             Err(error) => {
                 self.read_pool.give(staging);
@@ -332,7 +369,7 @@ impl VulkanDevice {
         spans: &[(u64, usize)],
         buffer: vk::Buffer,
         total: u64,
-    ) -> Result<(Submission, u64)> {
+    ) -> Result<(Point, u64)> {
         // held through the submit, so a destroy on another thread cannot free an image first
         let mut textures = self.textures.lock().unwrap();
         let mut sources: Vec<Source> = Vec::new();
@@ -366,8 +403,7 @@ impl VulkanDevice {
         }
 
         let graphics = self.inner.graphics;
-        self.read_pool.submits.fetch_add(1, Ordering::Relaxed);
-        let submitted = self.submit_tracked(&[], None, None, |dev, cmd| {
+        let submitted = self.submit_recorded(&[], None, |dev, cmd| {
             let wide = vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE;
             let before: Vec<_> = sources
                 .iter()
@@ -526,10 +562,12 @@ mod tests {
                 memory: MemoryUsage::Readback,
             })
             .unwrap();
-        dev.copy_texture_region_to_buffer(read.texture, read.region, buffer, 0, row)
-            .unwrap()
-            .wait(Duration::MAX)
-            .unwrap();
+        dev.wait(
+            dev.copy_texture_region_to_buffer(read.texture, read.region, buffer, 0, row)
+                .unwrap(),
+            Duration::MAX,
+        )
+        .unwrap();
         let bytes = dev.read_buffer(buffer, 0, size).unwrap();
         dev.destroy_buffer(buffer);
         bytes

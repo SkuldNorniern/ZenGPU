@@ -26,12 +26,12 @@ use metal::foreign_types::ForeignTypeRef;
 use metal::{CommandBufferRef, MTLOrigin, MTLPixelFormat, MTLSize, Texture, TextureRef};
 use objc::rc::autoreleasepool;
 use zengpu_hal::{
-    Features, GpuError, Result, SlotMap, Submission, TextureUsage, UsageError, VideoCodec,
+    Features, GpuError, Point, Result, SlotMap, TextureUsage, UsageError, VideoCodec,
     VideoDecodeCaps, VideoDecoderHandle, VideoInfo, VideoPlanes, marker,
 };
 
 use super::convert::pixel_format;
-use super::device::{MetalDevice, MetalSubmission, lock, stale};
+use super::device::{MetalDevice, lock, stale};
 use session::{Format, Session, create};
 
 /// What Apple's video units decode at least. There is no call that tells.
@@ -165,7 +165,7 @@ impl Decoder {
         unit: &VideoUnit,
         units: &[&[u8]],
         planes: VideoPlanes,
-    ) -> Result<Submission> {
+    ) -> Result<Point> {
         match self {
             Self::H264(decoder) => decoder.decode(device, unit, units, planes),
             Self::Packets(decoder) => decoder.decode(device, unit, units, planes),
@@ -238,7 +238,7 @@ impl MetalDevice {
         handle: VideoDecoderHandle,
         units: &[&[u8]],
         planes: VideoPlanes,
-    ) -> Result<Submission> {
+    ) -> Result<Point> {
         let unit = self.video_unit()?;
         let decoder = self.video_decoder(handle)?;
         let mut decoder = lock(&decoder)?;
@@ -303,7 +303,7 @@ impl MetalDevice {
         origin: (u32, u32),
         info: VideoInfo,
         targets: [Texture; 2],
-    ) -> Result<Submission> {
+    ) -> Result<Point> {
         let half = |(x, y): (u32, u32)| (x.div_ceil(2), y.div_ceil(2));
         let [luma, chroma] = info.plane_formats().map(pixel_format);
         let (luma_kept, luma) = unit.texture(&image, 0, luma, size)?;
@@ -330,7 +330,6 @@ impl MetalDevice {
             let _ = &kept;
         });
         cmd.add_completed_handler(&done.copy());
-        self.inner.commit(&cmd);
-        Ok(MetalSubmission::boxed(&self.inner, vec![cmd]))
+        self.inner.send(cmd)
     }
 }

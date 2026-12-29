@@ -22,7 +22,7 @@ impl DeviceRef for SharedDevice {
 
 /// Waits for all work given to `device` so far.
 pub fn finish(device: &dyn GpuDevice) -> Result<()> {
-    for queue in [Queue::Main, Queue::Compute, Queue::Copy] {
+    for queue in Queue::ALL {
         let last = device.submit(queue, &[], &[])?;
         device.wait(last, Duration::MAX)?;
     }

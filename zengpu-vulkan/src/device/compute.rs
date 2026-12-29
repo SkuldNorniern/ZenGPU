@@ -1,4 +1,4 @@
-//! Compute work and the points it ends at. Each lane signals its timeline semaphore with the
+//! Compute work and transfers, and the points they end at. Each lane signals its timeline semaphore with the
 //! values of its points, so one counter read settles all that finished.
 
 use std::hint::spin_loop;
@@ -49,6 +49,71 @@ impl Lane {
     }
 }
 
+impl VulkanDeviceInner {
+    /// The value `timeline` is at.
+    pub(super) fn reached(&self, timeline: vk::Semaphore) -> Result<u64> {
+        match unsafe { self.device.get_semaphore_counter_value(timeline) } {
+            // what a driver may report once the device is gone
+            Ok(u64::MAX) => Err(GpuError::DeviceLost),
+            Ok(value) => Ok(value),
+            Err(e) => Err(map_vk_err("vkGetSemaphoreCounterValue", e)),
+        }
+    }
+
+    /// Blocks until `timeline` is at `value`.
+    pub(super) fn wait_reached(
+        &self,
+        timeline: vk::Semaphore,
+        value: u64,
+        timeout: Duration,
+    ) -> Result<()> {
+        let start = Instant::now();
+        while start.elapsed() < WAIT_SPIN.min(timeout) {
+            if self.reached(timeline)? >= value {
+                return Ok(());
+            }
+            spin_loop();
+        }
+        let (semaphores, values) = ([timeline], [value]);
+        let info = vk::SemaphoreWaitInfo::default()
+            .semaphores(&semaphores)
+            .values(&values);
+        let timeout = timeout.as_nanos().min(u128::from(u64::MAX)) as u64;
+        match unsafe { self.device.wait_semaphores(&info, timeout) } {
+            Ok(()) => Ok(()),
+            Err(vk::Result::TIMEOUT) => Err(GpuError::Timeout),
+            Err(e) => Err(map_vk_err("vkWaitSemaphores", e)),
+        }
+    }
+}
+
+/// Main-queue work behind a readback, which outlives no more than the Vulkan device itself. The
+/// device settles the point on its own.
+pub(super) struct MainWork {
+    inner: Arc<VulkanDeviceInner>,
+    value: u64,
+}
+
+impl MainWork {
+    pub(super) fn new(inner: &Arc<VulkanDeviceInner>, point: Point) -> Self {
+        Self {
+            inner: Arc::clone(inner),
+            value: point.value(),
+        }
+    }
+}
+
+impl Pending for MainWork {
+    fn is_done(&self) -> Result<bool> {
+        Ok(self.inner.reached(self.inner.timeline)? >= self.value)
+    }
+
+    fn wait(&self, timeout: Duration) -> Result<()> {
+        self.inner
+            .wait_reached(self.inner.timeline, self.value, timeout)
+    }
+}
+
 impl VulkanDevice {
     fn cmd_pool(&self, lane: Lane) -> &CmdListPool {
         match (lane, &self.async_cmd_pool) {
@@ -81,13 +146,12 @@ impl VulkanDevice {
         true
     }
 
-    fn reached(&self, timeline: vk::Semaphore) -> Result<u64> {
-        match unsafe { self.inner.device.get_semaphore_counter_value(timeline) } {
-            // what a driver may report once the device is gone
-            Ok(u64::MAX) => Err(GpuError::DeviceLost),
-            Ok(value) => Ok(value),
-            Err(e) => Err(map_vk_err("vkGetSemaphoreCounterValue", e)),
+    /// Settles what the GPU has reached and frees what waited for it. Takes table locks.
+    pub(super) fn reap(&self) -> Result<()> {
+        if self.settle_reached()? {
+            self.collect_garbage();
         }
+        Ok(())
     }
 
     /// Settles every point the GPU has reached. True if there was one.
@@ -98,7 +162,7 @@ impl VulkanDevice {
                 continue;
             }
             let (_, _, timeline) = self.inner.lane(lane);
-            let reached = self.reached(timeline)?;
+            let reached = self.inner.reached(timeline)?;
             any |= self.settle(self.points.at(lane.queue(), reached));
         }
         Ok(any)
@@ -142,7 +206,7 @@ impl VulkanDevice {
             self.wait_point(point, Duration::MAX)?;
         }
         if self.slot_busy(index) {
-            // used by a list, a frame or a transfer, which have no point: they end before this does
+            // used by a list or a frame, which have no point: they end before this does
             self.one_shot_submit(|_, _| Ok(()))?;
         }
         Ok(())
@@ -159,9 +223,7 @@ impl VulkanDevice {
         if self.points.find(point)?.is_none() {
             return Ok(true);
         }
-        if self.settle_reached()? {
-            self.collect_garbage();
-        }
+        self.reap()?;
         Ok(self.points.find(point)?.is_none())
     }
 
@@ -174,41 +236,52 @@ impl VulkanDevice {
             _ => Lane::Async,
         };
         let (_, _, timeline) = self.inner.lane(lane);
-        let start = Instant::now();
-        while start.elapsed() < WAIT_SPIN.min(timeout) {
-            if self.reached(timeline)? >= point.value() {
-                if self.settle(point) {
-                    self.collect_garbage();
-                }
-                return Ok(());
-            }
-            spin_loop();
-        }
-        let (semaphores, values) = ([timeline], [point.value()]);
-        let info = vk::SemaphoreWaitInfo::default()
-            .semaphores(&semaphores)
-            .values(&values);
-        let timeout = VulkanSubmission::timeout_ns(timeout);
-        match unsafe { self.inner.device.wait_semaphores(&info, timeout) } {
-            Ok(()) => {}
-            Err(vk::Result::TIMEOUT) => return Err(GpuError::Timeout),
-            Err(e) => return Err(map_vk_err("vkWaitSemaphores", e)),
-        }
+        self.inner.wait_reached(timeline, point.value(), timeout)?;
         if self.settle(point) {
             self.collect_garbage();
         }
         Ok(())
     }
 
-    /// Submits `cmd` to `lane` after `waits`.
+    /// Submits `cmd` to `lane` after `waits`, in turn with the video queue if `link` says so.
+    /// Returns the point and serial of the work. A failed submit gives `cmd` back to its pool.
     fn submit_cmd(
         &self,
         lane: Lane,
         cmd: vk::CommandBuffer,
         waits: &[Point],
+        link: Option<video::Link>,
     ) -> Result<(Point, u64)> {
-        let (queue, lock, timeline) = self.inner.lane(lane);
-        let (mut wait_for, mut wait_values) = (Vec::new(), Vec::new());
+        let (_, lock, _) = self.inner.lane(lane);
+        let submitted = self.waits_of(lane, waits, link).and_then(|before| {
+            // held until the point is out, so points follow queue order
+            let queue = lock.lock().unwrap();
+            self.queue_cmd(lane, cmd, before, link)?;
+            let serial = match lane {
+                Lane::Main => self.inner.serials.next(),
+                Lane::Async => self.inner.serials.next_async(),
+            };
+            let point = self.points.push(lane.queue(), Work { serial, cmd });
+            drop(queue);
+            Ok((point, serial))
+        });
+        if submitted.is_err() {
+            self.cmd_pool(lane).release(cmd);
+        }
+        submitted
+    }
+
+    /// Semaphores and values `lane` has to wait for.
+    fn waits_of(
+        &self,
+        lane: Lane,
+        waits: &[Point],
+        link: Option<video::Link>,
+    ) -> Result<(Vec<vk::Semaphore>, Vec<u64>)> {
+        let mut before: (Vec<_>, Vec<_>) = link
+            .map(|link| (link.timeline, link.wait))
+            .into_iter()
+            .unzip();
         for &point in waits {
             // one queue already runs in order
             if self.points.find(point)?.is_some() && point.queue() != lane.queue() {
@@ -216,34 +289,70 @@ impl VulkanDevice {
                     Lane::Main => Lane::Async,
                     Lane::Async => Lane::Main,
                 };
-                wait_for.push(self.inner.lane(other).2);
-                wait_values.push(point.value());
+                before.0.push(self.inner.lane(other).2);
+                before.1.push(point.value());
             }
         }
+        Ok(before)
+    }
+
+    /// The queue submit, with the lock of `lane` held.
+    fn queue_cmd(
+        &self,
+        lane: Lane,
+        cmd: vk::CommandBuffer,
+        (wait_for, wait_values): (Vec<vk::Semaphore>, Vec<u64>),
+        link: Option<video::Link>,
+    ) -> Result<()> {
+        let (queue, _, timeline) = self.inner.lane(lane);
+        let next = self.points.next(lane.queue());
+        let (signals, values) = match link {
+            Some(link) => ([timeline, link.timeline], [next, link.signal]),
+            None => ([timeline; 2], [next; 2]),
+        };
+        let count = 1 + usize::from(link.is_some());
         let stages = vec![vk::PipelineStageFlags::ALL_COMMANDS; wait_for.len()];
-        let (cmds, signals) = ([cmd], [timeline]);
-        let _queue = lock.lock().unwrap();
-        let values = [self.points.next(lane.queue())];
         let mut timeline_info = vk::TimelineSemaphoreSubmitInfo::default()
             .wait_semaphore_values(&wait_values)
-            .signal_semaphore_values(&values);
+            .signal_semaphore_values(&values[..count]);
+        let cmds = [cmd];
         let submit_info = vk::SubmitInfo::default()
             .command_buffers(&cmds)
             .wait_semaphores(&wait_for)
             .wait_dst_stage_mask(&stages)
-            .signal_semaphores(&signals)
+            .signal_semaphores(&signals[..count])
             .push_next(&mut timeline_info);
         unsafe {
             self.inner
                 .device
                 .queue_submit(queue, &[submit_info], vk::Fence::null())
         }
-        .map_err(|e| map_vk_err("vkQueueSubmit", e))?;
-        let serial = match lane {
-            Lane::Main => self.inner.serials.next(),
-            Lane::Async => self.inner.serials.next_async(),
-        };
-        Ok((self.points.push(lane.queue(), Work { serial, cmd }), serial))
+        .map_err(|e| map_vk_err("vkQueueSubmit", e))
+    }
+
+    /// Records `record` and submits it to the main queue. `uses` are the buffer slots it touches.
+    /// Returns its point and serial. Takes table locks.
+    pub(super) fn submit_transfer(
+        &self,
+        uses: &[u32],
+        record: impl FnOnce(&Device, vk::CommandBuffer) -> Result<()>,
+    ) -> Result<(Point, u64)> {
+        self.reap()?;
+        self.submit_recorded(uses, None, record)
+    }
+
+    /// As `submit_transfer`, for a caller that holds table locks and reaped before. `link` puts it
+    /// in turn with the video queue.
+    pub(super) fn submit_recorded(
+        &self,
+        uses: &[u32],
+        link: Option<video::Link>,
+        record: impl FnOnce(&Device, vk::CommandBuffer) -> Result<()>,
+    ) -> Result<(Point, u64)> {
+        let cmd = self.record(&self.cmd_list_pool, record)?;
+        let (point, serial) = self.submit_cmd(Lane::Main, cmd, &[], link)?;
+        self.lifetime.lock().unwrap().mark_used(uses, serial);
+        Ok((point, serial))
     }
 
     pub(super) fn submit_ops(
@@ -253,14 +362,10 @@ impl VulkanDevice {
         waits: &[Point],
     ) -> Result<Point> {
         self.flush_queued_writes()?;
-        self.reap_orphans();
-        if self.settle_reached()? {
-            self.collect_garbage();
-        }
-        let lane = if queue == Queue::Main || self.inner.async_lane.is_none() {
-            Lane::Main
-        } else {
-            Lane::Async
+        self.reap()?;
+        let lane = match queue {
+            Queue::Compute | Queue::Copy if self.inner.async_lane.is_some() => Lane::Async,
+            _ => Lane::Main,
         };
         let graphics = lane == Lane::Main && self.inner.graphics;
 
@@ -517,13 +622,7 @@ impl VulkanDevice {
             }
             Ok(())
         })?;
-        let (point, serial) = match self.submit_cmd(lane, cmd, waits) {
-            Ok(done) => done,
-            Err(error) => {
-                self.cmd_pool(lane).release(cmd);
-                return Err(error);
-            }
-        };
+        let (point, serial) = self.submit_cmd(lane, cmd, waits, None)?;
         let uses = buffer_uses(ops);
         self.lifetime.lock().unwrap().mark_used(&uses, serial);
         Ok(point)

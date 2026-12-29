@@ -18,10 +18,8 @@ use crate::handle::{
     VideoDecoderHandle,
 };
 use crate::point::{Point, Queue};
+use crate::readback::{CompletedReadback, Readback, TextureReadback};
 use crate::request::{DeviceLimits, FormatCaps, HalCapabilities, MemoryBudget, ReadbackStats};
-use crate::submission::{
-    CompletedReadback, CompletedSubmission, ReadSubmission, Submission, TextureReadback,
-};
 use crate::types::{BackendPreference, BufferUsage, Features, Format, TextureUsage};
 use crate::video::{VideoCodec, VideoDecodeCaps, VideoInfo, VideoPlanes};
 use crate::{HostBuffer, HostTransfer, MemoryUsage};
@@ -69,15 +67,15 @@ pub trait GpuDevice: Send + Sync {
     /// `image_codec_caps` first. An implementing backend must stage borrowed
     /// encoded bytes before returning and retain resources until completion.
     /// The default refuses; it never invokes a CPU decoder.
-    fn decode_image(&self, _request: ImageDecodeRequest<'_>) -> Result<Submission> {
+    fn decode_image(&self, _request: ImageDecodeRequest<'_>) -> Result<Point> {
         Err(GpuError::Unsupported("GPU image decoding".into()))
     }
 
-    /// Queues bounded image encoding. Poll the returned readback before taking
+    /// Queues bounded image encoding. Ask the readback `is_done` before taking
     /// its compressed bytes. `into_bytes`/`read_into` can wait, as for any other
     /// readback; starting this operation must not wait for GPU completion.
     /// The default refuses; it never invokes a CPU encoder.
-    fn encode_image(&self, _request: ImageEncodeRequest) -> Result<ReadSubmission> {
+    fn encode_image(&self, _request: ImageEncodeRequest) -> Result<Readback> {
         Err(GpuError::Unsupported("GPU image encoding".into()))
     }
 
@@ -120,7 +118,7 @@ pub trait GpuDevice: Send + Sync {
         _decoder: VideoDecoderHandle,
         _units: &[&[u8]],
         _planes: VideoPlanes,
-    ) -> Result<Submission> {
+    ) -> Result<Point> {
         Err(GpuError::UnsupportedFeatures(Features::VIDEO_DECODE))
     }
 
@@ -220,7 +218,7 @@ pub trait GpuDevice: Send + Sync {
     /// Take the original allocation back through `HostTransfer::into_host` before reusing it.
     fn upload(&self, buffer: BufferHandle, offset: u64, host: HostBuffer) -> Result<HostTransfer> {
         self.write_buffer(buffer, offset, host.as_bytes())?;
-        Ok(HostTransfer::new(Box::new(CompletedSubmission), host))
+        Ok(HostTransfer::done(host))
     }
 
     /// Downloads into the whole caller-provided host allocation. Requires `READBACK`.
@@ -232,34 +230,24 @@ pub trait GpuDevice: Send + Sync {
         mut host: HostBuffer,
     ) -> Result<HostTransfer> {
         self.read_buffer_into(buffer, offset, host.as_bytes_mut())?;
-        Ok(HostTransfer::new(Box::new(CompletedSubmission), host))
+        Ok(HostTransfer::done(host))
     }
 
     /// Starts an async write of `data` into `buffer`. Returns before the copy finishes. `data` is
-    /// copied on return, so the caller can reuse it. Earlier submissions using `buffer` finish
-    /// first. It is allowed while others are pending, so poll the handle.
+    /// copied on return, so the caller can reuse it. Earlier work using `buffer` finishes
+    /// first, and later work sees the bytes.
     ///
-    /// The default calls `write_buffer` and returns a completed handle.
-    fn submit_write_buffer(
-        &self,
-        buffer: BufferHandle,
-        offset: u64,
-        data: &[u8],
-    ) -> Result<Submission> {
+    /// The default calls `write_buffer` and returns `Point::DONE`.
+    fn submit_write_buffer(&self, buffer: BufferHandle, offset: u64, data: &[u8]) -> Result<Point> {
         self.write_buffer(buffer, offset, data)?;
-        Ok(Box::new(CompletedSubmission))
+        Ok(Point::DONE)
     }
 
     /// Starts an async read of `buffer`. Requires `READBACK`. The read observes every earlier write
     /// to `buffer`. Take the bytes via `into_bytes` or `read_into`, which wait if needed.
     ///
-    /// The default calls `read_buffer` and returns a completed handle.
-    fn submit_read_buffer(
-        &self,
-        buffer: BufferHandle,
-        offset: u64,
-        len: u64,
-    ) -> Result<ReadSubmission> {
+    /// The default calls `read_buffer` at once.
+    fn submit_read_buffer(&self, buffer: BufferHandle, offset: u64, len: u64) -> Result<Readback> {
         let bytes = self.read_buffer(buffer, offset, len)?;
         Ok(Box::new(CompletedReadback::new(bytes)))
     }
@@ -360,7 +348,7 @@ pub trait GpuDevice: Send + Sync {
     /// Writes each of `writes` into its region and keeps the rest of the texture. This is one
     /// submission. It returns once `data` is copied out, before the GPU has seen it. Later work
     /// sees the texels. Check `TransferCaps::texture_region_write`, since the default refuses.
-    fn write_textures(&self, _writes: &[TextureWrite<'_>]) -> Result<Submission> {
+    fn write_textures(&self, _writes: &[TextureWrite<'_>]) -> Result<Point> {
         Err(GpuError::Unsupported("texture region write".into()))
     }
 
@@ -373,9 +361,9 @@ pub trait GpuDevice: Send + Sync {
         self.write_textures(writes).map(drop)
     }
 
-    /// Submits the writes queued by `queue_texture_writes`. `None` when nothing was waiting.
-    fn flush_texture_writes(&self) -> Result<Option<Submission>> {
-        Ok(None)
+    /// Submits the writes queued by `queue_texture_writes`. `Point::DONE` when none were waiting.
+    fn flush_texture_writes(&self) -> Result<Point> {
+        Ok(Point::DONE)
     }
 
     /// Upload counters, see [`crate::UploadStats`].
@@ -425,7 +413,7 @@ pub trait GpuDevice: Send + Sync {
         _bytes_per_row: u32,
         _texture: TextureHandle,
         _region: TextureRegion,
-    ) -> Result<Submission> {
+    ) -> Result<Point> {
         Err(GpuError::Unsupported("buffer-to-texture copy".into()))
     }
 
@@ -433,23 +421,19 @@ pub trait GpuDevice: Send + Sync {
     /// in, rows `bytes_per_row` apart, on the device. `buffer` needs
     /// [`crate::BufferUsage::TRANSFER_DST`], and
     /// [`crate::BufferUsage::READBACK`] to be read on the host once the
-    /// submission completes.
+    /// copy is done.
     ///
     /// Reading back without stalling a frame:
     ///
     /// 1. Create the buffer once, with `READBACK | TRANSFER_DST`, and reuse it.
-    /// 2. Call this and keep the returned [`Submission`]. Do not wait on it.
-    /// 3. Each frame, `poll` it. Polling never blocks.
-    /// 4. When it reports `Complete`, `read_buffer_into` a caller-owned slice.
-    ///    Reading before completion fails rather than waiting.
-    ///
-    /// Drop the submission only after it completes: on Vulkan, dropping a
-    /// pending one waits for the GPU. Metal does not wait on drop; it keeps the
-    /// command buffer alive until the GPU finishes.
+    /// 2. Call this and keep the returned [`Point`]. Do not wait for it.
+    /// 3. Each frame, ask `is_done`, which never blocks.
+    /// 4. Once it is, `read_buffer_into` a caller-owned slice. Reading
+    ///    earlier fails rather than waits.
     ///
     /// ```rust,no_run
     /// # use zengpu_hal::{BufferDesc, BufferHandle, BufferUsage, GpuDevice, MemoryUsage};
-    /// # use zengpu_hal::{Result, Submission, SubmissionStatus, TextureHandle, TextureRegion};
+    /// # use zengpu_hal::{Point, Result, TextureHandle, TextureRegion};
     /// # fn example(dev: &dyn GpuDevice, tex: TextureHandle) -> Result<()> {
     /// let buf = dev.create_buffer(BufferDesc {
     ///     size: 256 * 256 * 4,
@@ -458,11 +442,11 @@ pub trait GpuDevice: Send + Sync {
     /// })?;
     /// // Allocated once, outside the frame loop.
     /// let mut pixels = vec![0u8; 256 * 256 * 4];
-    /// let mut copy: Option<Submission> =
+    /// let mut copy: Option<Point> =
     ///     Some(dev.copy_texture_region_to_buffer(tex, TextureRegion::rect(0, 0, 256, 256), buf, 0, 1024)?);
     /// // Once per frame, after this frame's own work is submitted:
-    /// if let Some(sub) = &copy {
-    ///     if sub.poll()? == SubmissionStatus::Complete {
+    /// if let Some(point) = copy {
+    ///     if dev.is_done(point)? {
     ///         dev.read_buffer_into(buf, 0, &mut pixels)?;
     ///         copy = None;
     ///     }
@@ -480,7 +464,7 @@ pub trait GpuDevice: Send + Sync {
         _buffer: BufferHandle,
         _offset: u64,
         _bytes_per_row: u32,
-    ) -> Result<Submission> {
+    ) -> Result<Point> {
         Err(GpuError::Unsupported(
             "texture-to-buffer region copy".into(),
         ))
@@ -497,7 +481,7 @@ pub trait GpuDevice: Send + Sync {
         _src: TextureHandle,
         _dst: TextureHandle,
         _layers: u32,
-    ) -> Result<Submission> {
+    ) -> Result<Point> {
         Err(GpuError::Unsupported("texture layer copy".into()))
     }
 
@@ -645,8 +629,8 @@ pub trait GpuDevice: Send + Sync {
     /// the backend can share it, and fails elsewhere. Metal waits for such a point on the host.
     ///
     /// Without ops, the point marks all work given to `queue` so far, and `waits` hold back what
-    /// comes after. Transfers like `submit_write_buffer` run beside the queues: the buffers they
-    /// share with ops order them, and a point does not cover them.
+    /// comes after. Transfers like `submit_write_buffer` may run on another queue, which their
+    /// point tells. The buffers they share with ops order them, without `waits`.
     ///
     /// Resources may be destroyed at once: the backend keeps them until the work is done. After
     /// an error, some of the ops may still run.

@@ -133,7 +133,7 @@ impl Decoder {
         unit: &VideoUnit,
         packets: &[&[u8]],
         planes: VideoPlanes,
-    ) -> Result<Submission> {
+    ) -> Result<Point> {
         let &[packet] = packets else {
             return Err(GpuError::Video("one packet at a time".into()));
         };

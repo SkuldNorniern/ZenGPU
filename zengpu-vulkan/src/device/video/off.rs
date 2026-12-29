@@ -33,7 +33,7 @@ impl Decoder {
         _: &VideoLane,
         _: &[&[u8]],
         _: VideoPlanes,
-    ) -> Result<Submission> {
+    ) -> Result<Point> {
         match *self {}
     }
 }

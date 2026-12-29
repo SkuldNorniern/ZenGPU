@@ -25,8 +25,8 @@ mod handle;
 mod in_flight;
 mod owned;
 mod point;
+mod readback;
 mod request;
-mod submission;
 mod surface;
 mod timing;
 mod transfer;
@@ -47,13 +47,12 @@ pub use graphics::{
 };
 pub use half::{Bf16, F16};
 pub use point::{Point, Queue, Timeline, Timelines};
+pub use readback::{
+    CompletedReadback, GpuReadback, GpuTextureReadback, Pending, Readback, TextureReadback,
+};
 pub use request::{
     AdapterRequest, DeviceLimits, DeviceRequest, FormatCaps, HalCapabilities, MemoryBudget,
     ReadbackStats, TransferCaps, UploadStats,
-};
-pub use submission::{
-    CompletedReadback, CompletedSubmission, GpuReadback, GpuSubmission, GpuTextureReadback,
-    ReadSubmission, Submission, SubmissionStatus, TextureReadback,
 };
 pub use surface::WindowHandles;
 pub use timing::{BatchTimes, TimedBatch, TimingDetail};

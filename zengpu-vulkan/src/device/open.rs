@@ -579,12 +579,12 @@ impl VulkanDevice {
             storage: bindless.storage_capacity + bindless.level_view_capacity,
             u64_table: bindless.u64_table,
         };
-        let stand_in = Arc::new(StandIn::new(&inner, bindless.set, tables)?);
+        let stand_in = StandIn::new(&inner, bindless.set, tables)?;
         let cmd_list_pool = Arc::new(CmdListPool::new(Arc::clone(&inner), queue_family)?);
         let async_cmd_pool = async_family
             .map(|family| CmdListPool::new(Arc::clone(&inner), family))
             .transpose()?;
-        let fence_pool = Arc::new(FencePool::new(Arc::clone(&inner)));
+        let fence_pool = FencePool::new(Arc::clone(&inner));
         let initial_cache_data =
             pipeline_cache_path
                 .as_deref()
@@ -627,7 +627,7 @@ impl VulkanDevice {
             inner,
             buffers: Arc::new(Mutex::new(SlotMap::new())),
             textures: Arc::new(Mutex::new(SlotMap::new())),
-            samplers: Arc::new(Mutex::new(SlotMap::new())),
+            samplers: Mutex::new(SlotMap::new()),
             default_samplers: [const { OnceLock::new() }; 2],
             shaders: Mutex::new(SlotMap::new()),
             pipelines: Arc::new(Mutex::new(SlotMap::new())),
@@ -650,7 +650,6 @@ impl VulkanDevice {
             transfer_slots: Mutex::new(None),
             failed_raw: Mutex::new(Vec::new()),
             in_flight: Mutex::new(Vec::new()),
-            orphans: Arc::default(),
             video_decoders: Mutex::default(),
         };
         device.one_shot_submit(|_, cmd| {

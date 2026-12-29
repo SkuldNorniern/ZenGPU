@@ -1228,10 +1228,12 @@ mod tests {
                 layer,
                 ..TextureRegion::rect(0, 0, 2, 2)
             };
-            dev.copy_texture_region_to_buffer(tex, region, buf, 0, 8)
-                .unwrap()
-                .wait(Duration::from_secs(5))
-                .unwrap();
+            dev.wait(
+                dev.copy_texture_region_to_buffer(tex, region, buf, 0, 8)
+                    .unwrap(),
+                Duration::from_secs(5),
+            )
+            .unwrap();
             let mut out = [0u8; 16];
             dev.read_buffer_into(buf, 0, &mut out).unwrap();
             assert_eq!(out, [layer as u8 * 40 + 1; 16], "face {layer}");
@@ -1495,28 +1497,30 @@ mod graphics_tests {
                 let read = dev
                     .copy_texture_region_to_buffer(tex, valid, readback, 0, 16)
                     .unwrap();
-                read.wait(Duration::MAX).unwrap();
-                wrote.wait(Duration::MAX).unwrap();
+                dev.wait(read, Duration::MAX).unwrap();
+                dev.wait(wrote, Duration::MAX).unwrap();
                 assert_eq!(dev.read_buffer(readback, 0, 64).unwrap(), data);
             }
             let packed = [42; 64];
             let padded = [77; 76];
-            dev.write_textures(&[
-                TextureWrite {
-                    texture: tex,
-                    region: valid,
-                    data: &packed,
-                    bytes_per_row: 16,
-                },
-                TextureWrite {
-                    texture: tex,
-                    region: valid,
-                    data: &padded,
-                    bytes_per_row: 20,
-                },
-            ])
-            .unwrap()
-            .wait(Duration::MAX)
+            dev.wait(
+                dev.write_textures(&[
+                    TextureWrite {
+                        texture: tex,
+                        region: valid,
+                        data: &packed,
+                        bytes_per_row: 16,
+                    },
+                    TextureWrite {
+                        texture: tex,
+                        region: valid,
+                        data: &padded,
+                        bytes_per_row: 20,
+                    },
+                ])
+                .unwrap(),
+                Duration::MAX,
+            )
             .unwrap();
             assert!(
                 dev.write_textures(&[
@@ -1535,10 +1539,12 @@ mod graphics_tests {
                 ])
                 .is_err()
             );
-            dev.copy_texture_region_to_buffer(tex, valid, readback, 0, 16)
-                .unwrap()
-                .wait(Duration::MAX)
-                .unwrap();
+            dev.wait(
+                dev.copy_texture_region_to_buffer(tex, valid, readback, 0, 16)
+                    .unwrap(),
+                Duration::MAX,
+            )
+            .unwrap();
             assert_eq!(dev.read_buffer(readback, 0, 64).unwrap(), [77; 64]);
         }
     }

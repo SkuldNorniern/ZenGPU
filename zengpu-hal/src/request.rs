@@ -39,7 +39,7 @@ pub struct TransferCaps {
 pub struct UploadStats {
     /// Queue submissions made for texture writes.
     pub submits: u64,
-    /// Staging buffers allocated, ring blocks and overflow buffers alike.
+    /// Staging buffers allocated for texture and async buffer writes.
     pub staging_buffers: u64,
 }
 
@@ -58,7 +58,8 @@ impl UploadStats {
 pub struct ReadbackStats {
     /// Queue submissions made for texture reads.
     pub submits: u64,
-    /// Staging buffers allocated. It stays flat while the pool is reused.
+    /// Staging buffers allocated for texture and async buffer reads. It stays flat while the pool
+    /// is reused.
     pub staging_buffers: u64,
 }
 

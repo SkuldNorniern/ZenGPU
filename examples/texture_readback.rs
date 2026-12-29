@@ -41,7 +41,7 @@ fn one_by_one(
         let region = TextureRegion::rect(0, 0, SIDE, SIDE);
         let copy = dev.copy_texture_region_to_buffer(tile, region, buffer, 0, row)?;
         let issued = Instant::now();
-        copy.wait(Duration::MAX)?;
+        dev.wait(copy, Duration::MAX)?;
         let done = Instant::now();
         dev.read_buffer_into(buffer, 0, out)?;
         spent[0] += ms(start, issued);
@@ -135,9 +135,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             }])?;
             tiles.push(texture);
         }
-        if let Some(upload) = dev.flush_texture_writes()? {
-            upload.wait(Duration::MAX)?;
-        }
+        let upload = dev.flush_texture_writes()?;
+        dev.wait(upload, Duration::MAX)?;
 
         let mut out = vec![0u8; size * count];
         println!(

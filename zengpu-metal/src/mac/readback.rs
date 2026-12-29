@@ -8,8 +8,8 @@ use std::time::Duration;
 use metal::{Buffer, MTLBlitOption, MTLOrigin, MTLResourceOptions, MTLSize, Texture};
 use objc::rc::autoreleasepool;
 use zengpu_hal::{
-    GpuError, GpuSubmission, GpuTextureReadback, MemoryUsage, ReadbackStats, Result, Submission,
-    SubmissionStatus, TextureRead, TextureReadback, TextureUsage, UsageError,
+    GpuError, GpuTextureReadback, MemoryUsage, Pending, ReadbackStats, Result, TextureRead,
+    TextureReadback, TextureUsage, UsageError,
 };
 
 use super::device::{MetalDevice, MetalSubmission};
@@ -70,16 +70,16 @@ impl ReadPool {
 }
 
 struct MetalTextureReadback {
-    work: Submission,
+    work: MetalSubmission,
     pool: Arc<ReadPool>,
     buffer: Buffer,
     /// Offset and length of each region.
     spans: Vec<(u64, usize)>,
 }
 
-impl GpuSubmission for MetalTextureReadback {
-    fn poll(&self) -> Result<SubmissionStatus> {
-        self.work.poll()
+impl Pending for MetalTextureReadback {
+    fn is_done(&self) -> Result<bool> {
+        self.work.is_done()
     }
 
     fn wait(&self, timeout: Duration) -> Result<()> {
@@ -114,7 +114,7 @@ impl GpuTextureReadback for MetalTextureReadback {
 impl Drop for MetalTextureReadback {
     fn drop(&mut self) {
         // a pending buffer is left to its command buffer, which keeps it alive
-        if matches!(self.work.poll(), Ok(SubmissionStatus::Complete)) {
+        if matches!(self.work.is_done(), Ok(true)) {
             self.pool.give(self.buffer.clone());
         }
     }
@@ -202,7 +202,7 @@ impl MetalDevice {
             .map(|s| (s.offset, s.layout.image_bytes as usize))
             .collect();
         Ok(Box::new(MetalTextureReadback {
-            work: MetalSubmission::boxed(&self.inner, vec![cmd]),
+            work: MetalSubmission::new(&self.inner, vec![cmd]),
             pool,
             buffer,
             spans,

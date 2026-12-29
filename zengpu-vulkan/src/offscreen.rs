@@ -589,9 +589,8 @@ mod zsl_parity_tests {
             }])
             .expect("queue");
         }
-        if let Some(sent) = dev.flush_texture_writes().expect("flush") {
-            sent.wait(Duration::from_secs(5)).expect("sent");
-        }
+        let sent = dev.flush_texture_writes().expect("flush");
+        dev.wait(sent, Duration::from_secs(5)).expect("sent");
     }
 
     fn read_layer(dev: &VulkanDevice, texture: TextureHandle, layer: u32) -> Vec<u8> {
@@ -603,18 +602,20 @@ mod zsl_parity_tests {
                 memory: MemoryUsage::Readback,
             })
             .expect("readback buffer");
-        dev.copy_texture_region_to_buffer(
-            texture,
-            TextureRegion {
-                layer,
-                ..TextureRegion::rect(0, 0, LAYER_SIZE, LAYER_SIZE)
-            },
-            buf,
-            0,
-            LAYER_SIZE * 4,
+        dev.wait(
+            dev.copy_texture_region_to_buffer(
+                texture,
+                TextureRegion {
+                    layer,
+                    ..TextureRegion::rect(0, 0, LAYER_SIZE, LAYER_SIZE)
+                },
+                buf,
+                0,
+                LAYER_SIZE * 4,
+            )
+            .expect("copy"),
+            Duration::from_secs(5),
         )
-        .expect("copy")
-        .wait(Duration::from_secs(5))
         .expect("done");
         let bytes = dev.read_buffer(buf, 0, len).expect("read");
         dev.destroy_buffer(buf);
@@ -635,10 +636,11 @@ mod zsl_parity_tests {
             assert_eq!(read_layer(&dev, small, layer), want, "layer {layer}");
         }
         let big = layer_texture(&dev, 16, copyable());
-        dev.copy_texture_layers(small, big, 8)
-            .expect("copy")
-            .wait(Duration::from_secs(5))
-            .expect("copied");
+        dev.wait(
+            dev.copy_texture_layers(small, big, 8).expect("copy"),
+            Duration::from_secs(5),
+        )
+        .expect("copied");
         write_layers(&dev, big, 8..16);
         for layer in 0..16 {
             let want = layer_color(layer).repeat((LAYER_SIZE * LAYER_SIZE) as usize);

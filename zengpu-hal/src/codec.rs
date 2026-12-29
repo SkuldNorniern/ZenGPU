@@ -57,7 +57,7 @@ impl<'a> ImageDecodeRequest<'a> {
 }
 
 /// Encode mip 0, layer 0 of an RGBA8Unorm 2D texture. An implementing backend
-/// owns its temporary output and returns encoded bytes through `ReadSubmission`.
+/// owns its temporary output and returns encoded bytes through `Readback`.
 /// Backend resources remain alive until completion, even if the caller drops
 /// the job. The limit applies to encoded output; overflow must fail, not truncate
 /// or return a successful partial image. Codec-specific settings are reserved

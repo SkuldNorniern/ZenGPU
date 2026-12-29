@@ -16,7 +16,7 @@ const OPEN_SUBMITS: usize = 32;
 pub(crate) struct Work {
     pub(crate) serial: u64,
     pub(crate) event: Arc<OwnedEvent>,
-    /// Staging of a copy between devices.
+    /// Staging of a host write or a copy between devices.
     pub(crate) _lease: Option<Arc<PinnedLease>>,
 }
 
@@ -37,7 +37,7 @@ impl Lane {
 impl HipCore {
     /// Closes finished work of each queue with at least `long` open submissions.
     pub(crate) fn reap(&self, long: usize) -> Result<()> {
-        for queue in [Queue::Main, Queue::Compute, Queue::Copy] {
+        for queue in Queue::ALL {
             let done = |work: &Work| self.reached(&work.event);
             for work in self.timeline.settle_done(queue, long, done)? {
                 self.finish(work.serial);
@@ -97,6 +97,13 @@ impl HipCore {
     /// are locked once per submit.
     pub(crate) fn submit(&self, queue: Queue, ops: &[Op<'_>], waits: &[Point]) -> Result<Point> {
         self.reap(OPEN_SUBMITS)?;
+        if queue == Queue::Upload && ops.is_empty() {
+            for work in self.before(queue, waits)? {
+                self.activate()?;
+                self.stream_wait(self.upload, &work.event)?;
+            }
+            return Ok(self.timeline.last(queue));
+        }
         let (queue, lane) = Lane::of(queue);
         let before = self.before(queue, waits)?;
         let mut touched = Vec::new();

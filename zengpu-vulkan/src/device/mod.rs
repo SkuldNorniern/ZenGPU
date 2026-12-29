@@ -7,7 +7,6 @@ use std::{
     mem,
     path::PathBuf,
     ptr::{copy_nonoverlapping, null, null_mut},
-    result::Result as StdResult,
     slice::from_raw_parts_mut,
     sync::{
         Arc, Mutex, OnceLock,
@@ -19,12 +18,11 @@ use std::{
 use ash::{Device, amd, ext, khr, nv, vk};
 use zengpu_hal::{
     Bindings, BufferDesc, BufferHandle, BufferUsage, CompareFn, ComputePipelineDesc, DeviceLimits,
-    DeviceRequest, DispatchOp, Features, FilterMode, Format, GpuDevice, GpuError, GpuSubmission,
-    GraphicsDevice, GraphicsPipelineDesc, HalCapabilities, Handle, MemoryBudget, MemoryUsage, Op,
+    DeviceRequest, DispatchOp, Features, FilterMode, Format, GpuDevice, GpuError, GraphicsDevice,
+    GraphicsPipelineDesc, HalCapabilities, Handle, MemoryBudget, MemoryUsage, Op, Pending,
     PipelineHandle, Point, PolygonMode, QueryPoolHandle, Queue, Result, SamplerDesc, SamplerHandle,
-    Scalar, ShaderDesc, ShaderHandle, ShaderSource, SlotMap, Submission, SubmissionStatus,
-    SurfaceConfig, TargetHandle, TexDim, TextureDesc, TextureHandle, TextureUsage, Timeline,
-    UsageError, WindowHandles, marker,
+    Scalar, ShaderDesc, ShaderHandle, ShaderSource, SlotMap, SurfaceConfig, TargetHandle, TexDim,
+    TextureDesc, TextureHandle, TextureUsage, Timeline, UsageError, WindowHandles, marker,
 };
 
 mod buffer_transfer;
@@ -390,7 +388,7 @@ pub struct VulkanDevice {
     pub(crate) inner: Arc<VulkanDeviceInner>,
     pub(crate) buffers: Arc<Mutex<SlotMap<marker::Buffer, VulkanBuffer>>>,
     pub(crate) textures: Arc<Mutex<SlotMap<marker::Texture, VulkanTexture>>>,
-    samplers: Arc<Mutex<SlotMap<marker::Sampler, vk::Sampler>>>,
+    samplers: Mutex<SlotMap<marker::Sampler, vk::Sampler>>,
     /// What `set_sampler` takes by itself: nearest, linear.
     default_samplers: [OnceLock<SamplerHandle>; 2],
     shaders: Mutex<SlotMap<marker::Shader, (vk::ShaderModule, bool, u32)>>,
@@ -400,14 +398,14 @@ pub struct VulkanDevice {
     pub(crate) query_pools: Arc<Mutex<SlotMap<marker::QueryPool, VulkanQueryPool>>>,
     bindless: BindlessState,
     /// In the slots of `bindless` nothing is bound to.
-    stand_in: Arc<StandIn>,
+    stand_in: StandIn,
     pipeline_cache: vk::PipelineCache,
     pipeline_cache_path: Option<PathBuf>,
     pub(crate) cmd_list_pool: Arc<CmdListPool>,
     /// Command buffers for the async queue's family.
     async_cmd_pool: Option<CmdListPool>,
     points: Timeline<compute::Work>,
-    fence_pool: Arc<FencePool>,
+    fence_pool: FencePool,
     lifetime: Arc<Mutex<VulkanLifetimeState>>,
     /// Staging of `read_textures`.
     read_pool: Arc<readback::ReadPool>,
@@ -424,7 +422,6 @@ pub struct VulkanDevice {
     failed_raw: Mutex<Vec<dispatch::RawSubmit>>,
     /// Lists from [`VulkanDevice::submit_list`] the GPU may still run.
     in_flight: Mutex<Vec<dispatch::RawSubmit>>,
-    orphans: Orphans,
     video_decoders: video::Decoders,
 }
 
@@ -432,24 +429,6 @@ unsafe impl Send for VulkanDevice {}
 unsafe impl Sync for VulkanDevice {}
 
 impl VulkanDevice {
-    /// Dropped submissions whose work is done. Drop them after unlocking: a drop can add to
-    /// this list.
-    pub(crate) fn reap_orphans(&self) {
-        let done: Vec<VulkanSubmission> = {
-            let mut orphans = self.orphans.lock().unwrap();
-            let (done, running): (Vec<_>, Vec<_>) =
-                mem::take(&mut *orphans).into_iter().partition(|orphan| {
-                    matches!(
-                        orphan.poll(),
-                        Ok(SubmissionStatus::Complete) | Err(GpuError::DeviceLost)
-                    )
-                });
-            *orphans = running;
-            done
-        };
-        drop(done);
-    }
-
     /// Marks the device lost as a driver reset would: `is_lost` reports it, surface acquire and
     /// present fail with `DeviceLost`. For testing recovery without hanging a GPU. No way back.
     pub fn simulate_loss(&self) {
@@ -588,7 +567,6 @@ impl Drop for VulkanDevice {
         }
         self.drain_in_flight(u64::MAX);
         self.settle_all();
-        self.reap_orphans();
         self.destroy_video_decoders();
         // destroyed while work ran: idle now, so free them before the device goes
         let deferred = self
@@ -624,9 +602,6 @@ impl Drop for VulkanDevice {
             if Arc::strong_count(&self.textures) > 1 {
                 outstanding.push("textures");
             }
-            if Arc::strong_count(&self.samplers) > 1 {
-                outstanding.push("samplers");
-            }
             if Arc::strong_count(&self.pipelines) > 1 {
                 outstanding.push("pipelines");
             }
@@ -638,9 +613,6 @@ impl Drop for VulkanDevice {
             }
             if Arc::strong_count(&self.cmd_list_pool) > 1 {
                 outstanding.push("cmd_list_pool");
-            }
-            if Arc::strong_count(&self.fence_pool) > 1 {
-                outstanding.push("fence_pool");
             }
             if Arc::strong_count(&self.lifetime) > 1 {
                 outstanding.push("lifetime");
@@ -1053,15 +1025,15 @@ mod tests {
                 bytes_per_row: 4,
             },
         ];
-        dev.write_textures(&writes)
-            .unwrap()
-            .wait(Duration::from_secs(5))
+        dev.wait(dev.write_textures(&writes).unwrap(), Duration::from_secs(5))
             .unwrap();
         let out = dev.create_buffer(rw_desc(32)).unwrap();
-        dev.copy_texture_region_to_buffer(tex, TextureRegion::rect(0, 0, 4, 2), out, 0, 16)
-            .unwrap()
-            .wait(Duration::from_secs(5))
-            .unwrap();
+        dev.wait(
+            dev.copy_texture_region_to_buffer(tex, TextureRegion::rect(0, 0, 4, 2), out, 0, 16)
+                .unwrap(),
+            Duration::from_secs(5),
+        )
+        .unwrap();
         let got = dev.read_buffer(out, 0, 32).unwrap();
         for (i, pixel) in got.as_chunks::<4>().0.iter().enumerate() {
             let expected = if i == 5 {
@@ -1137,9 +1109,9 @@ mod tests {
                 16,
             )
             .unwrap();
-        read.wait(Duration::from_secs(5)).unwrap();
-        wrote.wait(Duration::from_secs(5)).unwrap();
-        copied.wait(Duration::from_secs(5)).unwrap();
+        dev.wait(read, Duration::from_secs(5)).unwrap();
+        dev.wait(wrote, Duration::from_secs(5)).unwrap();
+        dev.wait(copied, Duration::from_secs(5)).unwrap();
         let px = dev.read_buffer(out, 0, 64).unwrap();
         let at = |x: usize, y: usize| {
             [
@@ -1162,56 +1134,6 @@ mod tests {
         };
         assert!(dev.write_textures(&[outside]).is_err());
         dev.destroy_buffer(src);
-        dev.destroy_buffer(out);
-        dev.destroy_texture(tex);
-    }
-
-    /// Dropping a pending submission hands it over instead of waiting. The next submit recycles it.
-    #[test]
-    fn dropping_pending_work_is_kept_until_done() {
-        let Some(dev) = try_device() else {
-            return;
-        };
-        let vk_dev = dev.as_any().downcast_ref::<VulkanDevice>().unwrap();
-        if !dev.capabilities().transfers.buffer_texture_copy {
-            return;
-        }
-        let tex = dev
-            .create_texture(TextureDesc {
-                width: 4096,
-                height: 4096,
-                depth: 1,
-                format: Format::Rgba8Unorm,
-                usage: TextureUsage::SAMPLED
-                    | TextureUsage::TRANSFER_SRC
-                    | TextureUsage::TRANSFER_DST,
-                samples: 1,
-                dimension: TexDim::D2,
-                mip_levels: 1,
-                array_layers: 1,
-            })
-            .unwrap();
-        let size = 4096 * 4096 * 4;
-        let out = dev.create_buffer(rw_desc(size)).unwrap();
-        let region = zengpu_hal::TextureRegion::rect(0, 0, 4096, 4096);
-        let copy = dev
-            .copy_texture_region_to_buffer(tex, region, out, 0, 4096 * 4)
-            .unwrap();
-        let pending = matches!(copy.poll(), Ok(SubmissionStatus::Pending));
-        drop(copy);
-        if pending {
-            assert_eq!(
-                vk_dev.orphans.lock().unwrap().len(),
-                1,
-                "kept, not waited for"
-            );
-        }
-        unsafe { vk_dev.inner.device.device_wait_idle().unwrap() };
-        vk_dev.reap_orphans();
-        assert!(
-            vk_dev.orphans.lock().unwrap().is_empty(),
-            "recycled once done"
-        );
         dev.destroy_buffer(out);
         dev.destroy_texture(tex);
     }
@@ -1253,10 +1175,10 @@ mod tests {
                 256 * 4,
             )
             .unwrap();
-        let mut frame_work: Vec<Submission> = Vec::new();
-        let mut status = read.poll().unwrap();
+        let mut frame_work: Vec<Point> = Vec::new();
+        let mut done = dev.is_done(read).unwrap();
         let mut frames = 0;
-        while status == SubmissionStatus::Pending {
+        while !done {
             frames += 1;
             assert!(frames < 100_000, "readback still pending");
             frame_work.push(
@@ -1268,14 +1190,14 @@ mod tests {
                 }])
                 .unwrap(),
             );
-            frame_work.retain(|work| work.poll().unwrap() == SubmissionStatus::Pending);
-            status = read.poll().unwrap();
+            frame_work.retain(|&point| !dev.is_done(point).unwrap());
+            done = dev.is_done(read).unwrap();
         }
         let mut back = vec![0u8; pixels.len()];
         dev.read_buffer_into(out, 0, &mut back).unwrap();
         assert!(back == pixels, "readback bytes differ from the upload");
         for work in frame_work {
-            work.wait(Duration::from_secs(5)).unwrap();
+            dev.wait(work, Duration::from_secs(5)).unwrap();
         }
         dev.destroy_buffer(out);
         dev.destroy_texture(scratch);
@@ -1478,21 +1400,24 @@ mod tests {
             data: &patch,
             bytes_per_row: 4 * texel,
         };
-        dev.write_textures(&[write])
-            .unwrap()
-            .wait(Duration::from_secs(5))
-            .unwrap();
+        dev.wait(
+            dev.write_textures(&[write]).unwrap(),
+            Duration::from_secs(5),
+        )
+        .unwrap();
         let size = u64::from(row * SIZE);
         let out = dev.create_buffer(rw_desc(size)).unwrap();
-        dev.copy_texture_region_to_buffer(
-            tex,
-            zengpu_hal::TextureRegion::rect(0, 0, SIZE, SIZE),
-            out,
-            0,
-            row,
+        dev.wait(
+            dev.copy_texture_region_to_buffer(
+                tex,
+                zengpu_hal::TextureRegion::rect(0, 0, SIZE, SIZE),
+                out,
+                0,
+                row,
+            )
+            .unwrap(),
+            Duration::from_secs(5),
         )
-        .unwrap()
-        .wait(Duration::from_secs(5))
         .unwrap();
         let got = dev.read_buffer(out, 0, size).unwrap();
         for y in 0..SIZE {
@@ -1752,9 +1677,18 @@ mod tests {
         let len = u64::from(row * h);
         let buf = device.create_buffer(rw_desc(len)).unwrap();
         device
-            .copy_texture_region_to_buffer(tex, TextureRegion::rect(0, 0, w, h), buf, 0, row)
-            .unwrap()
-            .wait(Duration::from_secs(5))
+            .wait(
+                device
+                    .copy_texture_region_to_buffer(
+                        tex,
+                        TextureRegion::rect(0, 0, w, h),
+                        buf,
+                        0,
+                        row,
+                    )
+                    .unwrap(),
+                Duration::from_secs(5),
+            )
             .unwrap();
         let raw = device.read_buffer(buf, 0, len).unwrap();
         device.destroy_buffer(buf);
@@ -3074,7 +3008,7 @@ mod tests {
         let serial = device.submit_list(list).unwrap();
         let data: Vec<u8> = (1..=16).collect();
         let write = device.submit_write_buffer(vertex, 0, &data).unwrap();
-        write.wait(Duration::from_secs(5)).unwrap();
+        device.wait(write, Duration::from_secs(5)).unwrap();
         device.wait_serial(serial).unwrap();
         assert_eq!(device.read_buffer(vertex, 0, 16).unwrap(), data);
         device.destroy_buffer(vertex);
@@ -3617,9 +3551,12 @@ mod tests {
         device.upload_texture_data(tex, &packed).unwrap();
         let buf = device.create_buffer(rw_desc(8)).unwrap();
         device
-            .copy_texture_region_to_buffer(tex, TextureRegion::rect(0, 0, 2, 1), buf, 0, 8)
-            .unwrap()
-            .wait(Duration::from_secs(5))
+            .wait(
+                device
+                    .copy_texture_region_to_buffer(tex, TextureRegion::rect(0, 0, 2, 1), buf, 0, 8)
+                    .unwrap(),
+                Duration::from_secs(5),
+            )
             .unwrap();
         assert_eq!(device.read_buffer(buf, 0, 8).unwrap(), packed);
         device.destroy_buffer(buf);
@@ -3666,9 +3603,12 @@ mod tests {
         device.upload_texture_data(tex, &block).unwrap();
         let buf = device.create_buffer(rw_desc(8)).unwrap();
         device
-            .copy_texture_region_to_buffer(tex, TextureRegion::rect(0, 0, 4, 4), buf, 0, 8)
-            .unwrap()
-            .wait(Duration::from_secs(5))
+            .wait(
+                device
+                    .copy_texture_region_to_buffer(tex, TextureRegion::rect(0, 0, 4, 4), buf, 0, 8)
+                    .unwrap(),
+                Duration::from_secs(5),
+            )
             .unwrap();
         assert_eq!(device.read_buffer(buf, 0, 8).unwrap(), block);
         device.destroy_buffer(buf);
@@ -4340,9 +4280,10 @@ mod tests {
             })
             .collect();
         device
-            .write_textures(&writes)
-            .unwrap()
-            .wait(Duration::from_secs(5))
+            .wait(
+                device.write_textures(&writes).unwrap(),
+                Duration::from_secs(5),
+            )
             .unwrap();
         for &texture in textures.iter().step_by(2) {
             device.destroy_texture(texture);
@@ -4361,9 +4302,10 @@ mod tests {
             })
             .collect();
         device
-            .write_textures(&writes)
-            .unwrap()
-            .wait(Duration::from_secs(5))
+            .wait(
+                device.write_textures(&writes).unwrap(),
+                Duration::from_secs(5),
+            )
             .unwrap();
         let output = device
             .create_buffer(BufferDesc {
@@ -4374,15 +4316,18 @@ mod tests {
             .unwrap();
         for (i, &texture) in textures.iter().enumerate().skip(1).step_by(2) {
             device
-                .copy_texture_region_to_buffer(
-                    texture,
-                    TextureRegion::rect(0, 0, 256, 256),
-                    output,
-                    0,
-                    1024,
+                .wait(
+                    device
+                        .copy_texture_region_to_buffer(
+                            texture,
+                            TextureRegion::rect(0, 0, 256, 256),
+                            output,
+                            0,
+                            1024,
+                        )
+                        .unwrap(),
+                    Duration::from_secs(5),
                 )
-                .unwrap()
-                .wait(Duration::from_secs(5))
                 .unwrap();
             assert_eq!(
                 device.read_buffer(output, 0, 256 * 256 * 4).unwrap(),
@@ -4659,27 +4604,25 @@ mod tests {
             data: &pixels,
             bytes_per_row: 256 * 4,
         };
-        let mut window: VecDeque<Submission> = VecDeque::new();
+        let mut window: VecDeque<Point> = VecDeque::new();
         for _ in 0..200 {
             let tex = dev.create_texture(desc).unwrap();
             window.push_back(dev.write_textures(&[write_full(tex)]).unwrap());
             dev.destroy_texture(tex);
             if window.len() == 8 {
-                window
-                    .pop_front()
-                    .unwrap()
-                    .wait(Duration::from_secs(5))
+                dev.wait(window.pop_front().unwrap(), Duration::from_secs(5))
                     .unwrap();
             }
         }
         for work in window {
-            work.wait(Duration::from_secs(5)).unwrap();
+            dev.wait(work, Duration::from_secs(5)).unwrap();
         }
         let fresh = dev.create_texture(desc).unwrap();
-        dev.write_textures(&[write_full(fresh)])
-            .unwrap()
-            .wait(Duration::from_secs(5))
-            .unwrap();
+        dev.wait(
+            dev.write_textures(&[write_full(fresh)]).unwrap(),
+            Duration::from_secs(5),
+        )
+        .unwrap();
         dev.destroy_texture(fresh);
     }
 
@@ -4742,10 +4685,12 @@ mod tests {
         let mut region = TextureRegion::rect(0, 0, 4, 4);
         region.mip_level = 1;
         let out = dev.create_buffer(rw_desc(4 * 4 * 4)).unwrap();
-        dev.copy_texture_region_to_buffer(tex, region, out, 0, 4 * 4)
-            .unwrap()
-            .wait(Duration::from_secs(5))
-            .unwrap();
+        dev.wait(
+            dev.copy_texture_region_to_buffer(tex, region, out, 0, 4 * 4)
+                .unwrap(),
+            Duration::from_secs(5),
+        )
+        .unwrap();
         assert!(
             dev.read_buffer(out, 0, 4 * 4 * 4)
                 .unwrap()
@@ -4839,10 +4784,12 @@ mod tests {
             let buf = dev.create_buffer(rw_desc(len)).unwrap();
             let mut region = TextureRegion::rect(0, 0, w, h);
             region.mip_level = level;
-            dev.copy_texture_region_to_buffer(tex, region, buf, 0, row)
-                .unwrap()
-                .wait(Duration::from_secs(5))
-                .unwrap();
+            dev.wait(
+                dev.copy_texture_region_to_buffer(tex, region, buf, 0, row)
+                    .unwrap(),
+                Duration::from_secs(5),
+            )
+            .unwrap();
             let raw = dev.read_buffer(buf, 0, len).unwrap();
             dev.destroy_buffer(buf);
             let want: [u8; 4] = colour.map(|c| (c * 255.0) as u8);
@@ -4969,10 +4916,12 @@ mod tests {
             let buf = dev.create_buffer(rw_desc(len)).unwrap();
             let mut region = TextureRegion::rect(0, 0, w, h);
             region.mip_level = level;
-            dev.copy_texture_region_to_buffer(tex, region, buf, 0, row)
-                .unwrap()
-                .wait(Duration::from_secs(5))
-                .unwrap();
+            dev.wait(
+                dev.copy_texture_region_to_buffer(tex, region, buf, 0, row)
+                    .unwrap(),
+                Duration::from_secs(5),
+            )
+            .unwrap();
             let raw = dev.read_buffer(buf, 0, len).unwrap();
             dev.destroy_buffer(buf);
             for texel in raw.as_chunks::<4>().0 {
@@ -5057,17 +5006,19 @@ mod tests {
         let layers = [1, 3];
         for layer in layers {
             let data = base(layer);
-            dev.write_textures(&[zengpu_hal::TextureWrite {
-                texture: tex,
-                region: TextureRegion {
-                    layer,
-                    ..TextureRegion::rect(0, 0, SIDE, SIDE)
-                },
-                data: &data,
-                bytes_per_row: SIDE * 4,
-            }])
-            .unwrap()
-            .wait(Duration::from_secs(5))
+            dev.wait(
+                dev.write_textures(&[zengpu_hal::TextureWrite {
+                    texture: tex,
+                    region: TextureRegion {
+                        layer,
+                        ..TextureRegion::rect(0, 0, SIDE, SIDE)
+                    },
+                    data: &data,
+                    bytes_per_row: SIDE * 4,
+                }])
+                .unwrap(),
+                Duration::from_secs(5),
+            )
             .unwrap();
             for level in 1..LEVELS {
                 let (src, dst) = (
@@ -5114,19 +5065,21 @@ mod tests {
                     let (w, row) = (side as u32, side as u32 * 4);
                     let len = u64::from(row * w);
                     let buf = dev.create_buffer(rw_desc(len)).unwrap();
-                    dev.copy_texture_region_to_buffer(
-                        texture,
-                        TextureRegion {
-                            layer,
-                            mip_level: level,
-                            ..TextureRegion::rect(0, 0, w, w)
-                        },
-                        buf,
-                        0,
-                        row,
+                    dev.wait(
+                        dev.copy_texture_region_to_buffer(
+                            texture,
+                            TextureRegion {
+                                layer,
+                                mip_level: level,
+                                ..TextureRegion::rect(0, 0, w, w)
+                            },
+                            buf,
+                            0,
+                            row,
+                        )
+                        .unwrap(),
+                        Duration::from_secs(5),
                     )
-                    .unwrap()
-                    .wait(Duration::from_secs(5))
                     .unwrap();
                     let got = dev.read_buffer(buf, 0, len).unwrap();
                     dev.destroy_buffer(buf);
@@ -5156,10 +5109,11 @@ mod tests {
                 array_layers: 2 * LAYERS,
             })
             .unwrap();
-        dev.copy_texture_layers(tex, big, LAYERS)
-            .unwrap()
-            .wait(Duration::from_secs(5))
-            .unwrap();
+        dev.wait(
+            dev.copy_texture_layers(tex, big, LAYERS).unwrap(),
+            Duration::from_secs(5),
+        )
+        .unwrap();
         check(big);
         dev.destroy_texture(big);
 
@@ -5786,8 +5740,8 @@ mod tests {
         let first = dev.submit_write_buffer(gpu, 0, &[1; 16]).unwrap();
         // overlapping, queued after the first: its bytes win where they meet
         let second = dev.submit_write_buffer(gpu, 8, &[2; 8]).unwrap();
-        second.wait(Duration::from_secs(5)).unwrap();
-        first.wait(Duration::from_secs(5)).unwrap();
+        dev.wait(second, Duration::from_secs(5)).unwrap();
+        dev.wait(first, Duration::from_secs(5)).unwrap();
         let read = dev.read_buffer(gpu, 0, 16).unwrap();
         assert_eq!(read, [[1; 8], [2; 8]].concat());
         assert!(dev.submit_write_buffer(gpu, 12, &[0; 8]).is_err());
@@ -5799,7 +5753,7 @@ mod tests {
             })
             .unwrap();
         let done = dev.submit_write_buffer(mapped, 0, &[7; 4]).unwrap();
-        assert_eq!(done.poll().unwrap(), zengpu_hal::SubmissionStatus::Complete);
+        assert!(dev.is_done(done).unwrap());
         dev.destroy_buffer(gpu);
         dev.destroy_buffer(mapped);
     }

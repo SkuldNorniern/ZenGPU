@@ -111,7 +111,7 @@ impl Decoder {
         lane: &VideoLane,
         units: &[&[u8]],
         planes: VideoPlanes,
-    ) -> Result<Submission> {
+    ) -> Result<Point> {
         let all = slices(units)?;
         let mut header = self.prepare(device, lane, units, all[0])?;
         let (sps, _) = self.sets.of(header.pps)?;

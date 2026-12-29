@@ -98,7 +98,7 @@ impl Decoder {
         lane: &VideoLane,
         units: &[&[u8]],
         planes: VideoPlanes,
-    ) -> Result<Submission> {
+    ) -> Result<Point> {
         match self {
             Self::H264(decoder) => decoder.decode(device, lane, units, planes),
             Self::Vp9(decoder) => decoder.decode(device, lane, units, planes),
@@ -177,7 +177,7 @@ impl VulkanDevice {
         handle: VideoDecoderHandle,
         units: &[&[u8]],
         planes: VideoPlanes,
-    ) -> Result<Submission> {
+    ) -> Result<Point> {
         let lane = self.video_lane()?;
         let decoder = self.video_decoder(handle)?;
         let mut decoder = decoder.lock().unwrap();

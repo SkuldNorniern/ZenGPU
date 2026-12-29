@@ -310,7 +310,7 @@ impl VulkanDevice {
             })?;
             (tex.image, tex.resting, tex.mip_levels, tex.array_layers)
         };
-        let (initialization, _) = self.one_shot_submit_tracked(&[], |dev, cmd| {
+        self.submit_transfer(&[], |dev, cmd| {
             let to_resting = vk::ImageMemoryBarrier {
                 old_layout: vk::ImageLayout::UNDEFINED,
                 new_layout: resting,
@@ -341,8 +341,7 @@ impl VulkanDevice {
             }
             Ok(())
         })?;
-        // Same queue as every later use: no host wait.
-        drop(initialization);
+        // same queue as every later use: no host wait
         if let Some(tex) = self.textures.lock().unwrap().get_mut(texture) {
             for layer in 0..layers {
                 for mip in 0..mips {
@@ -522,7 +521,7 @@ impl VulkanDevice {
                 targets.push((texture, tex.image, view, tex.mip_levels, tex.array_layers));
             }
         }
-        let (initialization, _) = self.one_shot_submit_tracked(&[], |dev, cmd| {
+        self.submit_transfer(&[], |dev, cmd| {
             let to_general: Vec<_> = targets
                 .iter()
                 .map(|&(_, image, _, levels, layers)| vk::ImageMemoryBarrier {
@@ -556,9 +555,7 @@ impl VulkanDevice {
             }
             Ok(())
         })?;
-        // Later uploads and kernels use the same queue. Keep the transition alive
-        // through the submission's orphan tracking instead of waiting on the host.
-        drop(initialization);
+        // later uploads and kernels use the same queue: no host wait
         let infos: Vec<_> = targets
             .iter()
             .map(|&(_, _, view, ..)| vk::DescriptorImageInfo {
