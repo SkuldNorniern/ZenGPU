@@ -25,10 +25,10 @@ av1 = ["dep:zengpu-video", "zengpu-video/av1"]
 [dependencies]
 zengpu-hal.workspace = true
 zen-window-handle.workspace = true
-log.workspace = true
 
 # Metal bindings: macOS / iOS only; not compiled on other platforms.
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
+log.workspace = true
 metal = "0.29"
 objc = "0.2"
 block = "0.1"
