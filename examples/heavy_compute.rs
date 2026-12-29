@@ -2,7 +2,7 @@ use std::env::var;
 use std::error::Error;
 use std::time::Instant;
 
-use zengpu::{BackendPreference, Buffer, Device, zsl};
+use zengpu::{Buffer, Device, zsl};
 
 zsl! {
     /// Naive f32 SGEMM, one thread per output, 16x16 workgroup.
@@ -37,17 +37,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let dim = env_u32("ZENGPU_HEAVY_DIM", 1024);
     let reps = env_u32("ZENGPU_HEAVY_REPS", 4);
 
-    let device = match var("ZENGPU_BACKEND")
-        .unwrap_or_default()
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "vulkan" => Device::open_on(BackendPreference::Vulkan),
-        "cuda" => Device::open_on(BackendPreference::Cuda),
-        "hip" => Device::open_on(BackendPreference::Hip),
-        "metal" => Device::open_on(BackendPreference::Metal),
-        _ => Device::open(),
-    }?;
+    let device = Device::open()?;
     eprintln!("ZenGPU heavy_compute on {:?}", device.backend());
 
     let m = dim as usize;

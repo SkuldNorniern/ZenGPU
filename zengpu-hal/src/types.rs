@@ -1,6 +1,9 @@
 //! Core value types shared across ZenGPU. No backend or consumer types.
 
 use core::ops::{BitOr, BitOrAssign};
+use core::str::FromStr;
+
+use crate::error::{GpuError, Result};
 
 /// `Auto` picks the best native backend. WebGPU is not a target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -21,6 +24,29 @@ pub enum BackendPreference {
     Dx12,
     /// Reserved for the unimplemented legacy OpenGL backend.
     OpenGl,
+}
+
+/// The name in any case, as a flag or a setting gives it.
+impl FromStr for BackendPreference {
+    type Err = GpuError;
+
+    fn from_str(name: &str) -> Result<Self> {
+        Ok(match name.to_ascii_lowercase().as_str() {
+            "auto" => Self::Auto,
+            "vulkan" => Self::Vulkan,
+            "cpu" => Self::Cpu,
+            "cuda" => Self::Cuda,
+            "metal" => Self::Metal,
+            "hip" => Self::Hip,
+            "dx12" => Self::Dx12,
+            "opengl" => Self::OpenGl,
+            _ => {
+                return Err(GpuError::Unsupported(format!(
+                    "no backend named {name:?}: auto, vulkan, cuda, metal, hip or cpu"
+                )));
+            }
+        })
+    }
 }
 
 /// How the host waits for device work. Backends without a choice ignore it.

@@ -31,8 +31,9 @@ let output = dst.read()?;
 ```
 
 The same code runs on every backend: `zsl!` compiles each kernel to SPIR-V, HIP, CUDA and MSL, and
-`Device::open` takes the first GPU it finds. `Device::open_on` takes one of a backend you name, and
-`Instance` lists them all.
+`Device::open` takes the first GPU it finds. `ZENGPU_BACKEND=cuda` in the environment makes it take
+that backend, `Device::open_on` names one in code, and `Instance` lists them all. Raw work goes
+through the same device, so it follows the same choice.
 
 - **`Buffer`, `Texture`, `Image`** free themselves, and wait for the GPU by themselves.
 - **`Batch`** puts many kernel calls in one submit.

@@ -1,3 +1,4 @@
+use std::env;
 use std::fmt::{Debug, Formatter, Result as FmtResult};
 use std::sync::Arc;
 use std::time::Duration;
@@ -27,27 +28,36 @@ impl DeviceRef for Device {
 
 impl Device {
     /// The first GPU that opens, of the backends this build has: Metal, Vulkan, CUDA, HIP. A
-    /// software one only where there is no other. To choose, see [`crate::Instance`].
+    /// software one only where there is no other. To list and choose, see [`crate::Instance`].
+    ///
+    /// `ZENGPU_BACKEND` in the environment, say `cuda`, takes that backend and no other.
     ///
     /// # Errors
     ///
     /// Tells why each backend was no use.
     pub fn open() -> Result<Self> {
+        match env::var("ZENGPU_BACKEND") {
+            Ok(name) if !name.is_empty() => Self::open_on(name.parse()?),
+            _ => Self::open_on(BackendPreference::Auto),
+        }
+    }
+
+    /// The first device of `backend`, whatever `ZENGPU_BACKEND` says. `Auto` picks as
+    /// [`Self::open`] does. A `--backend` flag of your own parses into [`BackendPreference`].
+    ///
+    /// # Errors
+    ///
+    /// Fails if the backend's Cargo feature is off, its driver is missing or it has no device.
+    pub fn open_on(backend: BackendPreference) -> Result<Self> {
+        if backend != BackendPreference::Auto {
+            return instance::open_first(&[backend]);
+        }
         instance::open_first(&[
             BackendPreference::Metal,
             BackendPreference::Vulkan,
             BackendPreference::Cuda,
             BackendPreference::Hip,
         ])
-    }
-
-    /// The first device of `backend`.
-    ///
-    /// # Errors
-    ///
-    /// Fails if the backend's Cargo feature is off, its driver is missing or it has no device.
-    pub fn open_on(backend: BackendPreference) -> Result<Self> {
-        instance::open_first(&[backend])
     }
 
     /// Whether the GPU has reached `point`. Never waits.
