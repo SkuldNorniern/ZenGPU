@@ -164,6 +164,7 @@ pub(super) fn create_bindless_layout(
     storage_capacity: u32,
     lv_cap: u32,
     (u64_table, array_capacity): (bool, u32),
+    unused_while_pending: bool,
 ) -> Result<vk::DescriptorSetLayout> {
     let storage_table = storage_capacity + lv_cap;
     let mut bindings = vec![
@@ -223,11 +224,12 @@ pub(super) fn create_bindless_layout(
             ..Default::default()
         });
     }
-    let binding_flags = vec![
-        vk::DescriptorBindingFlags::PARTIALLY_BOUND
-            | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND;
-        bindings.len()
-    ];
+    let mut flags =
+        vk::DescriptorBindingFlags::PARTIALLY_BOUND | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND;
+    if unused_while_pending {
+        flags |= vk::DescriptorBindingFlags::UPDATE_UNUSED_WHILE_PENDING;
+    }
+    let binding_flags = vec![flags; bindings.len()];
     let mut flags_info = vk::DescriptorSetLayoutBindingFlagsCreateInfo {
         binding_count: binding_flags.len() as u32,
         p_binding_flags: binding_flags.as_ptr(),
@@ -252,6 +254,7 @@ pub(super) fn create_bindless(
     dev: &ash::Device,
     limits: DeviceLimits,
     atomic_u64: bool,
+    unused_while_pending: bool,
 ) -> Result<BindlessState> {
     let tables = typed_table_count(atomic_u64);
     let (mut buf_cap, mut tex_cap, mut stor_cap) = bindless_capacities(limits, tables)?;
@@ -273,6 +276,7 @@ pub(super) fn create_bindless(
             stor_cap,
             lv_cap,
             (atomic_u64, arr_cap),
+            unused_while_pending,
         )?;
 
         let push_range = vk::PushConstantRange {

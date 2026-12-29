@@ -40,6 +40,7 @@ mod loss;
 mod open;
 mod readback;
 mod resources;
+mod stand_in;
 mod submission;
 mod transfer;
 // with no codec on, the decode path is never reached
@@ -53,6 +54,7 @@ use bindless::*;
 #[cfg(test)]
 use open::SHARED_QUEUES_ONLY;
 pub(crate) use open::{physical_device_limits, queue_family};
+use stand_in::{StandIn, Tables};
 use submission::*;
 pub(crate) use submission::{ListRef, VulkanLifetimeState};
 
@@ -398,6 +400,8 @@ pub struct VulkanDevice {
     pub(crate) render_targets: Arc<Mutex<SlotMap<marker::RenderTarget, VulkanRenderTarget>>>,
     pub(crate) query_pools: Arc<Mutex<SlotMap<marker::QueryPool, VulkanQueryPool>>>,
     bindless: BindlessState,
+    /// In the slots of `bindless` nothing is bound to.
+    stand_in: Arc<StandIn>,
     pipeline_cache: vk::PipelineCache,
     pipeline_cache_path: Option<PathBuf>,
     pub(crate) cmd_list_pool: Arc<CmdListPool>,
@@ -479,7 +483,7 @@ impl VulkanDevice {
             &self.textures,
             &self.samplers,
             &self.pipelines,
-            &self.bindless.level_slots,
+            (&self.bindless.level_slots, &self.stand_in),
             ready,
         );
     }
@@ -596,7 +600,7 @@ impl Drop for VulkanDevice {
             &self.textures,
             &self.samplers,
             &self.pipelines,
-            &self.bindless.level_slots,
+            (&self.bindless.level_slots, &self.stand_in),
             deferred,
         );
         let _ = self.recover_raw_waits();
@@ -731,6 +735,7 @@ impl Drop for VulkanDevice {
             self.inner
                 .device
                 .destroy_descriptor_set_layout(self.bindless.layout, None);
+            self.stand_in.destroy();
         }
     }
 }
@@ -4604,6 +4609,59 @@ mod tests {
             })
             .unwrap();
         dev.destroy_texture(tex);
+    }
+
+    /// Slots of freed memory lose the device when they are read.
+    #[test]
+    fn a_freed_slot_reads_zeros() {
+        const LOOK_FS: zengpu_shader::ZslShader = zengpu_shader::zsl!(
+            push P { was: u32 }
+            fragment fs(@location(0) uv: f32x2, tex: textures, gone: device buffer<f32>, p: P) -> f32x4 {
+                f32x4(tex[p.was].sample(uv).r, gone[0], gone[1000], 1.0)
+            }
+        );
+        let Some(dev) = try_graphics_device() else {
+            return;
+        };
+        let device = vulkan(&dev);
+        let format = Format::Rgba32Float;
+        let (out, target) = render_target(device, format, 2, 2);
+        let pipeline = quad_pipeline(device, &LOOK_FS, format, None);
+        let sampler = device.create_sampler(SamplerDesc::default()).unwrap();
+        // large ones, their memory goes back to the driver
+        const SIDE: u32 = 4096;
+        let texture = plain_texture(device, Format::Rgba8Unorm, SIDE, SIDE);
+        let ones = vec![0xFF; (SIDE * SIDE * 4) as usize];
+        device.upload_texture_data(texture, &ones).unwrap();
+        let was = device.bind_texture(texture, sampler).unwrap();
+        let gone = device
+            .create_buffer(BufferDesc {
+                size: 64 << 20,
+                usage: BufferUsage::STORAGE,
+                memory: MemoryUsage::Upload,
+            })
+            .unwrap();
+        let ones = 1.0f32.to_le_bytes().repeat(1024);
+        device.write_buffer(gone, 0, &ones).unwrap();
+        let look = || {
+            // a buffer is its slot behind the scalars
+            let slots = [Scalar::U32(was), Scalar::U32(gone.index())];
+            let load = LoadOp::Clear([0.5; 4]);
+            draw_quad(device, target, load, pipeline, &slots, (2, 2));
+            read_texels(device, out, format, 2, 2)
+        };
+        assert_texels(format, &look(), &[[1.0; 4]; 4]);
+        // one goes while work is out, the other after it
+        let serial = device.inner.serials.next();
+        device.destroy_texture(texture);
+        device.inner.serials.complete(serial);
+        device.collect_garbage();
+        device.wait_idle().unwrap();
+        device.destroy_buffer(gone);
+        assert_texels(format, &look(), &[[0.0, 0.0, 0.0, 1.0]; 4]);
+        device.destroy_pipeline(pipeline);
+        device.destroy_texture(out);
+        device.destroy_sampler(sampler);
     }
 
     #[test]

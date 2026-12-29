@@ -583,6 +583,7 @@ impl VulkanDevice {
         }
         let mut level_slots = self.bindless.level_slots.lock().unwrap();
         for level in views {
+            self.stand_in.replace_level(&level);
             level_slots.release(level.slot);
             unsafe { self.inner.device.destroy_image_view(level.view, None) };
         }
@@ -605,6 +606,7 @@ impl VulkanDevice {
             if level.layer != layer {
                 return true;
             }
+            self.stand_in.replace_level(level);
             level_slots.release(level.slot);
             unsafe { self.inner.device.destroy_image_view(level.view, None) };
             false

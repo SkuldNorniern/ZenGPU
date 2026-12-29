@@ -289,7 +289,11 @@ impl VulkanDevice {
         if shader_atomic_float && needs_graphics {
             dynamic_rendering_feat.p_next = &mut atomic_float_feat as *mut _ as *mut c_void;
         }
+        // slots are written while lists that do not read them are out
+        let unused_while_pending =
+            supported_v12.descriptor_binding_update_unused_while_pending == vk::TRUE;
         let mut vk12 = vk::PhysicalDeviceVulkan12Features {
+            descriptor_binding_update_unused_while_pending: on(unused_while_pending),
             shader_storage_buffer_array_non_uniform_indexing: vk::TRUE,
             shader_sampled_image_array_non_uniform_indexing: vk::TRUE,
             descriptor_binding_storage_buffer_update_after_bind: vk::TRUE,
@@ -571,7 +575,16 @@ impl VulkanDevice {
             &inner.device,
             inner.limits,
             inner.features.contains(Features::ATOMIC_U64),
+            unused_while_pending,
         )?;
+        let tables = Tables {
+            buffers: bindless.buffer_capacity,
+            textures: bindless.texture_capacity,
+            arrays: bindless.array_capacity,
+            storage: bindless.storage_capacity + bindless.level_view_capacity,
+            u64_table: bindless.u64_table,
+        };
+        let stand_in = Arc::new(StandIn::new(&inner, bindless.set, tables)?);
         let cmd_list_pool = Arc::new(CmdListPool::new(Arc::clone(&inner), queue_family)?);
         let async_family = inner
             .async_lane
@@ -617,7 +630,7 @@ impl VulkanDevice {
         };
 
         let read_pool = readback::ReadPool::new(Arc::clone(&inner));
-        Ok(Self {
+        let device = Self {
             inner,
             buffers: Arc::new(Mutex::new(SlotMap::new())),
             textures: Arc::new(Mutex::new(SlotMap::new())),
@@ -627,6 +640,7 @@ impl VulkanDevice {
             render_targets: Arc::new(Mutex::new(SlotMap::new())),
             query_pools: Arc::new(Mutex::new(SlotMap::new())),
             bindless,
+            stand_in,
             pipeline_cache,
             pipeline_cache_path,
             cmd_list_pool,
@@ -643,7 +657,13 @@ impl VulkanDevice {
             in_flight: Mutex::new(Vec::new()),
             orphans: Arc::default(),
             video_decoders: Mutex::default(),
-        })
+        };
+        device.one_shot_submit(|_, cmd| {
+            device.stand_in.record_clear(cmd);
+            Ok(())
+        })?;
+        device.stand_in.fill();
+        Ok(device)
     }
 
     pub(crate) fn new(

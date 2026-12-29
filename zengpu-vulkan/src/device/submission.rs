@@ -255,6 +255,7 @@ pub(super) struct VulkanSubmission {
     pub(super) samplers: Arc<Mutex<SlotMap<marker::Sampler, vk::Sampler>>>,
     pub(super) pipelines: Arc<Mutex<SlotMap<marker::Pipeline, VulkanPipeline>>>,
     pub(super) level_slots: Arc<Mutex<LevelSlots>>,
+    pub(super) stand_in: Arc<StandIn>,
     pub(super) lifetime: Arc<Mutex<VulkanLifetimeState>>,
     pub(super) orphans: Orphans,
     pub(super) state: Mutex<VulkanSubmissionState>,
@@ -299,7 +300,7 @@ impl VulkanSubmission {
             &self.textures,
             &self.samplers,
             &self.pipelines,
-            &self.level_slots,
+            (&self.level_slots, &self.stand_in),
             deferred,
         );
     }
@@ -392,6 +393,7 @@ impl VulkanSubmission {
             samplers: Arc::clone(&self.samplers),
             pipelines: Arc::clone(&self.pipelines),
             level_slots: Arc::clone(&self.level_slots),
+            stand_in: Arc::clone(&self.stand_in),
             lifetime: Arc::clone(&self.lifetime),
             orphans: Arc::clone(&self.orphans),
             state: Mutex::new(state),
@@ -477,12 +479,13 @@ pub(super) fn destroy_deferred_vulkan(
     textures: &Mutex<SlotMap<marker::Texture, VulkanTexture>>,
     samplers: &Mutex<SlotMap<marker::Sampler, vk::Sampler>>,
     pipelines: &Mutex<SlotMap<marker::Pipeline, VulkanPipeline>>,
-    level_slots: &Mutex<LevelSlots>,
+    (level_slots, stand_in): (&Mutex<LevelSlots>, &StandIn),
     deferred: Vec<DeferredVulkanResource>,
 ) {
     for resource in deferred {
         match resource {
             DeferredVulkanResource::Buffer(index, buffer) => {
+                stand_in.replace_buffer(index, &buffer);
                 unsafe {
                     if !buffer.mapped.is_null() {
                         inner.device.unmap_memory(buffer.memory);
@@ -493,6 +496,7 @@ pub(super) fn destroy_deferred_vulkan(
                 buffers.lock().unwrap().release_retired(index);
             }
             DeferredVulkanResource::Texture(index, texture) => {
+                stand_in.replace_texture(index, &texture);
                 {
                     let mut slots = level_slots.lock().unwrap();
                     for level in &texture.level_views {

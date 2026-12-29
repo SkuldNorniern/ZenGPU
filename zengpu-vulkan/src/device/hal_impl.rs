@@ -565,6 +565,7 @@ impl GpuDevice for VulkanDevice {
                 }
             }
         } else if let Some(buf) = buffers.remove(buffer) {
+            self.stand_in.replace_buffer(buffer.index(), &buf);
             unsafe {
                 if !buf.mapped.is_null() {
                     self.inner.device.unmap_memory(buf.memory);
@@ -742,6 +743,7 @@ impl GpuDevice for VulkanDevice {
             bound_textures[texture.index() as usize] = false;
         }
         if let Some(tex) = tex {
+            self.stand_in.replace_texture(texture.index(), &tex);
             {
                 let mut level_slots = self.bindless.level_slots.lock().unwrap();
                 for level in &tex.level_views {
