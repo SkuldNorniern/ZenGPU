@@ -74,6 +74,9 @@ More in [`examples/`](examples/).
 Rust 1.88 or newer. Vulkan needs a driver with descriptor indexing, and on macOS
 `brew install vulkan-loader molten-vk`. Metal needs nothing extra.
 
+Vulkan validation is off unless asked for, with `ZENGPU_VALIDATION=1` or
+`Instance::builder().validation(true)`.
+
 ## License
 
 [Apache-2.0](LICENSE)

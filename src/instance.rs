@@ -30,6 +30,7 @@ impl Instance {
                 unavailable: Vec::new(),
             },
             wait: WaitPolicy::default(),
+            validation: false,
         }
     }
 
@@ -87,6 +88,8 @@ impl Instance {
 pub struct InstanceBuilder {
     instance: Instance,
     wait: WaitPolicy,
+    #[cfg_attr(not(feature = "vulkan"), allow(dead_code))]
+    validation: bool,
 }
 
 impl InstanceBuilder {
@@ -96,23 +99,34 @@ impl InstanceBuilder {
         self
     }
 
+    /// Runs Vulkan backends added after this under the Khronos validation layer, if installed. Off
+    /// by default in every build. `ZENGPU_VALIDATION=1` or `0` in the environment wins over this.
+    pub fn validation(mut self, on: bool) -> Self {
+        self.validation = on;
+        self
+    }
+
     /// Vulkan with surface and swapchain extensions, for windowed apps. Headless compute uses
     /// [`Self::vulkan`].
     #[cfg(feature = "vulkan")]
     pub fn vulkan_with_surface(self) -> Self {
-        self.add(
-            BackendPreference::Vulkan,
-            zengpu_vulkan::VulkanInstance::new_with_surface(),
-        )
+        let instance = if self.validation {
+            zengpu_vulkan::VulkanInstance::new_with_surface_validated()
+        } else {
+            zengpu_vulkan::VulkanInstance::new_with_surface()
+        };
+        self.add(BackendPreference::Vulkan, instance)
     }
 
     /// Headless Vulkan.
     #[cfg(feature = "vulkan")]
     pub fn vulkan(self) -> Self {
-        self.add(
-            BackendPreference::Vulkan,
-            zengpu_vulkan::VulkanInstance::new(),
-        )
+        let instance = if self.validation {
+            zengpu_vulkan::VulkanInstance::new_validated()
+        } else {
+            zengpu_vulkan::VulkanInstance::new()
+        };
+        self.add(BackendPreference::Vulkan, instance)
     }
 
     /// CUDA. Without a driver it has no adapters.

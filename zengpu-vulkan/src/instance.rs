@@ -18,13 +18,13 @@ use zengpu_hal::{
 
 use crate::adapter::VulkanAdapter;
 
-/// Validation costs every call, so release builds only turn it on when asked, with
-/// `ZENGPU_VALIDATION=1`. Debug builds turn it on when the layer is there, unless it is `0`.
-fn validation_asked() -> bool {
+/// Never on by itself, debug builds included: some SDK layers crash the program they check.
+/// `ZENGPU_VALIDATION` set to `1` or `0` wins over what the code asked for.
+fn validation_wanted(asked: bool) -> bool {
     match env::var("ZENGPU_VALIDATION").as_deref() {
         Ok("1") => true,
         Ok("0") => false,
-        _ => cfg!(debug_assertions),
+        _ => asked,
     }
 }
 
@@ -113,7 +113,7 @@ fn load_entry() -> zengpu_hal::Result<Entry> {
 }
 
 impl VulkanInstance {
-    fn create(surface_extensions: bool) -> zengpu_hal::Result<Self> {
+    fn create(surface_extensions: bool, validation: bool) -> zengpu_hal::Result<Self> {
         let entry = load_entry()?;
 
         let app_info = vk::ApplicationInfo {
@@ -138,9 +138,12 @@ impl VulkanInstance {
             })
         };
 
-        let want_validation = validation_asked()
-            && has_layer(b"VK_LAYER_KHRONOS_validation")
-            && has_ext(ext::debug_utils::NAME);
+        let asked = validation_wanted(validation);
+        let want_validation =
+            asked && has_layer(b"VK_LAYER_KHRONOS_validation") && has_ext(ext::debug_utils::NAME);
+        if asked && !want_validation {
+            log::warn!("[zengpu-vulkan] validation asked for, but its layer is not installed");
+        }
 
         let mut ext_names: Vec<*const c_char> = Vec::new();
         let mut layer_names: Vec<*const c_char> = Vec::new();
@@ -261,12 +264,22 @@ impl VulkanInstance {
 
     /// Compute-only instance (no surface/display extensions).
     pub fn new() -> zengpu_hal::Result<Self> {
-        Self::create(false)
+        Self::create(false, false)
     }
 
     /// Instance with surface extensions, required for presenting to windows.
     pub fn new_with_surface() -> zengpu_hal::Result<Self> {
-        Self::create(true)
+        Self::create(true, false)
+    }
+
+    /// [`Self::new`] with the Khronos validation layer, if installed. Messages go to `log`.
+    pub fn new_validated() -> zengpu_hal::Result<Self> {
+        Self::create(false, true)
+    }
+
+    /// [`Self::new_with_surface`] with the Khronos validation layer, if installed.
+    pub fn new_with_surface_validated() -> zengpu_hal::Result<Self> {
+        Self::create(true, true)
     }
 
     /// First adapter as a concrete `VulkanAdapter`, or `None`. Use it, not `enumerate_adapters`, to
