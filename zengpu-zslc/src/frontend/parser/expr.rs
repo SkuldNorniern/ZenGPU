@@ -24,12 +24,14 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    /// `expr`, taking on `ty` where it is an untyped literal and `ty` is `u64` or `f64`.
+    /// `expr`, taking on `ty` where it is an untyped literal and `ty` is `i32`, `u64` or `f64`.
     pub(super) fn literal_as(&mut self, expr: IrExpr, ty: TypeId) -> IrExpr {
         if ty == self.types.u64_id() {
             widen_u64_literal(expr)
         } else if ty == self.types.f64_id() {
             widen_f64_literal(expr)
+        } else if ty == self.types.i32_id() {
+            signed_literal(expr)
         } else {
             expr
         }
@@ -807,5 +809,19 @@ impl<'a> Parser<'a> {
             return self.err(format!("{}() does not take f64 values", func.name()));
         }
         Ok(())
+    }
+}
+
+/// `3` and `-3` as `i32`, anything else as it is.
+fn signed_literal(expr: IrExpr) -> IrExpr {
+    match expr {
+        IrExpr::LitU32(_) => IrExpr::Builtin {
+            func: BuiltinFn::I32,
+            args: vec![expr],
+        },
+        IrExpr::Neg(value) if matches!(*value, IrExpr::LitU32(_)) => {
+            IrExpr::Neg(Box::new(signed_literal(*value)))
+        }
+        _ => expr,
     }
 }
