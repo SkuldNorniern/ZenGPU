@@ -104,6 +104,50 @@ impl VulkanDevice {
         Ok(any)
     }
 
+    /// The last open point of `lane` whose serial is at most `serial`.
+    fn point_before(&self, lane: Lane, serial: u64) -> Result<Option<Point>> {
+        let last = self.points.last(lane.queue());
+        let open = self.points.up_to(last)?;
+        let count = open.partition_point(|work| work.serial <= serial);
+        let later = (open.len() - count) as u64;
+        Ok((count > 0).then(|| self.points.at(lane.queue(), last.value() - later)))
+    }
+
+    /// Waits for the async work that uses buffer slot `index`. What is left runs on the main
+    /// queue, so a copy submitted there follows it. Takes table locks.
+    pub(super) fn wait_async_use(&self, index: u32) -> Result<()> {
+        if self.inner.async_lane.is_none() || self.points.last(Queue::Compute) == Point::DONE {
+            return Ok(());
+        }
+        let used = self.lifetime.lock().unwrap().last_use(index);
+        if let Some(serial) = used
+            && let Some(point) = self.point_before(Lane::Async, serial)?
+        {
+            self.wait_point(point, Duration::MAX)?;
+        }
+        Ok(())
+    }
+
+    /// Waits for all work that uses buffer slot `index`, so the host may touch its memory. Takes
+    /// table locks.
+    pub(super) fn wait_use(&self, index: u32) -> Result<()> {
+        if !self.slot_busy(index) {
+            return Ok(());
+        }
+        self.wait_async_use(index)?;
+        let used = self.lifetime.lock().unwrap().last_use(index);
+        if let Some(serial) = used
+            && let Some(point) = self.point_before(Lane::Main, serial)?
+        {
+            self.wait_point(point, Duration::MAX)?;
+        }
+        if self.slot_busy(index) {
+            // used by a list, a frame or a transfer, which have no point: they end before this does
+            self.one_shot_submit(|_, _| Ok(()))?;
+        }
+        Ok(())
+    }
+
     /// For a device with no work left running: settles all, reached or not.
     pub(super) fn settle_all(&self) {
         for lane in [Lane::Main, Lane::Async] {

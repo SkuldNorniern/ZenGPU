@@ -525,6 +525,7 @@ impl VulkanDevice {
                     vk::AccessFlags::TRANSFER_WRITE,
                     access,
                 );
+                barrier::before_write(dev, cmd, dst, offset, data.len() as u64);
                 unsafe {
                     dev.cmd_update_buffer(cmd, dst, offset, data);
                     barrier::submit(
@@ -562,6 +563,7 @@ impl VulkanDevice {
                         vk::AccessFlags::TRANSFER_WRITE,
                         access,
                     );
+                    barrier::before_write(dev, cmd, dst, dst_offset, len);
                     unsafe {
                         dev.cmd_copy_buffer(
                             cmd,

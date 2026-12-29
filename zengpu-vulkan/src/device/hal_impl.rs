@@ -355,14 +355,10 @@ impl GpuDevice for VulkanDevice {
     }
 
     fn write_buffer(&self, buffer: BufferHandle, offset: u64, data: &[u8]) -> Result<()> {
+        self.settle_host_access(buffer)?;
         let buffers = self.buffers.lock().unwrap();
         self.recover_raw_waits()?;
         let buf = buffers.get(buffer).ok_or_else(|| stale(buffer, &buffers))?;
-        if self.slot_busy(buffer.index()) {
-            return Err(GpuError::InvalidUsage(UsageError::BindingMismatch(
-                "write_buffer cannot change a buffer pending GPU work still uses".into(),
-            )));
-        }
 
         let start = offset as usize;
         let end = start.checked_add(data.len()).ok_or_else(|| {
@@ -390,14 +386,10 @@ impl GpuDevice for VulkanDevice {
     }
 
     fn read_buffer(&self, buffer: BufferHandle, offset: u64, len: u64) -> Result<Vec<u8>> {
+        self.settle_host_access(buffer)?;
         let buffers = self.buffers.lock().unwrap();
         self.recover_raw_waits()?;
         let buf = buffers.get(buffer).ok_or_else(|| stale(buffer, &buffers))?;
-        if self.slot_busy(buffer.index()) {
-            return Err(GpuError::InvalidUsage(UsageError::BindingMismatch(
-                "read_buffer cannot read a buffer pending GPU work still uses".into(),
-            )));
-        }
 
         if !buf.usage.contains(BufferUsage::READBACK) {
             return Err(GpuError::InvalidUsage(UsageError::MissingUsage {
@@ -432,14 +424,10 @@ impl GpuDevice for VulkanDevice {
     }
 
     fn read_buffer_into(&self, buffer: BufferHandle, offset: u64, dst: &mut [u8]) -> Result<()> {
+        self.settle_host_access(buffer)?;
         let buffers = self.buffers.lock().unwrap();
         self.recover_raw_waits()?;
         let buf = buffers.get(buffer).ok_or_else(|| stale(buffer, &buffers))?;
-        if self.slot_busy(buffer.index()) {
-            return Err(GpuError::InvalidUsage(UsageError::BindingMismatch(
-                "read_buffer_into cannot read a buffer pending GPU work still uses".into(),
-            )));
-        }
         if !buf.usage.contains(BufferUsage::READBACK) {
             return Err(GpuError::InvalidUsage(UsageError::MissingUsage {
                 resource: "buffer",

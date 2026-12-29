@@ -210,6 +210,11 @@ impl VulkanLifetimeState {
             .is_some_and(|serial| *serial > completed)
     }
 
+    /// Serial of the last work that used buffer slot `index`, if it may still run.
+    pub(super) fn last_use(&self, index: u32) -> Option<u64> {
+        self.buffer_use.get(&index).copied()
+    }
+
     /// Keeps the latest serial: lanes number submissions and record them in either order.
     pub(crate) fn mark_used(&mut self, indices: &[u32], serial: u64) {
         for &index in indices {

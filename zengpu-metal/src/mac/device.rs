@@ -791,17 +791,6 @@ impl MetalDevice {
         Ok(())
     }
 
-    /// Fails while async work uses the buffer. Its contents belong to the GPU until done.
-    fn ensure_not_busy(&self, index: u32, op: &str) -> Result<()> {
-        if self.is_busy(index)? {
-            return Err(UsageError::BindingMismatch(format!(
-                "metal: {op} cannot touch a buffer pending GPU work still uses"
-            ))
-            .into());
-        }
-        Ok(())
-    }
-
     fn in_bounds(offset: u64, len: u64, size: u64) -> Result<()> {
         match offset.checked_add(len) {
             Some(end) if end <= size => Ok(()),
@@ -1428,19 +1417,8 @@ impl GpuDevice for MetalDevice {
         self.is_busy(buffer.index()).unwrap_or(false)
     }
 
-    fn submit_write_buffer(
-        &self,
-        buffer: BufferHandle,
-        offset: u64,
-        data: &[u8],
-    ) -> Result<Submission> {
-        self.wait_for_slot(buffer.index())?;
-        self.write_buffer(buffer, offset, data)?;
-        Ok(Box::new(zengpu_hal::CompletedSubmission))
-    }
-
     fn write_buffer(&self, buffer: BufferHandle, offset: u64, data: &[u8]) -> Result<()> {
-        self.ensure_not_busy(buffer.index(), "write_buffer")?;
+        self.wait_for_slot(buffer.index())?;
         let buffers = lock(&self.inner.buffers)?;
         let b = buffers
             .get(buffer)
@@ -1465,7 +1443,7 @@ impl GpuDevice for MetalDevice {
     }
 
     fn read_buffer_into(&self, buffer: BufferHandle, offset: u64, dst: &mut [u8]) -> Result<()> {
-        self.ensure_not_busy(buffer.index(), "read_buffer")?;
+        self.wait_for_slot(buffer.index())?;
         let buffers = lock(&self.inner.buffers)?;
         let b = buffers
             .get(buffer)
@@ -1955,7 +1933,7 @@ impl GpuDevice for MetalDevice {
             | ShaderSource::Hip(_)
             | ShaderSource::CudaSrc(_) => {
                 return Err(GpuError::Unsupported(
-                    "metal: only ShaderSource::Msl is supported (use zsl!().msl)".into(),
+                    "metal: only ShaderSource::Msl is supported (use zsl_shader!().msl)".into(),
                 ));
             }
         };

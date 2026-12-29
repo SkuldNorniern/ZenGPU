@@ -100,6 +100,22 @@ fn copy_span(offset: u64, len: u64, size: u64) -> Result<(u64, u64, usize)> {
 impl VulkanDevice {
     /// Copies `data` into its own staging buffer and queues the copy into `target`, without
     /// waiting. A buffer the host maps is written straight away. Later submits see the data.
+    /// Holds a blocking read or write back until the work that uses `buffer` is done. Mapped
+    /// memory is touched right after. Other memory goes through a copy on the main queue, which
+    /// follows what runs there without a wait.
+    pub(super) fn settle_host_access(&self, buffer: BufferHandle) -> Result<()> {
+        let mapped = {
+            let buffers = self.buffers.lock().unwrap();
+            let buffer = buffers.get(buffer).ok_or_else(|| stale(buffer, &buffers))?;
+            !buffer.mapped.is_null()
+        };
+        if mapped {
+            self.wait_use(buffer.index())
+        } else {
+            self.wait_async_use(buffer.index())
+        }
+    }
+
     pub(super) fn submit_write_buffer_impl(
         &self,
         target: BufferHandle,
@@ -152,6 +168,7 @@ impl VulkanDevice {
         unsafe {
             copy_nonoverlapping(data.as_ptr(), storage.buffer.mapped, data.len());
         }
+        self.wait_async_use(target.index())?;
         let buffers = self.buffers.lock().unwrap();
         let output = buffers
             .get(target)
@@ -166,27 +183,10 @@ impl VulkanDevice {
             None,
             |device, cmd| {
                 let (users, access) = barrier::buffer_users(graphics);
-                // Earlier work on this range is done before it changes. Earlier readers are
-                // unknown here, so the source stage stays broad.
-                let before = barrier::buffer(
-                    output,
-                    offset,
-                    len,
-                    vk::AccessFlags::MEMORY_WRITE,
-                    vk::AccessFlags::TRANSFER_WRITE,
-                );
+                barrier::before_write(device, cmd, output, offset, len);
                 let after =
                     barrier::buffer(output, offset, len, vk::AccessFlags::TRANSFER_WRITE, access);
                 unsafe {
-                    barrier::submit(
-                        device,
-                        cmd,
-                        vk::PipelineStageFlags::ALL_COMMANDS,
-                        vk::PipelineStageFlags::TRANSFER,
-                        &[],
-                        &[before],
-                        &[],
-                    );
                     device.cmd_copy_buffer(
                         cmd,
                         input,
@@ -258,6 +258,7 @@ impl VulkanDevice {
                 "readback memory is not host visible".into(),
             ));
         }
+        self.wait_async_use(source.index())?;
         let buffers = self.buffers.lock().unwrap();
         validate(&buffers)?;
         let input = buffers.get(source).expect("source was validated").buffer;

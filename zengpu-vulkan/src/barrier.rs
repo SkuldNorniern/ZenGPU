@@ -59,6 +59,36 @@ pub(crate) fn buffer(
     }
 }
 
+/// Orders a transfer write of `offset..offset + size` after all earlier work on the queue. What
+/// used the range before is unknown here, so the source stays broad.
+pub(crate) fn before_write(
+    dev: &Device,
+    cmd: vk::CommandBuffer,
+    dst: vk::Buffer,
+    offset: u64,
+    size: u64,
+) {
+    let range = buffer(
+        dst,
+        offset,
+        size,
+        vk::AccessFlags::MEMORY_WRITE,
+        vk::AccessFlags::TRANSFER_WRITE,
+    );
+    // SAFETY: callers pass the command buffer they are recording.
+    unsafe {
+        submit(
+            dev,
+            cmd,
+            vk::PipelineStageFlags::ALL_COMMANDS,
+            vk::PipelineStageFlags::TRANSFER,
+            &[],
+            &[range],
+            &[],
+        );
+    }
+}
+
 /// Image barrier for one subresource, with a layout change.
 pub(crate) fn image(
     image: vk::Image,
