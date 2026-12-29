@@ -1942,6 +1942,7 @@ mod kernel_calls {
             for i in 0..3 { p.pos[i] = p.pos[i] + way.by[i] }
             if p.pos[1] < 0.0 { p.hits = p.hits + 1 }
             p.side = p.side * step.side
+            if p.hits == 5 { p.side = -7 }
             p.turn[1][0] = p.turn[0][1]
             out[id.x] = p
             out[id.x].turn[id.x % 2][1] = 9.0
@@ -1960,6 +1961,21 @@ mod kernel_calls {
             all[id.x] = p
             barrier()
             atomic_add(all[0].hits, 1)
+        }
+
+        /// `at` picks what goes past its end.
+        @workgroup_size(4)
+        kernel stray(x: device buffer<f32>, all: device mut buffer<Particle>, n: u32, at: u32, id: global_id) {
+            shared near: array<f32, 4>
+            let own: array<f32, 3>
+            let i = id.x
+            if i < n && x[i] > 0.0 { all[i].hits = 1 }
+            if at == 1 { all[0].pos[0] = x[i + 7] }
+            if at == 2 { all[i * 5].side = 3 }
+            if at == 3 { near[i + 2] = 1.0 }
+            if at == 4 { own[i] = 1.0 all[0].pos[1] = own[0] }
+            if at == 5 { let p = all[i + 9] all[0] = p }
+            if at == 6 { atomic_add(all[i + 6].hits, 1) }
         }
 
         fn squared(out v: f32) { v = v * v }
@@ -2023,6 +2039,8 @@ mod kernel_calls {
         let device = &device;
         items_run_once_each_and_nothing_past_them(device);
         structs_keep_their_layout(device);
+        #[cfg(feature = "index-checks")]
+        an_index_past_the_end_is_named(device);
         whole_groups_share_memory(device);
         a_batch_runs_in_order(device);
         a_batch_waits_for_another_queue(device);
@@ -2117,6 +2135,57 @@ mod kernel_calls {
         near(at(&picture, 1.25), 0.0);
     }
 
+    #[cfg(feature = "index-checks")]
+    fn an_index_past_the_end_is_named(device: &Arc<dyn GpuDevice>) {
+        use zengpu_hal::UsageError;
+
+        let stray = stray::kernel(device).unwrap();
+        let x = Buffer::from_slice(device, &[1.0f32; 8]).unwrap();
+        let blank = Particle {
+            pos: [0.0; 3],
+            hits: 0,
+            side: 0,
+            turn: [[0.0; 2]; 2],
+        };
+        let all = Buffer::from_slice(device, &[blank; 9]).unwrap();
+        let args = |n, at| stray::Args {
+            x: &x,
+            all: &all,
+            n,
+            at,
+        };
+        // more threads than values, which its own `i < n` keeps out
+        stray.run_groups(4, args(8, 0)).unwrap();
+        assert_eq!(all.read().unwrap()[7].hits, 1);
+        for (at, name, first, len) in [
+            (1, "x", 8, 8),
+            (2, "all", 10, 9),
+            (3, "near", 4, 4),
+            (4, "own", 3, 3),
+            (5, "all", 9, 9),
+            (6, "all", 9, 9),
+        ] {
+            let failed = stray.run_groups(1, args(4, at)).unwrap_err();
+            let GpuError::InvalidUsage(UsageError::IndexOutOfRange {
+                kernel: "stray",
+                name: said,
+                index,
+                len: past,
+                thread: [thread, 0, 0],
+            }) = failed
+            else {
+                panic!("{at}: {failed}");
+            };
+            assert_eq!((said, past), (name, len), "{at}");
+            assert!(index >= first && thread < 4, "{at}: {index} in {thread}");
+        }
+        let mut batch = Batch::new(device);
+        batch.run_groups(&stray, 1, args(4, 0)).unwrap();
+        batch.run_groups(&stray, 1, args(4, 1)).unwrap();
+        let failed = batch.submit().unwrap_err().to_string();
+        assert!(failed.contains("kernel `stray`: `x["), "{failed}");
+    }
+
     fn structs_keep_their_layout(device: &Arc<dyn GpuDevice>) {
         let particle = |i: u32| {
             let at = i as f32;
@@ -2150,7 +2219,7 @@ mod kernel_calls {
                 let mut p = particle(pick);
                 p.pos = [p.pos[0] + 1.0, p.pos[1] - 2.0, 0.75];
                 p.hits += u32::from(p.pos[1] < 0.0);
-                p.side *= -3;
+                p.side = if p.hits == 5 { -7 } else { p.side * -3 };
                 p.turn[1][0] = p.turn[0][1];
                 p.turn[i % 2][1] = 9.0;
                 p

@@ -59,6 +59,9 @@ routines are in ZenBLAS.
 - **ZSL:** compute, vertex and fragment shaders, with subgroups, atomics, `f16`, `bf16`, `f64` and
   cooperative matrices. Rust structs with `#[derive(ZslType)]` are types there too. No modules or
   recursion yet. What each backend takes is in the `zengpu-shader` docs.
+- **Index checks:** with the `index-checks` feature a kernel that leaves a buffer is an error, as
+  `` kernel `fall`: `all[1007]` is past its 1000, in thread [7, 0, 0] ``. For debugging; off, it costs
+  nothing.
 
 ## Examples
 

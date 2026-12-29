@@ -39,6 +39,17 @@
 //! [`ZslShader::into_compiled`] gives a [`CompiledModule`]. A missing backend returns
 //! [`BackendUnavailable`], never a substituted artifact.
 //!
+//! # Index checks
+//!
+//! With the `index-checks` feature the kernels of [`zsl!`] check what they index: buffers, and
+//! shared and private arrays. A call then waits, and is an error that names the first thread to
+//! leave one, as `` kernel `fall`: `all[1007]` is past its 1000, in thread [7, 0, 0] ``. Such a read
+//! gets the last element, and such a write does nothing. It is for debugging: it costs a wait for
+//! each call and a compare for each access, and nothing at all when off.
+//!
+//! Not checked: [`Kernel::pipeline`] and [`ZslShader`] on the raw HAL, matrix tiles, `copy_async`,
+//! `load_u32_at`, and an array field of a struct in a buffer, whose neighbours are in range too.
+//!
 //! # Language
 //!
 //! Compute, vertex and fragment entry points take bindless buffers and push constants, and use vectors,
@@ -159,6 +170,8 @@ extern crate self as zengpu_shader;
 
 mod batch;
 mod buffer;
+#[cfg(feature = "index-checks")]
+mod checks;
 mod device;
 mod kernel;
 #[cfg(feature = "runtime")]
@@ -463,6 +476,8 @@ pub use zengpu_zsl::{ZslType, zsl, zsl_shader};
 /// For code the macros generate. Semver-exempt; do not use directly.
 #[doc(hidden)]
 pub mod _zsl_priv {
+    #[cfg(feature = "index-checks")]
+    pub use super::checks::{Checked, CheckedPlace};
     pub use super::device::SharedDevice;
     pub use super::kernel::{Bind, Bound};
     pub use zengpu_hal::{Bf16, F16, Pod, Result, Scalar};

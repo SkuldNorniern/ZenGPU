@@ -22,6 +22,8 @@ hip = ["zengpu-zslc/hip"]
 cuda = ["zengpu-zslc/cuda"]
 metal = ["zengpu-zslc/metal"]
 dx = ["zengpu-zslc/dx"]
+# A second version of each `zsl!` kernel that checks its indices.
+index-checks = []
 # Enables every emitter in the glue and in zengpu-zslc (whose test suite these gate).
 test-all-backends = ["spirv", "hip", "cuda", "metal", "zengpu-zslc/test-all-backends"]
 

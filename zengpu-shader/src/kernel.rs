@@ -10,6 +10,8 @@ use zengpu_hal::{
 };
 
 use crate::ZslShader;
+#[cfg(feature = "index-checks")]
+use crate::checks::{Checked, Report};
 use crate::device::{DeviceRef, SharedDevice, invalid};
 
 /// Most scalars one call can pass: more than any backend's push constants hold.
@@ -21,6 +23,14 @@ pub trait KernelDef: 'static {
     #[doc(hidden)]
     type Bound: Bind;
     const SHADER: ZslShader;
+    /// The version that checks its indices.
+    #[cfg(feature = "index-checks")]
+    #[doc(hidden)]
+    const CHECKED: Checked;
+    /// Length of each buffer.
+    #[cfg(feature = "index-checks")]
+    #[doc(hidden)]
+    fn lens(args: &Self::Args<'_>) -> Vec<usize>;
     #[doc(hidden)]
     fn bind(args: &Self::Args<'_>, device: &SharedDevice) -> Result<Self::Bound>;
 }
@@ -35,6 +45,9 @@ pub trait ItemKernel: KernelDef {
     /// The kernel with threads past the last item idle. `None` where a workgroup is one thread.
     #[doc(hidden)]
     const EDGE: Option<ZslShader>;
+    #[cfg(feature = "index-checks")]
+    #[doc(hidden)]
+    const CHECKED_EDGE: Option<ZslShader>;
 }
 
 /// Slots and scalars of one call.
@@ -129,6 +142,8 @@ impl Launch {
 pub struct Kernel<D: KernelDef> {
     device: SharedDevice,
     pipeline: Owned<marker::Pipeline, SharedDevice>,
+    #[cfg(feature = "index-checks")]
+    checked: Owned<marker::Pipeline, SharedDevice>,
     /// Built the first time the items do not fill the last workgroup.
     edge: OnceLock<Owned<marker::Pipeline, SharedDevice>>,
     def: PhantomData<fn() -> D>,
@@ -139,6 +154,8 @@ impl<D: KernelDef> Kernel<D> {
         let device = Arc::clone(device.shared());
         Ok(Self {
             pipeline: build(&device, &D::SHADER)?,
+            #[cfg(feature = "index-checks")]
+            checked: build(&device, const { &D::CHECKED.shader })?,
             edge: OnceLock::new(),
             device,
             def: PhantomData,
@@ -185,13 +202,28 @@ impl<D: KernelDef> Kernel<D> {
         *self.pipeline
     }
 
+    /// What calls run.
+    fn whole(&self) -> PipelineHandle {
+        #[cfg(feature = "index-checks")]
+        return *self.checked;
+        #[cfg(not(feature = "index-checks"))]
+        return *self.pipeline;
+    }
+
+    /// Where a call with `args` says what went wrong.
+    #[cfg(feature = "index-checks")]
+    pub(crate) fn report(&self, args: &D::Args<'_>) -> Result<Report> {
+        let checked = const { &D::CHECKED };
+        Report::new(&self.device, D::SHADER.name, checked, D::lens(args))
+    }
+
     pub(crate) fn device(&self) -> &SharedDevice {
         &self.device
     }
 
     pub(crate) fn over_groups(&self, groups: impl Count) -> Result<Launch> {
         Ok(Launch {
-            pipeline: *self.pipeline,
+            pipeline: self.whole(),
             grid: counts(groups)?,
             ends: ([Scalar::U32(0); 3], 0),
         })
@@ -204,7 +236,7 @@ impl<D: KernelDef> Kernel<D> {
         let block = const { D::SHADER.block };
         let items = counts(items)?;
         let mut launch = Launch {
-            pipeline: *self.pipeline,
+            pipeline: self.whole(),
             grid: from_fn(|axis| items[axis].div_ceil(block[axis])),
             ends: ([Scalar::U32(0); 3], 0),
         };
@@ -227,9 +259,12 @@ impl<D: KernelDef> Kernel<D> {
         if let Some(edge) = self.edge.get() {
             return Ok(**edge);
         }
+        #[cfg(feature = "index-checks")]
+        let edge: &Option<ZslShader> = const { &D::CHECKED_EDGE };
+        #[cfg(not(feature = "index-checks"))]
         let edge: &Option<ZslShader> = const { &D::EDGE };
         let Some(shader) = edge else {
-            return Ok(*self.pipeline);
+            return Ok(self.whole());
         };
         let built = build(&self.device, shader)?;
         // of two threads that build it at once, one keeps its own
@@ -253,12 +288,23 @@ impl<D: KernelDef> Kernel<D> {
             all[own..own + ends.len()].copy_from_slice(ends);
             bindings.scalars = &all[..own + ends.len()];
         }
+        #[cfg(feature = "index-checks")]
+        let report = self.report(args)?;
+        #[cfg(feature = "index-checks")]
+        let buffers = [bindings.buffers, &[report.slot(&self.device)?]].concat();
+        #[cfg(feature = "index-checks")]
+        {
+            bindings.buffers = &buffers;
+        }
         let op = Op::Dispatch(DispatchOp {
             pipeline: launch.pipeline,
             bindings,
             grid: launch.grid,
         });
-        self.device.submit(Queue::Main, &[op], &[])
+        let done = self.device.submit(Queue::Main, &[op], &[])?;
+        #[cfg(feature = "index-checks")]
+        report.check(&self.device, done)?;
+        Ok(done)
     }
 }
 

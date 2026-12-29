@@ -47,6 +47,16 @@ pub enum UsageError {
     BindingMismatch(String),
     /// A command where it can't be recorded: outside its pass, with nothing bound, or past a limit.
     Recording(String),
+    /// A kernel read or wrote past an end, as `index-checks` found.
+    IndexOutOfRange {
+        kernel: &'static str,
+        /// The buffer or array.
+        name: &'static str,
+        index: u32,
+        len: usize,
+        /// `global_id` of the thread, the first to say so.
+        thread: [u32; 3],
+    },
 }
 
 #[derive(Debug)]
@@ -92,6 +102,16 @@ impl Display for UsageError {
                 f,
                 "stale handle (index {index}, gen {expected_gen} != slot gen {actual_gen}) \
                 : use after free"
+            ),
+            UsageError::IndexOutOfRange {
+                kernel,
+                name,
+                index,
+                len,
+                thread,
+            } => write!(
+                f,
+                "kernel `{kernel}`: `{name}[{index}]` is past its {len}, in thread {thread:?}"
             ),
             UsageError::MissingUsage { resource, needed } => {
                 write!(f, "{resource} was created without {needed} usage")

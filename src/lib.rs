@@ -12,6 +12,7 @@
 //! | `cpu`     | no      | CPU reference backend for conformance tests. |
 //! | `hip`     | no      | HIP/ROCm backend (AMD, compute only). |
 //! | `zsl-runtime` | no  | Kernels built at runtime: kernels with parameters changed, or ZSL text. |
+//! | `index-checks` | no | For debugging: a kernel that leaves a buffer is an error that says where. |
 //!
 //! # Easy and raw
 //!

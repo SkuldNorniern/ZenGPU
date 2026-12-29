@@ -100,8 +100,16 @@ pub struct Item {
     /// Byte offset of the name.
     pub at: usize,
     pub shader: Shader,
-    /// Params that are structs, or buffers of them, and the struct's name.
-    pub structs: Vec<(String, String)>,
+    pub structs: Vec<StructUse>,
+}
+
+/// A param that is a struct, or a buffer or shared array of them.
+pub struct StructUse {
+    pub name: String,
+    /// The struct's name.
+    pub of: String,
+    /// Elements one takes of the buffer or array.
+    pub words: u32,
 }
 
 /// Every entry point in `src`, in order. They share its constants, push blocks and functions.

@@ -4,6 +4,7 @@
 pub mod arena;
 pub mod binding;
 pub mod capability;
+pub mod checks;
 pub mod escape;
 pub mod items;
 pub mod layout;

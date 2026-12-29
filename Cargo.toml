@@ -92,6 +92,8 @@ metal = ["zengpu-metal", "zengpu-shader/metal"]
 hip = ["zengpu-hip", "zengpu-shader/hip"]
 # Compile ZSL text at runtime, for kernels shaped from device queries.
 zsl-runtime = ["zengpu-shader/runtime"]
+# `zsl!` kernels check every index, and `run` waits and says what went wrong. For debugging.
+index-checks = ["zengpu-shader/index-checks"]
 
 [dependencies]
 zengpu-hal.workspace = true

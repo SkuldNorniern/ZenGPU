@@ -24,6 +24,8 @@ metal = ["zengpu-zsl/metal", "zengpu-zslc?/metal"]
 dx = ["zengpu-zsl/dx", "zengpu-zslc?/dx"]
 # ZSL text compiled at runtime, for kernels shaped from device queries.
 runtime = ["dep:zengpu-zslc"]
+# `zsl!` kernels check every index, and `run` waits and says what went wrong. For debugging.
+index-checks = ["zengpu-zsl/index-checks"]
 
 [dependencies]
 zengpu-zsl = { path = "../zengpu-zsl", version = "0.2.0" }

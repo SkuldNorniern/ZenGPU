@@ -7,6 +7,8 @@ use zengpu_hal::{
 };
 
 use crate::buffer::Buffer;
+#[cfg(feature = "index-checks")]
+use crate::checks::Report;
 use crate::device::{DeviceRef, SharedDevice, foreign, same};
 use crate::kernel::{Bind, Count, ItemKernel, Kernel, KernelDef, Launch};
 
@@ -40,6 +42,8 @@ pub struct Batch<'a> {
     slots: Vec<u32>,
     scalars: Vec<Scalar>,
     steps: Vec<Step>,
+    #[cfg(feature = "index-checks")]
+    reports: Vec<Report>,
 }
 
 impl<'a> Batch<'a> {
@@ -49,6 +53,8 @@ impl<'a> Batch<'a> {
             slots: Vec::new(),
             scalars: Vec::new(),
             steps: Vec::new(),
+            #[cfg(feature = "index-checks")]
+            reports: Vec::new(),
         }
     }
 
@@ -109,7 +115,12 @@ impl<'a> Batch<'a> {
     /// `waits` put this after work of another one, so pass the points of what wrote the inputs.
     pub fn submit_on(self, queue: Queue, waits: &[Point]) -> Result<Point> {
         let ops: Vec<Op<'_>> = self.steps.iter().map(|step| self.op(step)).collect();
-        self.device.submit(queue, &ops, waits)
+        let done = self.device.submit(queue, &ops, waits)?;
+        #[cfg(feature = "index-checks")]
+        for report in &self.reports {
+            report.check(self.device, done)?;
+        }
+        Ok(done)
     }
 
     fn push<D: KernelDef>(
@@ -128,6 +139,13 @@ impl<'a> Batch<'a> {
         let bindings = bound.bindings();
         let (slot, scalar) = (self.slots.len(), self.scalars.len());
         self.slots.extend_from_slice(bindings.buffers);
+        #[cfg(feature = "index-checks")]
+        {
+            let report = kernel.report(args)?;
+            self.slots.push(report.slot(self.device)?);
+            self.reports.push(report);
+        }
+        let buffers = self.slots.len() - slot;
         self.slots.extend_from_slice(bindings.textures);
         self.slots.extend_from_slice(bindings.images);
         self.scalars.extend_from_slice(bindings.scalars);
@@ -136,7 +154,7 @@ impl<'a> Batch<'a> {
             pipeline: launch.pipeline,
             grid: launch.grid,
             slots: slot..self.slots.len(),
-            buffers: bindings.buffers.len(),
+            buffers,
             textures: bindings.textures.len(),
             scalars: scalar..self.scalars.len(),
         });

@@ -5,7 +5,8 @@ use std::fmt::Write;
 
 use proc_macro::{Delimiter, Group, Ident, Span, TokenStream, TokenTree};
 
-use zengpu_zslc::frontend::parser::{Item, Shader};
+use zengpu_zslc::frontend::parser::{Item, Shader, StructUse};
+use zengpu_zslc::ir::checks::checked;
 use zengpu_zslc::ir::items::edge;
 use zengpu_zslc::ir::types::{FloatFormat, IntWidth, Signedness, Type, TypeId};
 use zengpu_zslc::ir::{Module, Param, ParamKind};
@@ -26,7 +27,12 @@ pub fn expand(input: TokenStream) -> Result<TokenStream, Stop> {
             block.literal(item, &block.params)?
         );
         if let Shader::Compute(module) = &item.shader {
-            code.push_str(&call(module, &item.structs).map_err(failed)?);
+            let checks = if cfg!(feature = "index-checks") {
+                checks(&block, item, module)?
+            } else {
+                String::new()
+            };
+            code.push_str(&call(module, &item.structs, &checks).map_err(failed)?);
             code.push_str(&items(&block, item, module)?);
         }
         out.extend(
@@ -48,7 +54,7 @@ pub fn expand(input: TokenStream) -> Result<TokenStream, Stop> {
 
 /// Struct types as `kernel` names them, given from outside its module: that cannot see into a
 /// function the macro is called in.
-fn types(kernel: &str, structs: &[(String, String)]) -> Result<String, String> {
+fn types(kernel: &str, structs: &[StructUse]) -> Result<String, String> {
     if structs.is_empty() {
         return Ok(String::new());
     }
@@ -63,12 +69,12 @@ fn types(kernel: &str, structs: &[(String, String)]) -> Result<String, String> {
     ))
 }
 
-fn struct_names(structs: &[(String, String)]) -> BTreeSet<&str> {
-    structs.iter().map(|(_, name)| name.as_str()).collect()
+fn struct_names(structs: &[StructUse]) -> BTreeSet<&str> {
+    structs.iter().map(|used| used.of.as_str()).collect()
 }
 
 /// The kernel's `Args` and how they bind.
-fn call(module: &Module, structs: &[(String, String)]) -> Result<String, String> {
+fn call(module: &Module, structs: &[StructUse], checks: &str) -> Result<String, String> {
     let mut fields = String::new();
     // one list for each of the four kinds of binding
     let [mut buffers, mut textures, mut images, mut scalars] = [const { Vec::new() }; 4];
@@ -76,8 +82,8 @@ fn call(module: &Module, structs: &[(String, String)]) -> Result<String, String>
     let mut last = None;
     let struct_of = |param: &Param| {
         let name = param.name.split('.').next()?;
-        let found = structs.iter().find(|(param, _)| param == name);
-        found.map(|(_, of)| of.as_str())
+        let found = structs.iter().find(|used| used.name == name);
+        found.map(|used| used.of.as_str())
     };
     for param in &module.entry.params {
         if !names.insert(&param.name) {
@@ -152,6 +158,7 @@ fn call(module: &Module, structs: &[(String, String)]) -> Result<String, String>
             type Args<'a> = Args{lifetime};
             type Bound = ::zengpu_shader::_zsl_priv::Bound<{}, {}, {}, {}>;
             const SHADER: ::zengpu_shader::ZslShader = SHADER;
+            {checks}
             #[inline]
             fn bind(args: &Args{elided}, device: &::zengpu_shader::_zsl_priv::SharedDevice)
                 -> ::zengpu_shader::_zsl_priv::Result<Self::Bound>
@@ -183,25 +190,81 @@ fn items(block: &Block, item: &Item, module: &Module) -> Result<String, Failure>
     let Ok(edge) = edge(module) else {
         return Ok(String::new());
     };
-    let shader = if edge.entry.params.len() == module.entry.params.len() {
-        "::core::option::Option::None".into()
-    } else {
-        let edge = Item {
-            name: item.name.clone(),
-            vis: String::new(),
-            at: item.at,
-            shader: Shader::Compute(edge),
-            structs: Vec::new(),
-        };
-        format!(
-            "::core::option::Option::Some({})",
-            block.literal(&edge, "")?
-        )
+    let some = |module: Module| {
+        let literal = version(block, item, module)?;
+        Ok::<_, Failure>(format!("::core::option::Option::Some({literal})"))
     };
+    let none = || "::core::option::Option::None".to_string();
+    let has_edge = edge.entry.params.len() != module.entry.params.len();
+    let mut consts = String::new();
+    if cfg!(feature = "index-checks") {
+        let checked = if has_edge {
+            some(checked(&edge).0)?
+        } else {
+            none()
+        };
+        let _ = write!(
+            consts,
+            "const CHECKED_EDGE: ::core::option::Option<::zengpu_shader::ZslShader> = {checked};"
+        );
+    }
+    let shader = if has_edge { some(edge)? } else { none() };
     Ok(format!(
         "impl ::zengpu_shader::ItemKernel for Def {{
             const EDGE: ::core::option::Option<::zengpu_shader::ZslShader> = {shader};
+            {consts}
         }}"
+    ))
+}
+
+/// Another version of `item`'s kernel, as a `ZslShader` literal.
+fn version(block: &Block, item: &Item, module: Module) -> Result<String, Failure> {
+    let version = Item {
+        name: item.name.clone(),
+        vis: String::new(),
+        at: item.at,
+        shader: Shader::Compute(module),
+        structs: Vec::new(),
+    };
+    block.literal(&version, "")
+}
+
+/// The kernel's checked version, and what its messages need.
+fn checks(block: &Block, item: &Item, module: &Module) -> Result<String, Failure> {
+    let (checked, found) = checked(module);
+    let mut places = String::new();
+    for place in found {
+        let words = item.structs.iter().find(|used| used.name == place.name);
+        let words = words.map_or(1, |used| used.words);
+        let len = place.len.map(|len| len / words);
+        // a shadowing `let` has a name of its own
+        let name = place
+            .name
+            .strip_prefix("__shadow")
+            .map_or(place.name.as_str(), |name| {
+                name.split_once('_').map_or(name, |(_, name)| name)
+            });
+        let _ = write!(
+            places,
+            "::zengpu_shader::_zsl_priv::CheckedPlace {{
+                name: {name:?}, words: {words}, len: ::core::option::Option::{len:?},
+            }}, "
+        );
+    }
+    let mut lens = String::new();
+    for param in &module.entry.params {
+        if matches!(param.kind, ParamKind::Buffer { .. }) {
+            let at = || block.source.span(item.at);
+            let name = ident_text(&param.name).map_err(|msg| (msg, at()))?;
+            let _ = write!(lens, "args.{name}.len(), ");
+        }
+    }
+    let shader = version(block, item, checked)?;
+    Ok(format!(
+        "const CHECKED: ::zengpu_shader::_zsl_priv::Checked = ::zengpu_shader::_zsl_priv::Checked {{
+            shader: {shader}, places: &[{places}],
+        }};
+        fn lens(args: &Self::Args<'_>) -> ::std::vec::Vec<usize> {{ ::std::vec![{lens}] }}"
     ))
 }
 

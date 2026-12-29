@@ -151,7 +151,7 @@ impl<'a> Parser<'a> {
         name: String,
         local_size: [u32; 3],
         occupancy: Occupancy,
-    ) -> Result<(Module, Vec<(String, String)>), ParseError> {
+    ) -> Result<(Module, Vec<StructUse>), ParseError> {
         let mut ctx = Ctx {
             buffers: HashMap::new(),
             scalars: HashMap::new(),
@@ -168,13 +168,18 @@ impl<'a> Parser<'a> {
             structs: HashMap::new(),
         };
         let params = self.parse_params(&mut ctx)?;
+        let body = self.parse_block(&mut ctx)?;
         let mut structs: Vec<_> = ctx
             .structs
             .iter()
-            .map(|(param, symbol)| (param.clone(), symbol.def.name.clone()))
+            .filter(|(_, symbol)| symbol.kind != StructKind::Local)
+            .map(|(name, symbol)| StructUse {
+                name: name.clone(),
+                of: symbol.def.name.clone(),
+                words: symbol.def.words,
+            })
             .collect();
-        structs.sort();
-        let body = self.parse_block(&mut ctx)?;
+        structs.sort_by(|a, b| a.name.cmp(&b.name));
 
         let params = params
             .into_iter()
