@@ -10,7 +10,7 @@ use zengpu_hal::{
 };
 
 use crate::ZslShader;
-use crate::buffer::{DeviceRef, SharedDevice, invalid};
+use crate::device::{DeviceRef, SharedDevice, invalid};
 
 /// Most scalars one call can pass: more than any backend's push constants hold.
 const MAX_SCALARS: usize = 64;

@@ -2,7 +2,7 @@
 
 use std::error::Error;
 
-use zengpu::{AdapterRequest, Buffer, Instance, zsl};
+use zengpu::{Buffer, Device, zsl};
 
 zsl! {
     @workgroup_size(256)
@@ -13,12 +13,8 @@ zsl! {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let instance = Instance::builder().vulkan().build();
-    let adapter = instance
-        .request_adapter(AdapterRequest::default())
-        .ok_or("no Vulkan adapter")?;
-    eprintln!("ZenGPU compute: {}", adapter.info().name);
-    let device = adapter.open_default()?;
+    let device = Device::open()?;
+    eprintln!("ZenGPU compute on {:?}", device.backend());
 
     const N: usize = 1000;
     let a: Vec<f32> = (0..N).map(|i| i as f32).collect();

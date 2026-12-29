@@ -2,35 +2,28 @@ use std::env::var;
 use std::error::Error;
 use std::time::Instant;
 
-use zengpu::{
-    AdapterRequest, BackendPreference, BufferDesc, BufferUsage, CheckedBindings, Instance,
-    MemoryUsage, PowerPreference, ZslShader, as_bytes, as_bytes_mut, zsl_shader,
-};
+use zengpu::{BackendPreference, Buffer, Device, zsl};
 
-/// Naive f32 SGEMM, one thread per output, 16x16 workgroup.
-///
-/// A reference for tiled kernels, not a performance target.
-const SGEMM: ZslShader = zsl_shader!(
-    push P { m: u32, n: u32, k: u32 }
-    @workgroup_size(16, 16, 1)
+zsl! {
+    /// Naive f32 SGEMM, one thread per output, 16x16 workgroup.
+    ///
+    /// A reference for tiled kernels, not a performance target.
+    @workgroup_size(16, 16)
     kernel sgemm(
         a: device buffer<f32>,
         b: device buffer<f32>,
         c: device mut buffer<f32>,
-        p: P,
+        n: u32,
+        k: u32,
         id: global_id,
     ) {
-        let row = id.y
-        let col = id.x
-        if row < p.m && col < p.n {
-            let acc: f32 = 0.0
-            for ki in 0..p.k {
-                acc = acc + a[row * p.k + ki] * b[ki * p.n + col]
-            }
-            c[row * p.n + col] = acc
+        let acc: f32 = 0.0
+        for ki in 0..k {
+            acc = acc + a[id.y * k + ki] * b[ki * n + id.x]
         }
+        c[id.y * n + id.x] = acc
     }
-);
+}
 
 fn env_u32(name: &str, default: u32) -> u32 {
     var(name)
@@ -44,42 +37,18 @@ fn main() -> Result<(), Box<dyn Error>> {
     let dim = env_u32("ZENGPU_HEAVY_DIM", 1024);
     let reps = env_u32("ZENGPU_HEAVY_REPS", 4);
 
-    let inst = {
-        let b = Instance::builder();
-        #[cfg(feature = "vulkan")]
-        let b = b.vulkan();
-        #[cfg(feature = "cuda")]
-        let b = b.cuda();
-        #[cfg(feature = "metal")]
-        let b = b.metal();
-        #[cfg(feature = "hip")]
-        let b = b.hip();
-        b.build()
-    };
-
-    let backend_pref = match var("ZENGPU_BACKEND")
+    let device = match var("ZENGPU_BACKEND")
         .unwrap_or_default()
         .to_ascii_lowercase()
         .as_str()
     {
-        "vulkan" => BackendPreference::Vulkan,
-        "cuda" => BackendPreference::Cuda,
-        "hip" => BackendPreference::Hip,
-        "metal" => BackendPreference::Metal,
-        _ => BackendPreference::Auto,
-    };
-
-    let adapter = inst
-        .request_adapter(AdapterRequest {
-            backend: backend_pref,
-            power: PowerPreference::HighPerformance,
-        })
-        .ok_or("no GPU adapter found: enable at least one backend feature")?;
-
-    let info = adapter.info();
-    eprintln!("ZenGPU heavy_compute: {} ({:?})", info.name, info.backend);
-
-    let device = adapter.open_default()?;
+        "vulkan" => Device::open_on(BackendPreference::Vulkan),
+        "cuda" => Device::open_on(BackendPreference::Cuda),
+        "hip" => Device::open_on(BackendPreference::Hip),
+        "metal" => Device::open_on(BackendPreference::Metal),
+        _ => Device::open(),
+    }?;
+    eprintln!("ZenGPU heavy_compute on {:?}", device.backend());
 
     let m = dim as usize;
     let n = dim as usize;
@@ -94,43 +63,23 @@ fn main() -> Result<(), Box<dyn Error>> {
         .map(|i| ((i * 13 + 7) % 29) as f32 * 0.1 - 1.4)
         .collect();
 
-    let st = BufferUsage::STORAGE | BufferUsage::READBACK;
-    let ba = device.create_buffer(BufferDesc {
-        size: (m * k * 4) as u64,
-        usage: st,
-        memory: MemoryUsage::GpuOnly,
-    })?;
-    let bb = device.create_buffer(BufferDesc {
-        size: (k * n * 4) as u64,
-        usage: st,
-        memory: MemoryUsage::GpuOnly,
-    })?;
-    let bc = device.create_buffer(BufferDesc {
-        size: (m * n * 4) as u64,
-        usage: st,
-        memory: MemoryUsage::GpuOnly,
-    })?;
-    device.write_buffer(ba, 0, as_bytes(&a_data))?;
-    device.write_buffer(bb, 0, as_bytes(&b_data))?;
-
-    let pipeline = SGEMM.compute_pipeline(&device)?;
-    let [bx, by, _] = SGEMM.block;
-    let grid = [(n as u32).div_ceil(bx), (m as u32).div_ceil(by), 1];
-    let bindings = CheckedBindings::new()
-        .buffer(ba)
-        .buffer(bb)
-        .buffer(bc)
-        .scalar(m as u32)
-        .scalar(n as u32)
-        .scalar(k as u32);
-    let bindings = bindings.check(&device)?;
-
-    device.dispatch(pipeline, bindings, grid)?;
+    let a = Buffer::from_slice(&device, &a_data)?;
+    let b = Buffer::from_slice(&device, &b_data)?;
+    let c = Buffer::new(&device, m * n)?;
+    let sgemm = sgemm::kernel(&device)?;
+    let args = sgemm::Args {
+        a: &a,
+        b: &b,
+        c: &c,
+        n: dim,
+        k: dim,
+    };
+    device.wait(sgemm.run([n, m], args)?)?;
 
     let start = Instant::now();
     for rep in 0..reps {
         let t = Instant::now();
-        device.dispatch(pipeline, bindings, grid)?;
+        device.wait(sgemm.run([n, m], args)?)?;
         let ms = t.elapsed().as_secs_f64() * 1000.0;
         let gflops = 2.0 * m as f64 * n as f64 * k as f64 / (ms * 1e6);
         eprintln!(
@@ -140,8 +89,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     let elapsed = start.elapsed();
 
-    let mut out = vec![0.0f32; m * n];
-    device.read_buffer_into(bc, 0, as_bytes_mut(&mut out))?;
+    let out = c.read()?;
 
     let samples = [(0, 0), (m / 3, n / 3), (m / 2, n / 2), (m - 1, n - 1)];
     for (row, col) in samples {
@@ -161,11 +109,6 @@ fn main() -> Result<(), Box<dyn Error>> {
     eprintln!(
         "SGEMM OK  {reps}×({m}×{k} @ {k}×{n}) in {elapsed:?}  ({total_gflops:.1} GFLOP/s avg)"
     );
-
-    device.destroy_pipeline(pipeline);
-    device.destroy_buffer(ba);
-    device.destroy_buffer(bb);
-    device.destroy_buffer(bc);
 
     Ok(())
 }

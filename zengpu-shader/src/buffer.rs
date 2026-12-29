@@ -3,27 +3,15 @@
 use std::fmt::{Debug, Formatter, Result as FmtResult};
 use std::marker::PhantomData;
 use std::mem::zeroed;
-use std::ptr;
+use std::ops::Range;
 use std::sync::Arc;
 
 use zengpu_hal::{
-    BufferDesc, BufferHandle, BufferUsage, GpuDevice, GpuError, MemoryUsage, Owned, Pod, Result,
-    UsageError, as_bytes, as_bytes_mut, marker,
+    BufferDesc, BufferHandle, BufferUsage, GpuError, MemoryUsage, Owned, Pod, Result, as_bytes,
+    as_bytes_mut, marker,
 };
 
-/// A device several owners share, as the easy types hold it.
-pub type SharedDevice = Arc<dyn GpuDevice>;
-
-/// Something that can hand out its device to own: `zengpu::Device`, or an `Arc<dyn GpuDevice>`.
-pub trait DeviceRef {
-    fn shared(&self) -> &SharedDevice;
-}
-
-impl DeviceRef for SharedDevice {
-    fn shared(&self) -> &SharedDevice {
-        self
-    }
-}
+use crate::device::{DeviceRef, SharedDevice, foreign, invalid, same};
 
 /// `len` values of `T` in GPU memory, for a kernel param `device buffer<T>`. Freed on drop, once
 /// the GPU is done with it.
@@ -72,39 +60,53 @@ impl<T: Pod> Buffer<T> {
 
     /// Replaces the first `values.len()` values, after the kernels that use them.
     pub fn write(&self, values: &[T]) -> Result<()> {
-        self.fits(values.len())?;
-        if values.is_empty() {
-            return Ok(());
-        }
-        self.device.write_buffer(*self.handle, 0, as_bytes(values))
+        self.write_at(0, values)
     }
 
-    /// All values, once the kernels that write them are done.
-    pub fn read(&self) -> Result<Vec<T>> {
-        // SAFETY: any bytes, zeros too, are a valid `T: Pod`.
-        let mut values = vec![unsafe { zeroed() }; self.len];
-        self.read_into(&mut values)?;
-        Ok(values)
-    }
-
-    /// [`Self::read`] of the first `values.len()` values, into memory you have.
-    pub fn read_into(&self, values: &mut [T]) -> Result<()> {
-        self.fits(values.len())?;
+    /// Replaces `values.len()` values from the one at `start` on.
+    pub fn write_at(&self, start: usize, values: &[T]) -> Result<()> {
+        let offset = self.offset(start, values.len())?;
         if values.is_empty() {
             return Ok(());
         }
         self.device
-            .read_buffer_into(*self.handle, 0, as_bytes_mut(values))
+            .write_buffer(*self.handle, offset, as_bytes(values))
     }
 
-    fn fits(&self, len: usize) -> Result<()> {
-        if len > self.len {
+    /// All values, once the kernels that write them are done.
+    pub fn read(&self) -> Result<Vec<T>> {
+        self.read_range(0..self.len)
+    }
+
+    /// The values of `range` alone.
+    pub fn read_range(&self, range: Range<usize>) -> Result<Vec<T>> {
+        // checked before the memory for them is made
+        self.offset(range.start, range.len())?;
+        // SAFETY: any bytes, zeros too, are a valid `T: Pod`.
+        let mut values = vec![unsafe { zeroed() }; range.len()];
+        self.read_into(range.start, &mut values)?;
+        Ok(values)
+    }
+
+    /// `values.len()` values from the one at `start` on, into memory you have.
+    pub fn read_into(&self, start: usize, values: &mut [T]) -> Result<()> {
+        let offset = self.offset(start, values.len())?;
+        if values.is_empty() {
+            return Ok(());
+        }
+        self.device
+            .read_buffer_into(*self.handle, offset, as_bytes_mut(values))
+    }
+
+    /// Byte offset of `start`, with `len` values there.
+    pub(crate) fn offset(&self, start: usize, len: usize) -> Result<u64> {
+        if start.checked_add(len).is_none_or(|end| end > self.len) {
             return Err(invalid(format!(
-                "{len} values for a buffer of {}",
+                "{len} values at {start} of a buffer of {}",
                 self.len
             )));
         }
-        Ok(())
+        Ok((start * size_of::<T>()) as u64)
     }
 }
 
@@ -142,19 +144,4 @@ impl<T> Debug for Buffer<T> {
             .field("len", &self.len)
             .finish()
     }
-}
-
-#[inline]
-pub(crate) fn same(a: &SharedDevice, b: &SharedDevice) -> bool {
-    // the data alone: one device can have several vtables
-    ptr::addr_eq(Arc::as_ptr(a), Arc::as_ptr(b))
-}
-
-#[cold]
-pub(crate) fn foreign(param: &str) -> GpuError {
-    invalid(format!("`{param}` is from another device"))
-}
-
-pub(crate) fn invalid(message: String) -> GpuError {
-    GpuError::InvalidUsage(UsageError::BindingMismatch(message))
 }

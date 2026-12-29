@@ -146,6 +146,8 @@ pub(crate) struct Inner {
     pub(crate) pipelines: Mutex<SlotMap<marker::Pipeline, MetalPipeline>>,
     pub(crate) textures: Mutex<SlotMap<marker::Texture, MetalTexture>>,
     pub(crate) samplers: Mutex<SlotMap<marker::Sampler, SamplerState>>,
+    /// What `set_sampler` takes by itself: nearest, linear.
+    pub(crate) default_samplers: [OnceLock<SamplerHandle>; 2],
     pub(crate) targets: Mutex<SlotMap<marker::RenderTarget, MetalTarget>>,
     pub(crate) table: Mutex<TextureTable>,
     /// Depth textures for `sample_compare`, at their slot numbers. `None` on tier 1.
@@ -540,6 +542,7 @@ impl MetalDevice {
                 pipelines: Mutex::new(SlotMap::default()),
                 textures: Mutex::new(SlotMap::default()),
                 samplers: Mutex::new(SlotMap::default()),
+                default_samplers: [const { OnceLock::new() }; 2],
                 targets: Mutex::new(SlotMap::default()),
                 table: Mutex::new(table),
                 depth_table: Mutex::new(depth_table),
@@ -621,6 +624,25 @@ impl MetalDevice {
         table
             .bind(texture.index(), &tex, &smp)
             .then_some(texture.index())
+    }
+
+    fn default_sampler(&self, format: Format) -> Result<SamplerHandle> {
+        let linear = self.format_caps(format).filterable;
+        let kept = &self.inner.default_samplers[usize::from(linear)];
+        if let Some(&sampler) = kept.get() {
+            return Ok(sampler);
+        }
+        let made = self.create_sampler(if linear {
+            SamplerDesc::default()
+        } else {
+            SamplerDesc::nearest()
+        })?;
+        let sampler = *kept.get_or_init(|| made);
+        if sampler != made {
+            // another thread was first
+            self.destroy_sampler(made);
+        }
+        Ok(sampler)
     }
 
     pub fn bindless_texture_capacity(&self) -> u32 {
@@ -1901,6 +1923,22 @@ impl GpuDevice for MetalDevice {
         if let Ok(mut samplers) = self.inner.samplers.lock() {
             samplers.remove(sampler);
         }
+    }
+
+    fn set_sampler(&self, texture: TextureHandle, sampler: Option<SamplerHandle>) -> Result<()> {
+        let sampler = match sampler {
+            Some(sampler) => sampler,
+            None => self.default_sampler(self.texture(texture)?.1.format)?,
+        };
+        self.bind_texture(texture, sampler)
+            .map(drop)
+            .ok_or_else(|| {
+                UsageError::BindingMismatch(
+                    "metal: set_sampler: not a live texture and sampler, or the table is full"
+                        .into(),
+                )
+                .into()
+            })
     }
 
     fn supports_anisotropic_filtering(&self) -> bool {

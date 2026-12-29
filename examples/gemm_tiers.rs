@@ -10,14 +10,12 @@
 use std::error::Error;
 use std::time::Instant;
 
-use zengpu::{
-    AdapterRequest, BackendPreference, BufferDesc, BufferUsage, CheckedBindings, Instance,
-    MemoryUsage, PowerPreference, ZslShader, as_bytes, as_bytes_mut, zsl_shader,
-};
+use zengpu::{Buffer, Device, F16, Point, zsl};
 
-/// 16x16 threads, one output each: 16x16 per workgroup.
-const TILED: ZslShader = zsl_shader!(
+zsl! {
     push P { m: u32, n: u32, k: u32 }
+
+    /// 16x16 threads, one output each: 16x16 per workgroup.
     @workgroup_size(16, 16)
     kernel tiled(a: device buffer<f32>, b: device buffer<f32>, c: device mut buffer<f32>, p: P) {
         shared at: array<f32, 256>
@@ -41,14 +39,11 @@ const TILED: ZslShader = zsl_shader!(
         }
         if row < p.m && col < p.n { c[row * p.n + col] = sum }
     }
-);
 
-/// 16x16 threads, 4x4 outputs each: 64x64 per workgroup, k stepped 16 at a time.
-///
-/// Each thread holds its 16 sums in registers and reads 4 a-values and 4 b-values per k, so the
-/// shared tiles are read once for sixteen multiply-adds instead of once for one.
-const REG: ZslShader = zsl_shader!(
-    push P { m: u32, n: u32, k: u32 }
+    /// 16x16 threads, 4x4 outputs each: 64x64 per workgroup, k stepped 16 at a time.
+    ///
+    /// Each thread holds its 16 sums in registers and reads 4 a-values and 4 b-values per k, so the
+    /// shared tiles are read once for sixteen multiply-adds instead of once for one.
     @workgroup_size(16, 16)
     kernel reg(a: device buffer<f32>, b: device buffer<f32>, c: device mut buffer<f32>, p: P) {
         shared at: array<f32, 1024>
@@ -137,14 +132,11 @@ const REG: ZslShader = zsl_shader!(
         if r0 + 3 < p.m && k0 + 2 < p.n { c[(r0 + 3) * p.n + k0 + 2] = c32 }
         if r0 + 3 < p.m && k0 + 3 < p.n { c[(r0 + 3) * p.n + k0 + 3] = c33 }
     }
-);
 
-/// Same shape as `REG`, with the two inputs held as f16 and the sums kept in f32.
-///
-/// Halving the weights halves what crosses memory and what the card must hold; the sums stay f32
-/// so the error does not grow with k.
-const REG_F16: ZslShader = zsl_shader!(
-    push P { m: u32, n: u32, k: u32 }
+    /// Same shape as `REG`, with the two inputs held as f16 and the sums kept in f32.
+    ///
+    /// Halving the weights halves what crosses memory and what the card must hold; the sums stay f32
+    /// so the error does not grow with k.
     @workgroup_size(16, 16)
     kernel reg_f16(a: device buffer<f16>, b: device buffer<f16>, c: device mut buffer<f32>, p: P) {
         shared at: array<f32, 1024>
@@ -233,49 +225,26 @@ const REG_F16: ZslShader = zsl_shader!(
         if r0 + 3 < p.m && k0 + 2 < p.n { c[(r0 + 3) * p.n + k0 + 2] = c32 }
         if r0 + 3 < p.m && k0 + 3 < p.n { c[(r0 + 3) * p.n + k0 + 3] = c33 }
     }
-);
-
-fn f16_bits(v: f32) -> u16 {
-    let b = v.to_bits();
-    let sign = ((b >> 16) & 0x8000) as u16;
-    let mut exp = ((b >> 23) & 0xff) as i32 - 127 + 15;
-    let mant = (b >> 13) & 0x3ff;
-    if exp <= 0 {
-        return sign;
-    }
-    if exp >= 31 {
-        exp = 30;
-    }
-    sign | ((exp as u16) << 10) | mant as u16
 }
 
-fn f16_bytes(s: &[f32]) -> Vec<u8> {
-    s.iter().flat_map(|v| f16_bits(*v).to_le_bytes()).collect()
+/// Milliseconds one run takes, the mean of five after a first.
+fn time(device: &Device, run: impl Fn() -> zengpu::Result<Point>) -> zengpu::Result<f64> {
+    const REPS: u32 = 5;
+    device.wait(run()?)?;
+    let start = Instant::now();
+    for _ in 0..REPS {
+        device.wait(run()?)?;
+    }
+    Ok(start.elapsed().as_secs_f64() * 1e3 / f64::from(REPS))
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let inst = {
-        let b = Instance::builder();
-        #[cfg(feature = "vulkan")]
-        let b = b.vulkan();
-        #[cfg(feature = "hip")]
-        let b = b.hip();
-        #[cfg(feature = "cuda")]
-        let b = b.cuda();
-        #[cfg(feature = "metal")]
-        let b = b.metal();
-        b.build()
-    };
-    let adapter = inst
-        .request_adapter(AdapterRequest {
-            backend: BackendPreference::Auto,
-            power: PowerPreference::HighPerformance,
-        })
-        .ok_or("no GPU adapter")?;
-    let info = adapter.info();
+    let device = Device::open()?;
     let mut failed = 0usize;
-    eprintln!("device: {} ({:?})\n", info.name, info.backend);
-    let device = adapter.open_default()?;
+    eprintln!("on {:?}\n", device.backend());
+    let tiled = tiled::kernel(&device)?;
+    let reg = reg::kernel(&device)?;
+    let reg_f16 = reg_f16::kernel(&device)?;
 
     for (m, k, n, what) in [
         (4096usize, 768usize, 2304usize, "Wqkv/Wi  4096tok"),
@@ -289,73 +258,58 @@ fn main() -> Result<(), Box<dyn Error>> {
         let b: Vec<f32> = (0..k * n)
             .map(|i| ((i * 13 + 7) % 29) as f32 * 0.1 - 1.4)
             .collect();
-        let st = BufferUsage::STORAGE | BufferUsage::READBACK;
-        let ba = device.create_buffer(BufferDesc {
-            size: (m * k * 4) as u64,
-            usage: st,
-            memory: MemoryUsage::GpuOnly,
-        })?;
-        let bb = device.create_buffer(BufferDesc {
-            size: (k * n * 4) as u64,
-            usage: st,
-            memory: MemoryUsage::GpuOnly,
-        })?;
-        let bc = device.create_buffer(BufferDesc {
-            size: (m * n * 4) as u64,
-            usage: st,
-            memory: MemoryUsage::GpuOnly,
-        })?;
-        device.write_buffer(ba, 0, as_bytes(&a))?;
-        device.write_buffer(bb, 0, as_bytes(&b))?;
+        let half = |values: &[f32]| values.iter().copied().map(F16::from).collect::<Vec<_>>();
+        let (a_half, b_half) = (
+            &Buffer::from_slice(&device, &half(&a))?,
+            &Buffer::from_slice(&device, &half(&b))?,
+        );
+        let (a_full, b_full) = (
+            &Buffer::from_slice(&device, &a)?,
+            &Buffer::from_slice(&device, &b)?,
+        );
+        let c = &Buffer::new(&device, m * n)?;
+        let groups = |side: usize| [n.div_ceil(side), m.div_ceil(side)];
+        let (rows, cols, depth) = (m as u32, n as u32, k as u32);
 
-        // f16 copies of the same inputs, for the kernel that reads them half width.
-        let ah = f16_bytes(&a);
-        let bh = f16_bytes(&b);
-        let bah = device.create_buffer(BufferDesc {
-            size: ah.len() as u64,
-            usage: st,
-            memory: MemoryUsage::GpuOnly,
-        })?;
-        let bbh = device.create_buffer(BufferDesc {
-            size: bh.len() as u64,
-            usage: st,
-            memory: MemoryUsage::GpuOnly,
-        })?;
-        device.write_buffer(bah, 0, &ah)?;
-        device.write_buffer(bbh, 0, &bh)?;
-
-        let runs: [(&ZslShader, u32, &str, bool); 3] = [
-            (&TILED, 16, "tiled 1x1", false),
-            (&REG, 64, "reg   4x4", false),
-            (&REG_F16, 64, "reg   4x4 f16", true),
-        ];
-        for (shader_src, per_group, label, half) in runs {
-            let pipeline = shader_src.compute_pipeline(&device)?;
-            let grid = [
-                (n as u32).div_ceil(per_group),
-                (m as u32).div_ceil(per_group),
-                1,
-            ];
-            let (lhs, rhs) = if half { (bah, bbh) } else { (ba, bb) };
-            let bind = CheckedBindings::new()
-                .buffer(lhs)
-                .buffer(rhs)
-                .buffer(bc)
-                .scalar(m as u32)
-                .scalar(n as u32)
-                .scalar(k as u32);
-            let bind = bind.check(&device)?;
-            device.dispatch(pipeline, bind, grid)?;
-            let reps = 5;
-            let t = Instant::now();
-            for _ in 0..reps {
-                device.dispatch(pipeline, bind, grid)?;
-            }
-            let ms = t.elapsed().as_secs_f64() * 1000.0 / reps as f64;
+        for label in ["tiled 1x1", "reg   4x4", "reg   4x4 f16"] {
+            let ms = match label {
+                "tiled 1x1" => time(&device, || {
+                    let args = tiled::Args {
+                        a: a_full,
+                        b: b_full,
+                        c,
+                        m: rows,
+                        n: cols,
+                        k: depth,
+                    };
+                    tiled.run_groups(groups(16), args)
+                })?,
+                "reg   4x4" => time(&device, || {
+                    let args = reg::Args {
+                        a: a_full,
+                        b: b_full,
+                        c,
+                        m: rows,
+                        n: cols,
+                        k: depth,
+                    };
+                    reg.run_groups(groups(64), args)
+                })?,
+                _ => time(&device, || {
+                    let args = reg_f16::Args {
+                        a: a_half,
+                        b: b_half,
+                        c,
+                        m: rows,
+                        n: cols,
+                        k: depth,
+                    };
+                    reg_f16.run_groups(groups(64), args)
+                })?,
+            };
             let gf = 2.0 * m as f64 * n as f64 * k as f64 / (ms * 1e6);
 
-            let mut out = vec![0.0f32; m * n];
-            device.read_buffer_into(bc, 0, as_bytes_mut(&mut out))?;
+            let out = c.read()?;
             let mut worst = 0.0f64;
             for (row, col) in [
                 (0usize, 0usize),
@@ -369,7 +323,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 // A NaN counts as the worst error, not none.
                 worst = worst.max(if err.is_nan() { f64::INFINITY } else { err });
             }
-            let bound = if half { 0.05 } else { 0.01 };
+            let bound = if label.ends_with("f16") { 0.05 } else { 0.01 };
             let ok = if worst < bound {
                 "ok"
             } else {
@@ -377,14 +331,8 @@ fn main() -> Result<(), Box<dyn Error>> {
                 "MISMATCH"
             };
             eprintln!("  {what}  {label:<14} {ms:7.2} ms {gf:8.1} GFLOP/s  {ok} (err {worst:.1e})");
-            device.destroy_pipeline(pipeline);
         }
         eprintln!();
-        device.destroy_buffer(ba);
-        device.destroy_buffer(bb);
-        device.destroy_buffer(bc);
-        device.destroy_buffer(bah);
-        device.destroy_buffer(bbh);
     }
     if failed > 0 {
         return Err(format!("{failed} gemm runs gave wrong results").into());

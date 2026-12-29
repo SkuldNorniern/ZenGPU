@@ -6,11 +6,12 @@
 use std::error::Error;
 use std::time::{Duration, Instant};
 
-use zengpu::{
+use zengpu::hal::{
     AdapterRequest, BufferDesc, BufferUsage, DeviceRequest, Format, GpuDevice, GpuInstance,
     MemoryUsage, TexDim, TextureDesc, TextureHandle, TextureRead, TextureRegion, TextureUsage,
-    TextureWrite, VulkanInstance,
+    TextureWrite,
 };
+use zengpu::vulkan::VulkanInstance;
 
 const SIDE: u32 = 256;
 const RUNS: usize = 25;

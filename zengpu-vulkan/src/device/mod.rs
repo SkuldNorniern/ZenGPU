@@ -10,7 +10,7 @@ use std::{
     result::Result as StdResult,
     slice::from_raw_parts_mut,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
@@ -391,6 +391,8 @@ pub struct VulkanDevice {
     pub(crate) buffers: Arc<Mutex<SlotMap<marker::Buffer, VulkanBuffer>>>,
     pub(crate) textures: Arc<Mutex<SlotMap<marker::Texture, VulkanTexture>>>,
     samplers: Arc<Mutex<SlotMap<marker::Sampler, vk::Sampler>>>,
+    /// What `set_sampler` takes by itself: nearest, linear.
+    default_samplers: [OnceLock<SamplerHandle>; 2],
     shaders: Mutex<SlotMap<marker::Shader, (vk::ShaderModule, bool, u32)>>,
     pub(crate) pipelines: Arc<Mutex<SlotMap<marker::Pipeline, VulkanPipeline>>>,
     /// Render targets (swapchain images, offscreen textures) that commands attach to.

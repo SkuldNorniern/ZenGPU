@@ -467,6 +467,25 @@ impl VulkanDevice {
         Some(texture.index())
     }
 
+    pub(super) fn default_sampler(&self, format: Format) -> Result<SamplerHandle> {
+        let linear = self.format_caps(format).filterable;
+        let kept = &self.default_samplers[usize::from(linear)];
+        if let Some(&sampler) = kept.get() {
+            return Ok(sampler);
+        }
+        let made = self.create_sampler(if linear {
+            SamplerDesc::default()
+        } else {
+            SamplerDesc::nearest()
+        })?;
+        let sampler = *kept.get_or_init(|| made);
+        if sampler != made {
+            // another thread was first
+            self.destroy_sampler(made);
+        }
+        Ok(sampler)
+    }
+
     /// Shader stages an upload hands its texels to: compute, plus fragment when the queue draws.
     fn shader_stages(&self) -> vk::PipelineStageFlags {
         if self.inner.graphics {

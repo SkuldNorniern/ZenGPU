@@ -12,16 +12,16 @@ use winit::application::ApplicationHandler;
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::window::{Window, WindowId};
-use zengpu::hal::{CompareFn, IndexFormat, RasterState};
-use zengpu::native::{NativeDepthTarget, NativeDevice, NativeInstance, NativeSurface, shader};
-use zengpu::{
+use zengpu::hal::{
     Acquire, Bindings, BufferDesc, BufferHandle, BufferUsage, ColorAttachment, ColorTargetState,
-    DepthAttachment, DepthState, DeviceRequest, Format, Frame, GpuDevice, GraphicsDevice,
-    GraphicsPipelineDesc, LoadOp, MemoryUsage, PipelineHandle, Pod, PresentMode, PrimitiveTopology,
-    Rect, RenderCommands, RenderPassDesc, Scalar, Surface, SurfaceConfig, TargetHandle,
-    VertexAttribute, VertexFormat, VertexLayout, Viewport, ViewportScissor, WindowHandles,
-    as_bytes, zsl_shader,
+    CompareFn, DepthAttachment, DepthState, DeviceRequest, Format, Frame, GpuDevice,
+    GraphicsDevice, GraphicsPipelineDesc, IndexFormat, LoadOp, MemoryUsage, PipelineHandle, Pod,
+    PresentMode, PrimitiveTopology, RasterState, Rect, RenderCommands, RenderPassDesc, Scalar,
+    Surface, SurfaceConfig, TargetHandle, VertexAttribute, VertexFormat, VertexLayout, Viewport,
+    ViewportScissor, WindowHandles, as_bytes,
 };
+use zengpu::native::{NativeDepthTarget, NativeDevice, NativeInstance, NativeSurface, shader};
+use zengpu::shader::{ZslShader, zsl_shader};
 
 /// Converts a winit window to `zen-window-handle` types. Libraries depend only on that crate.
 fn zen_handles<W>(win: &W) -> WindowHandles
@@ -154,8 +154,6 @@ fn perspective(fovy: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
     m[14] = (far * near) / (near - far);
     m
 }
-
-use zengpu::ZslShader;
 
 const VERT_ZSL: ZslShader = zsl_shader!(
     push P { mvp: mat4x4<f32> }

@@ -6,7 +6,8 @@ use zengpu_hal::{
     Bindings, BufferCopyOp, DispatchOp, Op, PipelineHandle, Pod, Point, Queue, Result, Scalar,
 };
 
-use crate::buffer::{Buffer, DeviceRef, SharedDevice, foreign, invalid, same};
+use crate::buffer::Buffer;
+use crate::device::{DeviceRef, SharedDevice, foreign, same};
 use crate::kernel::{Bind, Count, ItemKernel, Kernel, KernelDef, Launch};
 
 enum Step {
@@ -73,31 +74,42 @@ impl<'a> Batch<'a> {
 
     /// Records a copy of all of `src` to the start of `dst`.
     pub fn copy<T: Pod>(&mut self, src: &'a Buffer<T>, dst: &'a Buffer<T>) -> Result<()> {
+        self.copy_range(src, 0..src.len(), dst, 0)
+    }
+
+    /// Records a copy of `range` of `src` to `dst`, from the value at `start` on.
+    pub fn copy_range<T: Pod>(
+        &mut self,
+        src: &'a Buffer<T>,
+        range: Range<usize>,
+        dst: &'a Buffer<T>,
+        start: usize,
+    ) -> Result<()> {
         src.slot(self.device, "src")?;
         dst.slot(self.device, "dst")?;
-        if src.len() > dst.len() {
-            return Err(invalid(format!(
-                "copy of {} values to a buffer of {}",
-                src.len(),
-                dst.len()
-            )));
-        }
-        if !src.is_empty() {
-            self.steps.push(Step::Copy(BufferCopyOp {
-                src: src.handle(),
-                src_offset: 0,
-                dst: dst.handle(),
-                dst_offset: 0,
-                len: (src.len() * size_of::<T>()) as u64,
-            }));
+        let copy = BufferCopyOp {
+            src: src.handle(),
+            src_offset: src.offset(range.start, range.len())?,
+            dst: dst.handle(),
+            dst_offset: dst.offset(start, range.len())?,
+            len: (range.len() * size_of::<T>()) as u64,
+        };
+        if copy.len > 0 {
+            self.steps.push(Step::Copy(copy));
         }
         Ok(())
     }
 
     /// Starts the calls on the main queue after the work before, and does not wait.
     pub fn submit(self) -> Result<Point> {
+        self.submit_on(Queue::Main, &[])
+    }
+
+    /// Starts the calls on `queue` once `waits` are reached. Queues run beside each other: only
+    /// `waits` put this after work of another one, so pass the points of what wrote the inputs.
+    pub fn submit_on(self, queue: Queue, waits: &[Point]) -> Result<Point> {
         let ops: Vec<Op<'_>> = self.steps.iter().map(|step| self.op(step)).collect();
-        self.device.submit(Queue::Main, &ops, &[])
+        self.device.submit(queue, &ops, waits)
     }
 
     fn push<D: KernelDef>(

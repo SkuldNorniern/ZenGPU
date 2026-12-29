@@ -73,19 +73,20 @@ fn call(module: &Module) -> Result<String, String> {
                     .into()
             }
             ParamKind::Texture => {
-                textures.push(format!("args.{name}.index()"));
-                "::zengpu_shader::_zsl_priv::TextureHandle".into()
+                textures.push(format!("args.{name}.slot(device, \"{}\")?", param.name));
+                "&'a ::zengpu_shader::Texture".into()
             }
             ParamKind::Image => {
-                images.push(format!("args.{name}.index()"));
-                "::zengpu_shader::_zsl_priv::TextureHandle".into()
+                images.push(format!("args.{name}.slot(device, \"{}\")?", param.name));
+                "&'a ::zengpu_shader::Image".into()
             }
             _ => return Err("ZSL: `zsl!` cannot pass this kind of param".into()),
         };
         let _ = write!(fields, "pub {name}: {ty}, ");
     }
-    let lifetime = if buffers.is_empty() { "" } else { "<'a>" };
-    let elided = if buffers.is_empty() { "" } else { "<'_>" };
+    let plain = buffers.is_empty() && textures.is_empty() && images.is_empty();
+    let lifetime = if plain { "" } else { "<'a>" };
+    let elided = if plain { "" } else { "<'_>" };
     Ok(format!(
         "#[derive(Clone, Copy)] pub struct Args{lifetime} {{ {fields} }}
         #[doc(hidden)] pub struct Def;

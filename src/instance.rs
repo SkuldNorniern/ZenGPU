@@ -3,9 +3,42 @@ use zengpu_hal::{
 };
 
 use crate::adapter::Adapter;
+use crate::device::Device;
 
-/// Entry point. Holds the backends registered via [`InstanceBuilder`]. Start with
-/// [`Instance::builder()`].
+/// Opens the first hardware adapter of `backends`, else the first software one. Loads no backend
+/// past the one it takes.
+pub(crate) fn open_first(backends: &[BackendPreference]) -> Result<Device> {
+    let mut software = None;
+    let mut why = Vec::new();
+    for &backend in backends {
+        let instance = Instance::builder().backend(backend).build();
+        let Some(adapter) = instance.request_adapter(AdapterRequest::default()) else {
+            why.push(match instance.unavailable() {
+                [(_, error), ..] => format!("{backend:?}: {error}"),
+                [] => format!("{backend:?}: no device"),
+            });
+            continue;
+        };
+        if adapter.info().device_type == DeviceType::Cpu && backends.len() > 1 {
+            software.get_or_insert(adapter);
+            continue;
+        }
+        match adapter.open_default() {
+            Ok(device) => return Ok(device),
+            Err(error) => why.push(format!("{backend:?}: {error}")),
+        }
+    }
+    match software {
+        Some(adapter) => adapter.open_default(),
+        None => Err(GpuError::Unsupported(format!(
+            "no GPU to open ({})",
+            why.join("; ")
+        ))),
+    }
+}
+
+/// The backends to choose a device from, for apps that list or pick adapters. Others take
+/// [`Device::open`]. Start with [`Instance::builder()`].
 pub struct Instance {
     backends: Vec<Box<dyn GpuInstance>>,
     unavailable: Vec<(BackendPreference, GpuError)>,
@@ -152,6 +185,27 @@ impl InstanceBuilder {
         self.add(BackendPreference::Hip, instance)
     }
 
+    /// Adds `backend` by value, headless. One this build has no Cargo feature for counts as
+    /// unavailable, and so does `Auto`.
+    pub fn backend(self, backend: BackendPreference) -> Self {
+        match backend {
+            #[cfg(feature = "vulkan")]
+            BackendPreference::Vulkan => self.vulkan(),
+            #[cfg(feature = "cuda")]
+            BackendPreference::Cuda => self.cuda(),
+            #[cfg(feature = "metal")]
+            BackendPreference::Metal => self.metal(),
+            #[cfg(feature = "hip")]
+            BackendPreference::Hip => self.hip(),
+            #[cfg(feature = "cpu")]
+            BackendPreference::Cpu => self.cpu(),
+            other => self.unavailable(
+                other,
+                GpuError::Unsupported("this build is without the backend".into()),
+            ),
+        }
+    }
+
     /// The CPU reference backend.
     #[cfg(feature = "cpu")]
     pub fn cpu(self) -> Self {
@@ -166,11 +220,14 @@ impl InstanceBuilder {
     ) -> Self {
         match loaded {
             Ok(instance) => self.instance.backends.push(Box::new(instance)),
-            Err(error) => {
-                log::debug!("zengpu: {backend:?} unavailable: {error}");
-                self.instance.unavailable.push((backend, error));
-            }
+            Err(error) => return self.unavailable(backend, error),
         }
+        self
+    }
+
+    fn unavailable(mut self, backend: BackendPreference, error: GpuError) -> Self {
+        log::debug!("zengpu: {backend:?} unavailable: {error}");
+        self.instance.unavailable.push((backend, error));
         self
     }
 

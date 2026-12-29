@@ -628,6 +628,7 @@ impl VulkanDevice {
             buffers: Arc::new(Mutex::new(SlotMap::new())),
             textures: Arc::new(Mutex::new(SlotMap::new())),
             samplers: Arc::new(Mutex::new(SlotMap::new())),
+            default_samplers: [const { OnceLock::new() }; 2],
             shaders: Mutex::new(SlotMap::new()),
             pipelines: Arc::new(Mutex::new(SlotMap::new())),
             render_targets: Arc::new(Mutex::new(SlotMap::new())),

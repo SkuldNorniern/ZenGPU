@@ -251,6 +251,18 @@ impl Default for SamplerDesc {
     }
 }
 
+impl SamplerDesc {
+    /// The default without filtering.
+    pub fn nearest() -> Self {
+        Self {
+            min_filter: FilterMode::Nearest,
+            mag_filter: FilterMode::Nearest,
+            mip_filter: FilterMode::Nearest,
+            ..Self::default()
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PrimitiveTopology {
     #[default]

@@ -1902,10 +1902,10 @@ mod kernel_calls {
     use std::sync::Arc;
 
     use zengpu_hal::{
-        AdapterRequest, Bindings, BufferDesc, BufferUsage, DeviceRequest, DispatchOp, F16,
-        GpuDevice, GpuError, GpuInstance, MemoryUsage, Op, Queue,
+        AdapterRequest, AddressMode, Bindings, BufferDesc, BufferUsage, DeviceRequest, DispatchOp,
+        F16, Format, GpuDevice, GpuError, GpuInstance, MemoryUsage, Op, Queue, SamplerDesc,
     };
-    use zengpu_shader::{Batch, Buffer, zsl};
+    use zengpu_shader::{Batch, Buffer, Image, Sampler, Texture, finish, zsl};
 
     zsl! {
         const TILE: u32 = 8
@@ -1955,6 +1955,15 @@ mod kernel_calls {
             for i in 0..200000 { v = v * 0.5 + 1.0 }
             x[id.x] = v
         }
+
+        @workgroup_size(8, 8)
+        kernel invert(src: texture, dst: image, id: global_id) {
+            dst.store(id.x, id.y, 1.0 - src.load(id.x, id.y).r, src.load(id.x, id.y).g, 0.0, 1.0)
+        }
+
+        kernel sample(src: texture, out: device mut buffer<f32>, u: f32) {
+            out[0] = src.sample(u, 0.5).r
+        }
     }
 
     fn open(instance: &dyn GpuInstance) -> Option<Arc<dyn GpuDevice>> {
@@ -1971,7 +1980,111 @@ mod kernel_calls {
         items_run_once_each_and_nothing_past_them(device);
         whole_groups_share_memory(device);
         a_batch_runs_in_order(device);
+        a_batch_waits_for_another_queue(device);
         host_access_follows_the_kernels(device);
+    }
+
+    fn check_pictures(device: &Arc<dyn GpuDevice>) {
+        if !device.format_caps(Format::Rgba8Unorm).storage {
+            return;
+        }
+        kernels_read_and_write_pictures(device);
+        samplers_choose_how_a_picture_reads(device);
+    }
+
+    fn kernels_read_and_write_pictures(device: &Arc<dyn GpuDevice>) {
+        const SIZE: [usize; 2] = [11, 5];
+        let format = Format::Rgba8Unorm;
+        let texels: Vec<[u8; 4]> = (0..55).map(|i| [i * 4, i, 9, 9]).collect();
+        let src = Texture::from_slice(device, SIZE, format, &texels).unwrap();
+        assert_eq!(src.read::<[u8; 4]>().unwrap(), texels);
+        let invert = invert::kernel(device).unwrap();
+        let (once, twice) = (
+            Image::new(device, SIZE, format).unwrap(),
+            Image::from_slice(device, SIZE, format, &[[7u8; 4]; 55]).unwrap(),
+        );
+        // what one call stores the next one loads
+        let mut batch = Batch::new(device);
+        batch
+            .run(
+                &invert,
+                SIZE,
+                invert::Args {
+                    src: &src,
+                    dst: &once,
+                },
+            )
+            .unwrap();
+        batch
+            .run(
+                &invert,
+                [11, 4],
+                invert::Args {
+                    src: &once,
+                    dst: &twice,
+                },
+            )
+            .unwrap();
+        batch.submit().unwrap();
+        let want: Vec<[u8; 4]> = (0..55)
+            .map(|i| if i < 44 { [i * 4, i, 0, 255] } else { [7; 4] })
+            .collect();
+        assert_eq!(twice.read::<[u8; 4]>().unwrap(), want);
+
+        src.write_at([9, 1], [2, 3], &[[1u8; 4]; 6]).unwrap();
+        assert_eq!(
+            src.read_at::<[u8; 4]>([8, 3], [3, 2]).unwrap(),
+            [
+                texels[41], [1; 4], [1; 4], texels[52], texels[53], texels[54]
+            ]
+        );
+        assert!(src.write_at([10, 0], [2, 1], &[[1u8; 4]; 2]).is_err());
+        assert!(src.write(&texels[1..]).is_err());
+        assert!(Texture::from_slice::<u8>(device, [0, 4], format, &[]).is_err());
+    }
+
+    fn samplers_choose_how_a_picture_reads(device: &Arc<dyn GpuDevice>) {
+        let sample = sample::kernel(device).unwrap();
+        let out = Buffer::new(device, 1).unwrap();
+        let at = |src: &Texture, u: f32| {
+            let args = sample::Args { src, out: &out, u };
+            sample.run(1, args).unwrap();
+            out.read().unwrap()[0]
+        };
+        let near = |got: f32, want: f32| assert!((got - want).abs() < 0.01, "{got}, not {want}");
+        let (black, white) = ([0u8; 4], [255u8; 4]);
+        let picture =
+            Texture::from_slice(device, [2, 1], Format::Rgba8Unorm, &[black, white]).unwrap();
+        near(at(&picture, 0.5), 0.5);
+        near(at(&picture, 1.25), 1.0);
+        let repeat = Sampler::new(
+            device,
+            SamplerDesc {
+                address: AddressMode::Repeat,
+                ..SamplerDesc::nearest()
+            },
+        )
+        .unwrap();
+        // the picture keeps its sampler
+        let picture = picture.with_sampler(&repeat.clone()).unwrap();
+        drop(repeat);
+        near(at(&picture, 0.49), 0.0);
+        near(at(&picture, 1.25), 0.0);
+    }
+
+    fn a_batch_waits_for_another_queue(device: &Arc<dyn GpuDevice>) {
+        let slow = slow::kernel(device).unwrap();
+        let x = Buffer::from_slice(device, &[0.0f32; 4096]).unwrap();
+        let parts = Buffer::from_slice(device, &[5.0f32; 6]).unwrap();
+        let written = slow.run(x.len(), slow::Args { x: &x }).unwrap();
+        let mut batch = Batch::new(device);
+        batch.copy_range(&x, 4094..4096, &parts, 1).unwrap();
+        batch.copy_range(&x, 9..9, &parts, 6).unwrap();
+        assert!(batch.copy_range(&x, 4095..4097, &parts, 0).is_err());
+        assert!(batch.copy_range(&x, 0..2, &parts, 5).is_err());
+        batch.submit_on(Queue::Compute, &[written]).unwrap();
+        finish(&**device).unwrap();
+        assert_eq!(parts.read().unwrap(), [5.0, 2.0, 2.0, 5.0, 5.0, 5.0]);
     }
 
     fn items_run_once_each_and_nothing_past_them(device: &Arc<dyn GpuDevice>) {
@@ -2117,6 +2230,7 @@ mod kernel_calls {
     #[test]
     fn vulkan_kernel_calls() {
         let Some(device) = vulkan() else { return };
+        check_pictures(&device);
         check(device);
     }
 
@@ -2136,6 +2250,7 @@ mod kernel_calls {
         let Some(device) = open(&zengpu_metal::MetalInstance::new()) else {
             return;
         };
+        check_pictures(&device);
         check(device);
     }
 

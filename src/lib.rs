@@ -13,17 +13,14 @@
 //! | `hip`     | no      | HIP/ROCm backend (AMD, compute only). |
 //! | `zsl-runtime` | no  | Kernels built at runtime: kernels with parameters changed, or ZSL text. |
 //!
-//! # Backends
+//! # Easy and raw
 //!
-//! [`native`] is Metal on macOS, Vulkan elsewhere. One [`zsl_shader!`] serves both
-//! through [`native::shader`].
-//! Use [`Device::as_vulkan`] for swapchain and frame-graph work, and `Device::as_cpu` for the
-//! CPU conformance oracle.
-//! Sub-crates are re-exported under [`vulkan`], [`compute`], `cpu`, `cuda`,
-//! [`metal`], `hip`.
+//! The names here are the easy layer: a [`Device`], what lives on it ([`Buffer`], [`Texture`],
+//! [`Image`]) and kernels called by name, one by one or in a [`Batch`]. All of it frees itself,
+//! and keeps in order with the GPU by itself.
 //!
 //! ```no_run
-//! use zengpu::{AdapterRequest, Buffer, Instance, zsl};
+//! use zengpu::{Buffer, Device, zsl};
 //!
 //! zsl! {
 //!     @workgroup_size(256)
@@ -32,14 +29,8 @@
 //!     }
 //! }
 //!
-//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
-//! // the backends to look at
-//! let instance = Instance::builder().vulkan().build();
-//! let adapter = instance
-//!     .request_adapter(AdapterRequest::default())
-//!     .ok_or("no suitable GPU")?;
-//! let device = adapter.open_default()?;
-//!
+//! # fn main() -> zengpu::Result<()> {
+//! let device = Device::open()?;
 //! let double = double::kernel(&device)?;
 //! let x = Buffer::from_slice(&device, &[1.0, 2.0, 3.0])?;
 //! double.run(x.len(), double::Args { x: &x })?;
@@ -47,6 +38,18 @@
 //! # Ok(())
 //! # }
 //! ```
+//!
+//! [`hal`] is the raw layer it stands on: plain handles, op lists, queues, memory kinds, video.
+//! [`Device::raw`] gives the raw device, and each easy type its `handle()`, so the two mix.
+//! [`shader`] has raw shaders and the ZSL language.
+//!
+//! # Backends
+//!
+//! [`Device::open`] takes the first GPU it finds, [`Device::open_on`] one of a backend you name,
+//! and [`Instance`] lists them all.
+//!
+//! [`native`] draws: it is Metal on macOS, Vulkan elsewhere, with raw types. Each backend is its
+//! own module too: [`vulkan`], [`metal`], `cuda`, `hip`, `cpu`.
 
 mod adapter;
 mod detect;
@@ -66,25 +69,25 @@ pub use detect::{BackendAvailability, detect_backends};
 pub use device::Device;
 pub use instance::{Instance, InstanceBuilder};
 
+/// The raw layer: devices as traits, plain handles, op lists.
 pub use zengpu_hal as hal;
 
+/// ZSL, the shader language, and raw shaders in it.
 pub use zengpu_shader as shader;
 
-/// ZSL for every backend, compiled at build time. The language: [`zengpu_shader`].
-pub use zengpu_shader::{zsl, zsl_shader};
+/// Kernels for every backend, compiled at build time. The language: [`shader`].
+pub use zengpu_shader::zsl;
 
 pub use zengpu_shader::{
-    Batch, Buffer, Count, DeviceRef, ItemKernel, Kernel, KernelDef, ZslShader,
+    Batch, Buffer, Count, DeviceRef, Image, ItemKernel, Kernel, KernelDef, Sampler, Texture,
 };
 
-pub use zengpu_hal::*;
-
-#[cfg(feature = "compute")]
-pub use zengpu_compute::{BufferPool, BufferPoolStats, DeviceArray, ElementwiseKernels};
-
-/// Concrete Vulkan types for windowed, backend-aware code. Most code needs only [`Instance`].
-#[cfg(feature = "vulkan")]
-pub use zengpu_vulkan::{BeginFrame, DeviceContext, Swapchain, VulkanDevice, VulkanInstance};
+pub use zengpu_hal::{
+    AdapterInfo, AdapterRequest, AddressMode, BackendPreference, Bf16, BorderColor, CompareFn,
+    ComputeCaps, DType, DeviceLimits, DeviceRequest, DeviceType, F16, Features, FilterMode, Format,
+    FormatCaps, GpuError, HalCapabilities, MemoryBudget, Pod, Point, PowerPreference, Queue,
+    Reduction, Result, SamplerDesc, SurfaceError, UsageError, WaitPolicy,
+};
 
 /// Vulkan backend (1.2+, graphics + compute). Most code: use [`Device::as_vulkan`].
 #[cfg(feature = "vulkan")]

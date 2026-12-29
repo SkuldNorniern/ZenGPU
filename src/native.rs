@@ -58,10 +58,11 @@ mod tests {
     use winit::window::Window;
     use zen_window_handle as z;
 
-    use super::NativeInstance;
-    use crate::{
+    use zengpu_hal::{
         DeviceRequest, Format, GraphicsDevice, PresentMode, Surface, SurfaceConfig, WindowHandles,
     };
+
+    use super::NativeInstance;
 
     #[test]
     #[ignore = "opens a window and needs a GPU; run with --ignored"]

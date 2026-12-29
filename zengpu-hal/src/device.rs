@@ -502,7 +502,7 @@ pub trait GpuDevice: Send + Sync {
     }
 
     /// Fills the mip chain by blitting each level from the previous one at half size. Needs
-    /// `mip_levels > 1` and `TRANSFER_SRC | TRANSFER_DST`.
+    /// `mip_levels > 1`, `TRANSFER_SRC | TRANSFER_DST` and a device opened for graphics.
     ///
     /// The default returns `GpuError::UnsupportedFeatures`.
     fn generate_mipmaps(&self, _texture: TextureHandle) -> Result<()> {
@@ -555,6 +555,16 @@ pub trait GpuDevice: Send + Sync {
     fn create_sampler(&self, desc: SamplerDesc) -> Result<SamplerHandle>;
 
     fn destroy_sampler(&self, sampler: SamplerHandle);
+
+    /// Has kernels sample the 2D `texture` through `sampler`, in `Bindings::textures` at the
+    /// texture's own index. `None` filters linearly where the format can, else takes the nearest
+    /// texel, and clamps to the edge. No running work may use the texture. The sampler must
+    /// outlive this use.
+    ///
+    /// The default returns `GpuError::Unsupported`.
+    fn set_sampler(&self, _texture: TextureHandle, _sampler: Option<SamplerHandle>) -> Result<()> {
+        Err(GpuError::Unsupported("sampled textures".into()))
+    }
 
     /// When `false`, `create_sampler` treats any anisotropy as `1` instead of failing. This is a
     /// quality setting, not a hard requirement.

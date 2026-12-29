@@ -747,6 +747,21 @@ impl GpuDevice for VulkanDevice {
         }
     }
 
+    fn set_sampler(&self, texture: TextureHandle, sampler: Option<SamplerHandle>) -> Result<()> {
+        let sampler = match sampler {
+            Some(sampler) => sampler,
+            None => self.default_sampler(self.texture_format(texture)?)?,
+        };
+        self.bind_texture(texture, sampler)
+            .map(drop)
+            .ok_or_else(|| {
+                GpuError::InvalidUsage(UsageError::BindingMismatch(
+                    "set_sampler: not a live 2D texture and sampler, or the texture table is full"
+                        .into(),
+                ))
+            })
+    }
+
     fn supports_anisotropic_filtering(&self) -> bool {
         self.inner.sampler_anisotropy
     }

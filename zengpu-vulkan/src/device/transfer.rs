@@ -853,7 +853,7 @@ impl VulkanDevice {
         Ok(())
     }
 
-    fn texture_format(&self, texture: TextureHandle) -> Result<Format> {
+    pub(super) fn texture_format(&self, texture: TextureHandle) -> Result<Format> {
         let textures = self.textures.lock().unwrap();
         textures
             .get(texture)

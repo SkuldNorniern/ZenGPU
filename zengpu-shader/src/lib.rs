@@ -120,15 +120,19 @@ extern crate self as zengpu_shader;
 
 mod batch;
 mod buffer;
+mod device;
 mod kernel;
 #[cfg(feature = "runtime")]
 mod runtime;
+mod texture;
 #[cfg(feature = "runtime")]
 pub use runtime::{ZslValue, ZslVariant, create_zsl, create_zsl_pipeline};
 
 pub use batch::Batch;
-pub use buffer::{Buffer, DeviceRef};
+pub use buffer::Buffer;
+pub use device::{DeviceRef, finish};
 pub use kernel::{Count, ItemKernel, Kernel, KernelDef};
+pub use texture::{Image, Sampler, Texture};
 
 /// Buffer element kind in `ZslShader` reflection. Own copy: `zengpu-zsl` is a proc-macro crate and
 /// exports no types.
@@ -426,9 +430,9 @@ pub struct ZslMat4(pub [f32; 16]);
 #[doc(hidden)]
 pub mod _zsl_priv {
     pub use super::ZslMat4;
-    pub use super::buffer::SharedDevice;
+    pub use super::device::SharedDevice;
     pub use super::kernel::{Bind, Bound};
-    pub use zengpu_hal::{Bf16, F16, Result, Scalar, TextureHandle};
+    pub use zengpu_hal::{Bf16, F16, Result, Scalar};
 }
 
 /// Converts a push-constant struct to scalars, for `Bindings::scalars`.

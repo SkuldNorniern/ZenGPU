@@ -13,7 +13,7 @@ zengpu = "0.2.0"
 ```
 
 ```rust,ignore
-use zengpu::{AdapterRequest, Buffer, Instance, zsl};
+use zengpu::{Buffer, Device, zsl};
 
 zsl! {
     @workgroup_size(256)
@@ -22,13 +22,7 @@ zsl! {
     }
 }
 
-let device = Instance::builder()
-    .vulkan()
-    .build()
-    .request_adapter(AdapterRequest::default())
-    .ok_or("no GPU")?
-    .open_default()?;
-
+let device = Device::open()?;
 let src = Buffer::from_slice(&device, &input)?;
 let dst = Buffer::new(&device, input.len())?;
 let scale = scale::kernel(&device)?;
@@ -36,11 +30,14 @@ scale.run(input.len(), scale::Args { src: &src, dst: &dst, k: 2.0 })?;
 let output = dst.read()?;
 ```
 
-One `zsl!` block holds as many kernels as you like and compiles to SPIR-V, HIP, CUDA and MSL. `Batch`
-puts many calls in one submit. `zengpu::hal` is the raw layer below, with `zsl_shader!` for one
-shader as a value.
+The same code runs on every backend: `zsl!` compiles each kernel to SPIR-V, HIP, CUDA and MSL, and
+`Device::open` takes the first GPU it finds. `Device::open_on` takes one of a backend you name, and
+`Instance` lists them all.
 
-`zengpu::native` is the platform's graphics backend.
+- **`Buffer`, `Texture`, `Image`** free themselves, and wait for the GPU by themselves.
+- **`Batch`** puts many kernel calls in one submit.
+- **`zengpu::hal`** is the raw layer below: handles, op lists, queues. `device.raw()` leads there.
+- **`zengpu::native`** draws, with the platform's own backend.
 
 ## Backends
 
