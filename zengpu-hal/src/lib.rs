@@ -23,6 +23,7 @@ mod graphics;
 mod handle;
 mod in_flight;
 mod owned;
+mod point;
 mod request;
 mod submission;
 mod surface;
@@ -36,21 +37,21 @@ pub use bytes::{Pod, as_bytes, as_bytes_mut};
 pub use caps::{ComputeCaps, ElemType, MmaShape};
 pub use codec::{ImageCodec, ImageCodecCaps, ImageDecodeRequest, ImageEncodeRequest};
 pub use command::{
-    Bindings, BufferCopyOp, CheckedBindings, ComputeOp, DispatchOp, IndirectDispatchOp, PeerCopyOp,
-    Scalar,
+    Bindings, BufferCopyOp, CheckedBindings, DispatchOp, IndirectDispatchOp, Op, PeerCopyOp, Scalar,
 };
 pub use device::GpuDevice;
 pub use graphics::{
     Acquire, ColorAttachment, DepthAttachment, Frame, GraphicsDevice, LoadOp, RenderCommands,
     RenderPassDesc, Surface, ViewportScissor,
 };
+pub use point::{Point, Queue, Timeline, Timelines};
 pub use request::{
     AdapterRequest, DeviceLimits, DeviceRequest, FormatCaps, HalCapabilities, MemoryBudget,
     ReadbackStats, TransferCaps, UploadStats,
 };
 pub use submission::{
-    CompletedReadback, CompletedSubmission, Fence, GpuFence, GpuReadback, GpuSubmission,
-    GpuTextureReadback, QueueTicket, ReadSubmission, Submission, SubmissionStatus, TextureReadback,
+    CompletedReadback, CompletedSubmission, GpuReadback, GpuSubmission, GpuTextureReadback,
+    ReadSubmission, Submission, SubmissionStatus, TextureReadback,
 };
 pub use surface::WindowHandles;
 pub use timing::{BatchTimes, TimedBatch, TimingDetail};

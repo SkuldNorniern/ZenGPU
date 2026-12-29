@@ -5,14 +5,13 @@ use std::fmt::{Debug, Formatter, Result as FmtResult};
 
 use zengpu_hal::{
     BackendPreference, Bindings, BufferCopyOp, BufferDesc, BufferHandle, BufferUsage, ComputeCaps,
-    ComputeOp, ComputePipelineDesc, ComputePipelineHints, DeviceLimits, DispatchOp, Fence, Format,
-    FormatCaps, GpuDevice, GpuFence, HalCapabilities, HostBuffer, HostTransfer, ImageCodec,
-    ImageCodecCaps, ImageDecodeRequest, ImageEncodeRequest, MemoryBudget, PeerCopyOp,
-    PipelineHandle, PipelineStats, QueryPoolHandle, QueueTicket, ReadSubmission, ReadbackStats,
-    Result, SamplerDesc, SamplerHandle, ShaderDesc, ShaderHandle, Submission, SubmissionStatus,
-    TextureDesc, TextureHandle, TextureRead, TextureReadback, TextureRegion, TextureUsage,
-    TextureWrite, TimedBatch, TimingDetail, UploadStats, VideoCodec, VideoDecodeCaps,
-    VideoDecoderHandle, VideoInfo, VideoPlanes,
+    ComputePipelineDesc, ComputePipelineHints, DeviceLimits, Format, FormatCaps, GpuDevice,
+    HalCapabilities, HostBuffer, HostTransfer, ImageCodec, ImageCodecCaps, ImageDecodeRequest,
+    ImageEncodeRequest, MemoryBudget, Op, PeerCopyOp, PipelineHandle, PipelineStats, Point,
+    QueryPoolHandle, Queue, ReadSubmission, ReadbackStats, Result, SamplerDesc, SamplerHandle,
+    ShaderDesc, ShaderHandle, Submission, TextureDesc, TextureHandle, TextureRead, TextureReadback,
+    TextureRegion, TextureUsage, TextureWrite, TimedBatch, TimingDetail, UploadStats, VideoCodec,
+    VideoDecodeCaps, VideoDecoderHandle, VideoInfo, VideoPlanes,
 };
 
 impl Debug for Device {
@@ -32,13 +31,9 @@ pub struct Device {
 }
 
 impl Device {
-    /// `submit_batch` with GPU times; see [`TimedBatch`]. Fails as `submit_batch` does.
-    pub fn submit_batch_timed(
-        &self,
-        ops: &[DispatchOp<'_>],
-        detail: TimingDetail,
-    ) -> Result<TimedBatch<'_>> {
-        self.inner.submit_batch_timed(ops, detail)
+    /// `submit` on the main queue with GPU times; see [`TimedBatch`]. Fails as `submit` does.
+    pub fn submit_timed(&self, ops: &[Op<'_>], detail: TimingDetail) -> Result<TimedBatch<'_>> {
+        self.inner.submit_timed(ops, detail)
     }
 
     /// See [`GpuDevice::adopt_host`].
@@ -198,13 +193,10 @@ forward! {
     fn can_peer(&self, peer_ordinal: u32) -> bool;
     fn copy_from_peer(
         &self,
-        dst: BufferHandle,
+        copy: PeerCopyOp,
         src_device: &dyn GpuDevice,
-        src: BufferHandle,
-        bytes: u64,
-    ) -> Result<()>;
-    fn signal_fence(&self) -> Result<Fence>;
-    fn wait_fence(&self, fence: &dyn GpuFence) -> Result<()>;
+        waits: &[Point],
+    ) -> Result<Point>;
     fn destroy_buffer(&self, buffer: BufferHandle);
     fn create_texture(&self, desc: TextureDesc) -> Result<TextureHandle>;
     fn create_textures(&self, descs: &[TextureDesc]) -> Result<Vec<TextureHandle>>;
@@ -271,39 +263,9 @@ forward! {
         bindings: Bindings<'_>,
         grid: [u32; 3],
     ) -> Result<()>;
-    fn dispatch_batch(&self, ops: &[DispatchOp<'_>]) -> Result<()>;
-    fn submit(
-        &self,
-        pipeline: PipelineHandle,
-        bindings: Bindings<'_>,
-        grid: [u32; 3],
-    ) -> Result<Submission>;
-    fn submit_batch(&self, ops: &[DispatchOp<'_>]) -> Result<Submission>;
-    fn submit_compute_ops(&self, ops: &[ComputeOp<'_>]) -> Result<Submission>;
-    fn submit_compute_async(
-        &self,
-        ops: &[ComputeOp<'_>],
-        waits: &[QueueTicket],
-    ) -> Result<(Submission, QueueTicket)>;
-    fn submit_compute_ops_after(
-        &self,
-        ops: &[ComputeOp<'_>],
-        waits: &[QueueTicket],
-    ) -> Result<Submission>;
-    fn signal_ticket(&self) -> Result<QueueTicket>;
-    fn poll_ticket(&self, ticket: QueueTicket) -> Result<SubmissionStatus>;
-    fn wait_ticket(&self, ticket: QueueTicket, timeout: Duration) -> Result<()>;
-    fn submit_copy_async(
-        &self,
-        copies: &[BufferCopyOp],
-        waits: &[QueueTicket],
-    ) -> Result<(Submission, QueueTicket)>;
-    fn submit_copy_from_peer(
-        &self,
-        copy: PeerCopyOp,
-        src_device: &dyn GpuDevice,
-        waits: &[QueueTicket],
-    ) -> Result<(Submission, QueueTicket)>;
+    fn submit(&self, queue: Queue, ops: &[Op<'_>], waits: &[Point]) -> Result<Point>;
+    fn is_done(&self, point: Point) -> Result<bool>;
+    fn wait(&self, point: Point, timeout: Duration) -> Result<()>;
     fn create_timestamp_pool(&self, count: u32) -> Result<QueryPoolHandle>;
     fn destroy_timestamp_pool(&self, pool: QueryPoolHandle);
     fn create_batch_timestamps(&self, count: u32) -> Result<QueryPoolHandle>;
@@ -314,7 +276,7 @@ forward! {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zengpu_hal::{CompletedReadback, CompletedSubmission, GpuError, SlotMap, marker};
+    use zengpu_hal::{CompletedReadback, CompletedSubmission, GpuError, SlotMap, Timeline, marker};
 
     struct AsyncOnly;
 
@@ -409,32 +371,19 @@ mod tests {
             host.as_bytes_mut().copy_from_slice(&[4, 5]);
             Ok(HostTransfer::new(Box::new(CompletedSubmission), host))
         }
-        fn submit_compute_async(
-            &self,
-            _: &[ComputeOp<'_>],
-            waits: &[QueueTicket],
-        ) -> Result<(Submission, QueueTicket)> {
-            assert_eq!(waits, [QueueTicket::new(19)]);
-            Ok((Box::new(CompletedSubmission), QueueTicket::new(19)))
+        fn submit(&self, queue: Queue, ops: &[Op<'_>], waits: &[Point]) -> Result<Point> {
+            assert_eq!((queue, ops.len()), (Queue::Copy, 0));
+            waits.first().copied().ok_or(GpuError::DeviceLost)
         }
-        fn submit_compute_ops_after(
-            &self,
-            _: &[ComputeOp<'_>],
-            waits: &[QueueTicket],
-        ) -> Result<Submission> {
-            assert_eq!(waits, [QueueTicket::new(19)]);
-            Ok(Box::new(CompletedSubmission))
+        fn is_done(&self, point: Point) -> Result<bool> {
+            Ok(point == Point::DONE)
         }
-        fn signal_ticket(&self) -> Result<QueueTicket> {
-            Ok(QueueTicket::new(19))
-        }
-        fn poll_ticket(&self, ticket: QueueTicket) -> Result<SubmissionStatus> {
-            assert_eq!(ticket, QueueTicket::new(19));
-            Ok(SubmissionStatus::Pending)
-        }
-        fn wait_ticket(&self, ticket: QueueTicket, _: Duration) -> Result<()> {
-            assert_eq!(ticket, QueueTicket::new(19));
-            Err(GpuError::Timeout)
+        fn wait(&self, point: Point, _: Duration) -> Result<()> {
+            if point == Point::DONE {
+                Ok(())
+            } else {
+                Err(GpuError::Timeout)
+            }
         }
         fn submit_write_buffer(
             &self,
@@ -458,7 +407,7 @@ mod tests {
     }
 
     #[test]
-    fn public_and_hal_devices_preserve_host_transfers_and_queue_tickets() {
+    fn public_and_hal_devices_preserve_host_transfers_and_points() {
         let device = Device {
             inner: Box::new(AsyncOnly),
         };
@@ -473,41 +422,32 @@ mod tests {
             .into_host()
             .unwrap();
         assert_eq!(host.as_bytes(), [4, 5]);
-        let ticket = device.signal_ticket().unwrap();
-        assert_eq!(
-            device.poll_ticket(ticket).unwrap(),
-            SubmissionStatus::Pending
-        );
+        let point = Timeline::new().push(Queue::Copy, ());
+        assert_eq!(device.submit(Queue::Copy, &[], &[point]).unwrap(), point);
+        assert!(!device.is_done(point).unwrap());
         assert!(matches!(
-            device.wait_ticket(ticket, Duration::ZERO),
+            device.wait(point, Duration::ZERO),
             Err(GpuError::Timeout)
         ));
-        assert_eq!(
-            device.submit_compute_async(&[], &[ticket]).unwrap().1,
-            ticket
-        );
-        device.submit_compute_ops_after(&[], &[ticket]).unwrap();
         let hal: &dyn GpuDevice = &device;
         let mut host = hal.allocate_host_buffer(2).unwrap();
         host.as_bytes_mut().copy_from_slice(&[1, 2]);
         let host = hal.upload(buffer, 3, host).unwrap().into_host().unwrap();
         let host = hal.download(buffer, 5, host).unwrap().into_host().unwrap();
         assert_eq!(host.as_bytes(), [4, 5]);
-        assert_eq!(hal.signal_ticket().unwrap(), ticket);
-        assert_eq!(hal.poll_ticket(ticket).unwrap(), SubmissionStatus::Pending);
+        assert_eq!(hal.submit(Queue::Copy, &[], &[point]).unwrap(), point);
+        assert!(!hal.is_done(point).unwrap());
         assert!(matches!(
-            hal.wait_ticket(ticket, Duration::ZERO),
+            hal.wait(point, Duration::ZERO),
             Err(GpuError::Timeout)
         ));
-        assert_eq!(hal.submit_compute_async(&[], &[ticket]).unwrap().1, ticket);
-        hal.submit_compute_ops_after(&[], &[ticket]).unwrap();
     }
 
     #[cfg(feature = "cpu")]
     #[test]
     fn host_transfers_fall_back_to_synchronous_copies() {
         use crate::Instance;
-        use zengpu_hal::{AdapterRequest, MemoryUsage};
+        use zengpu_hal::{AdapterRequest, MemoryUsage, SubmissionStatus};
         let device = Instance::builder()
             .cpu()
             .build()

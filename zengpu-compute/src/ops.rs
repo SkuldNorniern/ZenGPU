@@ -10,15 +10,15 @@
 
 use std::mem::take;
 use std::ptr::addr_eq;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use zengpu_hal::{
-    Bindings, BufferHandle, DType, DispatchOp, GpuDevice, GpuSubmission, PipelineHandle, Result,
-    Scalar, Submission, SubmissionStatus, UsageError,
+    Bindings, BufferHandle, DType, DispatchOp, GpuDevice, Op, PipelineHandle, Point, Queue, Result,
+    Scalar, UsageError,
 };
 
-use crate::pool::{Checkout, Lease, Leases};
+use crate::pool::{Checkout, Lease};
 use crate::{BufferPool, DeviceArray};
 
 /// One recorded launch, owning the args [`DispatchOp`] borrows.
@@ -43,28 +43,8 @@ pub struct OpList<'p> {
     ops: Vec<Recorded>,
     temporaries: Vec<DeviceArray>,
     required_buffers: Vec<Required>,
-    /// Submissions that may still use the scratch, waited for before it goes back to the pool.
-    /// Each holds the pool leases that keep its arrays out of reuse until it completes.
-    pending: Mutex<Vec<(Arc<Submission>, Arc<Leases>)>>,
-}
-
-/// The caller's handle to a submission the list also keeps.
-struct Shared(Arc<Submission>, Arc<Leases>);
-
-impl GpuSubmission for Shared {
-    fn poll(&self) -> Result<SubmissionStatus> {
-        let status = self.0.poll()?;
-        if matches!(status, SubmissionStatus::Complete) {
-            self.1.release();
-        }
-        Ok(status)
-    }
-
-    fn wait(&self, timeout: Duration) -> Result<()> {
-        self.0.wait(timeout)?;
-        self.1.release();
-        Ok(())
-    }
+    /// End of the last submission, waited for before the scratch goes back to the pool.
+    last: Mutex<Point>,
 }
 
 impl<'p> OpList<'p> {
@@ -75,7 +55,7 @@ impl<'p> OpList<'p> {
             ops: Vec::new(),
             temporaries: Vec::new(),
             required_buffers: Vec::new(),
-            pending: Mutex::new(Vec::new()),
+            last: Mutex::new(Point::DONE),
         }
     }
 
@@ -174,19 +154,21 @@ impl<'p> OpList<'p> {
         result
     }
 
-    fn with_ops<T>(&self, run: impl FnOnce(&[DispatchOp<'_>]) -> T) -> T {
-        let ops: Vec<DispatchOp<'_>> = self
+    fn with_ops<T>(&self, run: impl FnOnce(&[Op<'_>]) -> T) -> T {
+        let ops: Vec<Op<'_>> = self
             .ops
             .iter()
-            .map(|op| DispatchOp {
-                pipeline: op.pipeline,
-                bindings: Bindings {
-                    buffers: &op.buffers,
-                    textures: &[],
-                    images: &[],
-                    scalars: &op.scalars,
-                },
-                grid: op.grid,
+            .map(|op| {
+                Op::Dispatch(DispatchOp {
+                    pipeline: op.pipeline,
+                    bindings: Bindings {
+                        buffers: &op.buffers,
+                        textures: &[],
+                        images: &[],
+                        scalars: &op.scalars,
+                    },
+                    grid: op.grid,
+                })
             })
             .collect();
         run(&ops)
@@ -195,30 +177,27 @@ impl<'p> OpList<'p> {
     /// Run all launches as one batch and wait. The list keeps its launches and scratch, so it can
     /// run again.
     pub fn run(&self, device: &dyn GpuDevice) -> Result<()> {
-        let _leases = self.validate_and_lease(device)?;
-        if self.ops.is_empty() {
-            return Ok(());
-        }
-        self.with_ops(|ops| device.dispatch_batch(ops))
+        let done = self.submit(device)?;
+        device.wait(done, Duration::MAX)
     }
 
-    /// Submit as one batch without waiting. The list keeps the submission too, so a clear or drop
+    /// Submit as one batch without waiting, and return the point where it is done. A clear or drop
     /// waits for it before scratch goes back to the pool. Pooled arrays stay out of reuse, even if
-    /// freed meanwhile, until the submission completes.
-    pub fn submit(&self, device: &dyn GpuDevice) -> Result<Submission> {
-        let leases = Arc::new(Leases::new(self.validate_and_lease(device)?));
-        let submission = Arc::new(self.with_ops(|ops| device.submit_batch(ops))?);
-        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        // finished ones let go, so a list submitted every frame stays small
-        pending.retain(|(s, held)| {
-            let done = matches!(s.poll(), Ok(SubmissionStatus::Complete) | Err(_));
-            if done {
-                held.release();
-            }
-            !done
-        });
-        pending.push((Arc::clone(&submission), Arc::clone(&leases)));
-        Ok(Box::new(Shared(submission, leases)))
+    /// freed meanwhile, until then.
+    pub fn submit(&self, device: &dyn GpuDevice) -> Result<Point> {
+        let leases = self.validate_and_lease(device)?;
+        if self.ops.is_empty() {
+            return Ok(Point::DONE);
+        }
+        let done = self.with_ops(|ops| device.submit(Queue::Main, ops, &[]))?;
+        for lease in leases {
+            lease.until(done);
+        }
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        if done.value() > last.value() {
+            *last = done;
+        }
+        Ok(done)
     }
 
     /// Checks the device and sizes, and leases every pooled array in one pass. A free racing this
@@ -253,12 +232,9 @@ impl<'p> OpList<'p> {
     /// Forget the launches and return scratch arrays to the pool, once the list's submissions
     /// finish.
     pub fn clear(&mut self) {
-        let pending = take(self.pending.get_mut().unwrap_or_else(|e| e.into_inner()));
-        for (submission, leases) in pending {
-            // an error, like a lost device, means the work is not running either
-            let _ = submission.wait(Duration::MAX);
-            leases.release();
-        }
+        let last = take(self.last.get_mut().unwrap_or_else(|e| e.into_inner()));
+        // an error, like a lost device, means the work is not running either
+        let _ = self.pool.device().wait(last, Duration::MAX);
         self.ops.clear();
         self.required_buffers.clear();
         for array in take(&mut self.temporaries) {

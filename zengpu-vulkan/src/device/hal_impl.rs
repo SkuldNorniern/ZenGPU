@@ -1,10 +1,9 @@
 use super::*;
 use std::ptr::NonNull;
 use zengpu_hal::{
-    BackendPreference, BufferCopyOp, ComputeCaps, DType, Format, FormatCaps, MmaShape,
-    PipelineStats, ReadSubmission, Reduction, TextureRead, TextureReadback, TextureRegion,
-    TextureWrite, TransferCaps, VideoCodec, VideoDecodeCaps, VideoDecoderHandle, VideoInfo,
-    VideoPlanes,
+    BackendPreference, ComputeCaps, DType, Format, FormatCaps, MmaShape, PipelineStats,
+    ReadSubmission, Reduction, TextureRead, TextureReadback, TextureRegion, TextureWrite,
+    TransferCaps, VideoCodec, VideoDecodeCaps, VideoDecoderHandle, VideoInfo, VideoPlanes,
 };
 
 impl GpuDevice for VulkanDevice {
@@ -470,82 +469,6 @@ impl GpuDevice for VulkanDevice {
             copy_nonoverlapping(buf.mapped.add(start), dst.as_mut_ptr(), dst.len());
         }
         Ok(())
-    }
-
-    fn copy_buffer(&self, copy: BufferCopyOp) -> Result<()> {
-        let BufferCopyOp {
-            src,
-            src_offset,
-            dst,
-            dst_offset,
-            len,
-        } = copy;
-        let buffers = self.buffers.lock().unwrap();
-        if self.slot_busy(src.index()) || self.slot_busy(dst.index()) {
-            return Err(GpuError::InvalidUsage(UsageError::BindingMismatch(
-                "copy_buffer cannot touch a buffer pending GPU work still uses".into(),
-            )));
-        }
-        let (src_buffer, dst_buffer) = {
-            let src_buf = buffers.get(src).ok_or_else(|| stale(src, &buffers))?;
-            let dst_buf = buffers.get(dst).ok_or_else(|| stale(dst, &buffers))?;
-            if !src_buf.usage.contains(BufferUsage::TRANSFER_SRC) {
-                return Err(GpuError::InvalidUsage(UsageError::MissingUsage {
-                    resource: "source buffer",
-                    needed: "TRANSFER_SRC",
-                }));
-            }
-            if !dst_buf.usage.contains(BufferUsage::TRANSFER_DST) {
-                return Err(GpuError::InvalidUsage(UsageError::MissingUsage {
-                    resource: "destination buffer",
-                    needed: "TRANSFER_DST",
-                }));
-            }
-            if src == dst {
-                return Err(GpuError::InvalidUsage(UsageError::BindingMismatch(
-                    "copy_buffer requires distinct source and destination buffers".into(),
-                )));
-            }
-            let src_end = src_offset.checked_add(len).ok_or_else(|| {
-                GpuError::InvalidUsage(UsageError::BindingMismatch(
-                    "source copy range overflows u64".into(),
-                ))
-            })?;
-            let dst_end = dst_offset.checked_add(len).ok_or_else(|| {
-                GpuError::InvalidUsage(UsageError::BindingMismatch(
-                    "destination copy range overflows u64".into(),
-                ))
-            })?;
-            if src_end > src_buf.size || dst_end > dst_buf.size {
-                return Err(GpuError::InvalidUsage(UsageError::BindingMismatch(
-                    format!(
-                        "copy ranges src {src_offset}..{src_end}/{} dst {dst_offset}..{dst_end}/{}",
-                        src_buf.size, dst_buf.size
-                    ),
-                )));
-            }
-            (src_buf.buffer, dst_buf.buffer)
-        };
-        if len == 0 {
-            return Ok(());
-        }
-        let result = self.one_shot_submit(|dev, cmd| {
-            unsafe {
-                dev.cmd_copy_buffer(
-                    cmd,
-                    src_buffer,
-                    dst_buffer,
-                    &[vk::BufferCopy {
-                        src_offset,
-                        dst_offset,
-                        size: len,
-                    }],
-                );
-            }
-            Ok(())
-        });
-        drop(buffers);
-        result
     }
 
     fn destroy_buffer(&self, buffer: BufferHandle) {
@@ -1127,188 +1050,16 @@ impl GpuDevice for VulkanDevice {
         }
     }
 
-    fn dispatch(
-        &self,
-        pipeline: PipelineHandle,
-        bindings: Bindings<'_>,
-        grid: [u32; 3],
-    ) -> Result<()> {
-        self.dispatch_batch(&[DispatchOp {
-            pipeline,
-            bindings,
-            grid,
-        }])
+    fn submit(&self, queue: Queue, ops: &[Op<'_>], waits: &[Point]) -> Result<Point> {
+        self.submit_ops(queue, ops, waits)
     }
 
-    fn dispatch_batch(&self, ops: &[DispatchOp<'_>]) -> Result<()> {
-        if ops.is_empty() {
-            return Ok(());
-        }
-        self.flush_queued_writes()?;
-
-        let buffers = self.buffers.lock().unwrap();
-        let textures = self.textures.lock().unwrap();
-        let bound_textures = self.bindless.bound_textures.lock().unwrap();
-        let pipelines = self.pipelines.lock().unwrap();
-        let samplers = self.samplers.lock().unwrap();
-
-        #[allow(clippy::type_complexity)]
-        let resolved: Vec<(
-            vk::Pipeline,
-            vk::PipelineLayout,
-            [u8; COMPUTE_PUSH_CONSTANT_BYTES],
-            usize,
-            [u32; 3],
-        )> = {
-            let mut out = Vec::with_capacity(ops.len());
-            for op in ops {
-                if op.grid.contains(&0) {
-                    return Err(GpuError::Dispatch(format!(
-                        "dispatch grid dimensions must be non-zero, got {:?}",
-                        op.grid
-                    )));
-                }
-                if op
-                    .grid
-                    .iter()
-                    .zip(self.inner.limits.max_dispatch_size)
-                    .any(|(requested, limit)| *requested > limit)
-                {
-                    return Err(GpuError::Dispatch(format!(
-                        "dispatch grid {:?} exceeds device limit {:?}",
-                        op.grid, self.inner.limits.max_dispatch_size
-                    )));
-                }
-                for &idx in op.bindings.buffers {
-                    if idx >= self.bindless.buffer_capacity {
-                        return Err(GpuError::InvalidUsage(UsageError::BindingMismatch(
-                            format!(
-                                "buffer binding index {idx} exceeds bindless capacity {}",
-                                self.bindless.buffer_capacity
-                            ),
-                        )));
-                    }
-                    let buffer = buffers.get_by_slot_index(idx).ok_or_else(|| {
-                        GpuError::InvalidUsage(UsageError::BindingMismatch(format!(
-                            "buffer binding index {idx} is not live"
-                        )))
-                    })?;
-                    if !buffer.usage.contains(BufferUsage::STORAGE) {
-                        return Err(GpuError::InvalidUsage(UsageError::MissingUsage {
-                            resource: "bound buffer",
-                            needed: "STORAGE",
-                        }));
-                    }
-                }
-                self.check_texel_bindings(&op.bindings, &textures, &bound_textures)?;
-                let p = pipelines
-                    .get(op.pipeline)
-                    .ok_or_else(|| GpuError::Dispatch("stale pipeline handle".to_string()))?;
-                let (vk_pipeline, vk_layout) = match p {
-                    VulkanPipeline::Compute { layout, pipeline } => (*pipeline, *layout),
-                    VulkanPipeline::Graphics { .. } => {
-                        return Err(GpuError::Dispatch(
-                            "dispatch called with a graphics pipeline handle".to_string(),
-                        ));
-                    }
-                };
-
-                let (pc, pc_len) = dispatch::push_constants(&op.bindings)?;
-
-                out.push((vk_pipeline, vk_layout, pc, pc_len, op.grid));
-            }
-            out
-        };
-
-        let bindless_set = self.bindless.set;
-        let last = resolved.len() - 1;
-        let result = self.one_shot_submit(move |dev, cmd| {
-            let barrier = vk::MemoryBarrier {
-                src_access_mask: vk::AccessFlags::SHADER_WRITE,
-                dst_access_mask: vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
-                ..Default::default()
-            };
-            unsafe {
-                for (i, (vk_pipeline, vk_layout, pc, pc_len, grid)) in resolved.iter().enumerate() {
-                    dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, *vk_pipeline);
-                    dev.cmd_bind_descriptor_sets(
-                        cmd,
-                        vk::PipelineBindPoint::COMPUTE,
-                        *vk_layout,
-                        0,
-                        &[bindless_set],
-                        &[],
-                    );
-                    if *pc_len != 0 {
-                        dev.cmd_push_constants(
-                            cmd,
-                            *vk_layout,
-                            vk::ShaderStageFlags::COMPUTE,
-                            0,
-                            &pc[..*pc_len],
-                        );
-                    }
-                    dev.cmd_dispatch(cmd, grid[0], grid[1], grid[2]);
-                    if i != last {
-                        dev.cmd_pipeline_barrier(
-                            cmd,
-                            vk::PipelineStageFlags::COMPUTE_SHADER,
-                            vk::PipelineStageFlags::COMPUTE_SHADER,
-                            vk::DependencyFlags::empty(),
-                            &[barrier],
-                            &[],
-                            &[],
-                        );
-                    }
-                }
-                dispatch::hand_off(dev, cmd, self.inner.graphics);
-            }
-            Ok(())
-        });
-        drop(samplers);
-        drop(pipelines);
-        drop(bound_textures);
-        drop(textures);
-        drop(buffers);
-        result
+    fn is_done(&self, point: Point) -> Result<bool> {
+        self.point_done(point)
     }
 
-    fn submit_batch(&self, ops: &[DispatchOp<'_>]) -> Result<Submission> {
-        self.submit_compute_batch_async(ops)
-    }
-
-    fn submit_compute_ops(&self, ops: &[ComputeOp<'_>]) -> Result<Submission> {
-        self.submit_mixed_compute_async(ops)
-    }
-
-    fn submit_compute_async(
-        &self,
-        ops: &[ComputeOp<'_>],
-        waits: &[QueueTicket],
-    ) -> Result<(Submission, QueueTicket)> {
-        if self.inner.async_lane.is_none() {
-            let submission = self.submit_compute_ops_after(ops, waits)?;
-            return Ok((submission, QueueTicket::COMPLETE));
-        }
-        self.submit_mixed_compute_on(Lane::Async, ops, waits)
-    }
-
-    fn submit_compute_ops_after(
-        &self,
-        ops: &[ComputeOp<'_>],
-        waits: &[QueueTicket],
-    ) -> Result<Submission> {
-        self.submit_mixed_compute_on(Lane::Main, ops, waits)
-            .map(|(submission, _)| submission)
-    }
-
-    fn submit_copy_async(
-        &self,
-        copies: &[BufferCopyOp],
-        waits: &[QueueTicket],
-    ) -> Result<(Submission, QueueTicket)> {
-        let ops: Vec<ComputeOp<'_>> = copies.iter().copied().map(ComputeOp::CopyBuffer).collect();
-        self.submit_compute_async(&ops, waits)
+    fn wait(&self, point: Point, timeout: Duration) -> Result<()> {
+        self.wait_point(point, timeout)
     }
 
     fn create_timestamp_pool(&self, count: u32) -> Result<QueryPoolHandle> {
@@ -1338,40 +1089,6 @@ impl GpuDevice for VulkanDevice {
 
     fn read_timestamp_pool(&self, pool: QueryPoolHandle) -> Result<Option<Vec<u64>>> {
         GraphicsDevice::read_timestamps(self, pool)
-    }
-
-    fn poll_ticket(&self, ticket: QueueTicket) -> Result<SubmissionStatus> {
-        let Some(async_lane) = &self.inner.async_lane else {
-            return Ok(SubmissionStatus::Complete);
-        };
-        let reached = unsafe {
-            self.inner
-                .device
-                .get_semaphore_counter_value(async_lane.timeline)
-        }
-        .map_err(|e| map_vk_err("vkGetSemaphoreCounterValue", e))?;
-        Ok(if reached >= ticket.value() {
-            SubmissionStatus::Complete
-        } else {
-            SubmissionStatus::Pending
-        })
-    }
-
-    fn wait_ticket(&self, ticket: QueueTicket, timeout: Duration) -> Result<()> {
-        let Some(async_lane) = &self.inner.async_lane else {
-            return Ok(());
-        };
-        let semaphores = [async_lane.timeline];
-        let values = [ticket.value()];
-        let wait_info = vk::SemaphoreWaitInfo::default()
-            .semaphores(&semaphores)
-            .values(&values);
-        let timeout_ns = VulkanSubmission::timeout_ns(timeout);
-        match unsafe { self.inner.device.wait_semaphores(&wait_info, timeout_ns) } {
-            Ok(()) => Ok(()),
-            Err(vk::Result::TIMEOUT) => Err(GpuError::Timeout),
-            Err(e) => Err(map_vk_err("vkWaitSemaphores", e)),
-        }
     }
 }
 

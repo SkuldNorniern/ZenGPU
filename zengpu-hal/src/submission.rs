@@ -1,5 +1,3 @@
-use std::any::Any;
-use std::sync::Arc;
 use std::time::Duration;
 
 use crate::{GpuError, Result, UsageError};
@@ -31,31 +29,6 @@ pub trait GpuSubmission: Send + Sync {
 }
 
 pub type Submission = Box<dyn GpuSubmission>;
-
-/// A point on one device's compute queue that another device of the same backend can wait for on
-/// the GPU, without a host wait. From `GpuDevice::signal_fence`.
-pub trait GpuFence: Send + Sync {
-    fn as_any(&self) -> &dyn Any;
-}
-
-pub type Fence = Arc<dyn GpuFence>;
-
-/// Completion point from `GpuDevice::signal_ticket` or `GpuDevice::submit_compute_async`.
-/// Only valid on the device that issued it. `COMPLETE` is reached from the start.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
-pub struct QueueTicket(u64);
-
-impl QueueTicket {
-    pub const COMPLETE: Self = Self(0);
-
-    pub const fn new(value: u64) -> Self {
-        Self(value)
-    }
-
-    pub const fn value(self) -> u64 {
-        self.0
-    }
-}
 
 /// Bytes are taken once the read has completed.
 pub trait GpuReadback: GpuSubmission {

@@ -25,13 +25,13 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::any::Any;
+use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{HashMap, VecDeque};
 use std::env;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::hash::{Hash, Hasher};
 use std::hint::spin_loop;
-use std::mem::{forget, take};
+use std::mem::forget;
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::ptr::NonNull;
@@ -41,15 +41,14 @@ use std::thread::{sleep, yield_now};
 use std::time::{Duration, Instant};
 
 use zengpu_hal::{
-    AdapterInfo, AdapterRequest, BackendPreference, Bindings, BufferCopyOp, BufferDesc,
-    BufferHandle, BufferUsage, CompletedReadback, CompletedSubmission, ComputeCaps, ComputeOp,
-    ComputePipelineDesc, DType, DeviceLimits, DeviceRequest, DeviceType, DispatchOp, Features,
-    Fence, GpuAdapter, GpuDevice, GpuError, GpuFence, GpuInstance, GpuReadback, GpuSubmission,
-    HalCapabilities, HostBuffer, HostTransfer, InFlight, MemoryBudget, MemoryUsage, MmaShape,
-    PeerCopyOp, PipelineHandle, PipelineStats, PowerPreference, QueryPoolHandle, QueueTicket,
-    ReadSubmission, Result, SamplerDesc, SamplerHandle, Scalar, ShaderDesc, ShaderHandle,
-    ShaderSource, SlotMap, Submission, SubmissionStatus, TextureDesc, TextureHandle, UsageError,
-    WaitPolicy, marker,
+    AdapterInfo, AdapterRequest, BackendPreference, BufferCopyOp, BufferDesc, BufferHandle,
+    BufferUsage, CompletedReadback, CompletedSubmission, ComputeCaps, ComputePipelineDesc, DType,
+    DeviceLimits, DeviceRequest, DeviceType, DispatchOp, Features, GpuAdapter, GpuDevice, GpuError,
+    GpuInstance, GpuReadback, GpuSubmission, HalCapabilities, HostBuffer, HostTransfer, InFlight,
+    MemoryBudget, MemoryUsage, MmaShape, Op, PeerCopyOp, PipelineHandle, PipelineStats, Point,
+    PowerPreference, QueryPoolHandle, Queue, ReadSubmission, Result, SamplerDesc, SamplerHandle,
+    Scalar, ShaderDesc, ShaderHandle, ShaderSource, SlotMap, Submission, SubmissionStatus,
+    TextureDesc, TextureHandle, Timeline, UsageError, WaitPolicy, marker,
 };
 
 mod hip_layout {
@@ -71,10 +70,10 @@ use alloc::{BlockCache, FreeReaper};
 
 mod cache;
 
-mod copy_lane;
 mod peer;
+mod points;
 mod timestamps;
-use peer::PeerStaging;
+use points::{TIMELINES, Work};
 use timestamps::TimestampPool;
 
 mod pinned;
@@ -756,16 +755,13 @@ struct HipCore {
     /// Async compute, copies and downloads, running beside `stream`.
     side: HipStream,
     timestamps: Mutex<SlotMap<marker::QueryPool, TimestampPool>>,
-    tickets: Mutex<TicketTable>,
-    ticket_issue: Mutex<()>,
+    timeline: Arc<Timeline<Work>>,
     buffers: Mutex<SlotMap<marker::Buffer, HipBuffer>>,
     shaders: Mutex<SlotMap<marker::Shader, Arc<HipModule>>>,
     pipelines: Mutex<SlotMap<marker::Pipeline, HipPipeline>>,
     lifetime: Mutex<LifetimeState>,
     peer_access: Mutex<HashMap<i32, bool>>,
     cache_dir: Option<PathBuf>,
-    /// Pinned staging for cross-GPU copies, made on first use. `Some(None)`: no pinned memory.
-    peer_staging: Mutex<Option<Option<PeerStaging>>>,
     /// Freed blocks, reused on this device's stream.
     block_cache: Mutex<BlockCache>,
     events: Arc<EventPool>,
@@ -805,28 +801,41 @@ impl HipCore {
         unsafe { self.check(hipStreamSynchronize(self.stream), "hipStreamSynchronize") }
     }
 
-    /// Blocks until queued work on `touched` is done, leaving unrelated work pending. Writes wait
-    /// for every lane's last access; reads wait only for the last write.
-    fn settle(&self, touched: &[(usize, bool)]) -> Result<()> {
+    /// Whether the GPU has passed `event`.
+    fn reached(&self, event: &OwnedEvent) -> Result<bool> {
         self.activate()?;
-        let events: Vec<Arc<OwnedEvent>> = {
-            let lifetime = lock(&self.lifetime)?;
-            let mut events = Vec::new();
-            for &(ptr, written) in touched {
-                let Some(hazard) = lifetime.hazards.get(&ptr) else {
-                    continue;
-                };
-                if written {
-                    events.extend(hazard.last_access.iter().flatten().cloned());
-                }
-                events.extend(hazard.last_write.as_ref().map(|(_, e)| Arc::clone(e)));
-            }
-            events
-        };
-        for event in events {
-            unsafe { self.check(hipEventSynchronize(event.raw), "hipEventSynchronize")? };
+        match unsafe { hipEventQuery(event.raw) } {
+            HIP_ERROR_NOT_READY => Ok(false),
+            code => self.check(code, "hipEventQuery").map(|()| true),
         }
-        Ok(())
+    }
+
+    /// `GpuError::Timeout` once `timeout` is over. Without one, HIP blocks after a short spin.
+    fn wait_for(&self, event: &OwnedEvent, timeout: Duration) -> Result<()> {
+        let start = Instant::now();
+        let deadline = start.checked_add(timeout);
+        loop {
+            if self.reached(event)? {
+                return Ok(());
+            }
+            let now = Instant::now();
+            if timeout == Duration::ZERO || deadline.is_some_and(|d| now >= d) {
+                return Err(GpuError::Timeout);
+            }
+            if timeout == Duration::MAX && now - start < WAIT_SPIN {
+                spin_loop();
+            } else if timeout == Duration::MAX {
+                let code = unsafe { hipEventSynchronize(event.raw) };
+                if code != HIP_ERROR_NOT_READY {
+                    self.check(code, "hipEventSynchronize")?;
+                }
+            } else if now - start < SPIN_BEFORE_SLEEP {
+                yield_now();
+            } else {
+                let left = deadline.map_or(POLL_SLEEP, |d| d - now);
+                sleep(POLL_SLEEP.min(left));
+            }
+        }
     }
 
     fn record_timestamp(&self, stream: HipStream, pool: QueryPoolHandle, index: u32) -> Result<()> {
@@ -1074,95 +1083,11 @@ impl HipCore {
         }
     }
 
-    /// Resources destroyed while the batch is in flight stay alive until it completes. The tables
-    /// are locked once per batch.
-    fn submit<T>(
-        self: &Arc<Self>,
-        ops: &[T],
-        touched: impl Fn(&BufferTable, &T, &mut Vec<(usize, bool)>),
-        enqueue: impl Fn(&Self, HipStream, &PipelineTable, &BufferTable, &T) -> Result<()>,
-    ) -> Result<Submission> {
-        Ok(self.submit_on(Lane::Compute, ops, &[], touched, enqueue)?.0)
-    }
-
-    /// Like `submit` on `lane`, after `waits` complete on the GPU. The event is the completion
-    /// point of the work, or `None` when nothing was queued.
-    fn submit_on<T>(
-        self: &Arc<Self>,
-        lane: Lane,
-        ops: &[T],
-        waits: &[QueueTicket],
-        touched: impl Fn(&BufferTable, &T, &mut Vec<(usize, bool)>),
-        enqueue: impl Fn(&Self, HipStream, &PipelineTable, &BufferTable, &T) -> Result<()>,
-    ) -> Result<(Submission, Option<Arc<OwnedEvent>>)> {
-        if ops.is_empty() && waits.is_empty() {
-            return Ok((Box::new(CompletedSubmission), None));
-        }
-        let wait_events = self.resolve_tickets(waits)?;
-        let mut list = Vec::new();
-        {
-            let buffers = lock(&self.buffers)?;
-            for op in ops {
-                touched(&buffers, op, &mut list);
-            }
-        }
-        let stream = self.lane_stream(lane);
-        let submission = self.record(lane, None, &accesses(list), |core| {
-            for event in &wait_events {
-                unsafe {
-                    core.check(
-                        hipStreamWaitEvent(stream, event.raw, 0),
-                        "hipStreamWaitEvent",
-                    )?
-                };
-            }
-            let pipelines = lock(&core.pipelines)?;
-            let buffers = lock(&core.buffers)?;
-            ops.iter()
-                .try_for_each(|op| enqueue(core, stream, &pipelines, &buffers, op))
-        })?;
-        let event = lock(&submission.event)?.clone();
-        Ok((Box::new(submission), event))
-    }
-
-    fn resolve_tickets(&self, waits: &[QueueTicket]) -> Result<Vec<Arc<OwnedEvent>>> {
-        let tickets = lock(&self.tickets)?;
-        Ok(waits.iter().filter_map(|&t| tickets.get(t)).collect())
-    }
-
-    fn issue_ticket(&self, event: Arc<OwnedEvent>) -> Result<QueueTicket> {
-        let _issue = lock(&self.ticket_issue)?;
-        let oldest = {
-            let tickets = lock(&self.tickets)?;
-            if tickets.live.len() >= TICKET_CAP {
-                tickets.live.front().map(|(_, e)| Arc::clone(e))
-            } else {
-                None
-            }
-        };
-        if let Some(old) = oldest {
-            // SAFETY: the event is live. Pollers can still query it during this wait; eviction
-            // becomes visible only after completion, without holding the ticket table locked.
-            unsafe { self.check(hipEventSynchronize(old.raw), "hipEventSynchronize")? };
-        }
-        let (ticket, _) = lock(&self.tickets)?.issue(event);
-        Ok(ticket)
-    }
-
     fn lane_stream(&self, lane: Lane) -> HipStream {
         match lane {
             Lane::Compute => self.stream,
             Lane::Upload => self.upload,
             Lane::Download | Lane::Async | Lane::Copy => self.side,
-        }
-    }
-
-    /// Dispatch bindings, all taken as written.
-    fn dispatch_touches(buffers: &BufferTable, op: &DispatchOp<'_>, out: &mut Vec<(usize, bool)>) {
-        for &slot in op.bindings.buffers {
-            if let Some(buffer) = buffers.get_by_slot_index(slot) {
-                out.push((buffer.ptr as usize, true));
-            }
         }
     }
 
@@ -1185,6 +1110,23 @@ impl HipCore {
         touched: &[(usize, bool)],
         enqueue: impl FnOnce(&Self) -> Result<()>,
     ) -> Result<HipSubmission> {
+        let (serial, event) = self.enqueue(lane, touched, enqueue)?;
+        Ok(HipSubmission {
+            serial,
+            core: Arc::clone(self),
+            event: Mutex::new(Some(event)),
+            lease,
+        })
+    }
+
+    /// Runs `enqueue` after other lanes' queued work on `touched`, with the queue lock held.
+    /// Returns the serial of the work and the event at its end.
+    fn enqueue(
+        &self,
+        lane: Lane,
+        touched: &[(usize, bool)],
+        enqueue: impl FnOnce(&Self) -> Result<()>,
+    ) -> Result<(u64, Arc<OwnedEvent>)> {
         self.activate()?;
         let stream = self.lane_stream(lane);
         let serial = {
@@ -1200,6 +1142,8 @@ impl HipCore {
 
         let recorded = (|| {
             enqueue(self)?;
+            // a peer copy leaves the other device current
+            self.activate()?;
             let event = self.events.take(self)?;
             unsafe { self.check(hipEventRecord(event.raw, stream), "hipEventRecord")? };
             let mut lifetime = lock(&self.lifetime)?;
@@ -1214,15 +1158,12 @@ impl HipCore {
         })();
 
         match recorded {
-            Ok(event) => Ok(HipSubmission {
-                serial,
-                core: Arc::clone(self),
-                event: Mutex::new(Some(event)),
-                lease,
-                peers: Mutex::new(Vec::new()),
-            }),
+            Ok(event) => Ok((serial, event)),
             Err(error) => {
-                unsafe { hipStreamSynchronize(stream) };
+                unsafe {
+                    hipSetDevice(self.info.ordinal);
+                    hipStreamSynchronize(stream);
+                }
                 self.finish(serial);
                 Err(error)
             }
@@ -1283,6 +1224,10 @@ impl Drop for HipCore {
             hipStreamSynchronize(self.upload);
             hipStreamSynchronize(self.side);
         }
+        for queue in [Queue::Main, Queue::Compute, Queue::Copy] {
+            // the resources behind them are drained below
+            drop(self.timeline.settle(self.timeline.last(queue)));
+        }
         let buffers: Vec<HipBuffer> = self
             .buffers
             .get_mut()
@@ -1325,9 +1270,6 @@ impl Drop for HipCore {
             hipStreamDestroy(self.upload);
             hipStreamDestroy(self.side);
         }
-        if let Ok(staging) = self.peer_staging.get_mut() {
-            staging.take();
-        }
         self.pinned.trim(0);
     }
 }
@@ -1340,130 +1282,52 @@ fn stale<K, V>(table: &SlotMap<K, V>, handle: zengpu_hal::Handle<K>) -> GpuError
     })
 }
 
-const TICKET_CAP: usize = 1024;
-
-/// Events behind live tickets. Tickets older than the ring count as complete.
-#[derive(Default)]
-struct TicketTable {
-    last: u64,
-    floor: u64,
-    live: VecDeque<(u64, Arc<OwnedEvent>)>,
-}
-
-impl TicketTable {
-    /// The new ticket, and the event pushed out of the ring, which the caller must let finish.
-    fn issue(&mut self, event: Arc<OwnedEvent>) -> (QueueTicket, Option<Arc<OwnedEvent>>) {
-        self.last += 1;
-        self.live.push_back((self.last, event));
-        let mut evicted = None;
-        if self.live.len() > TICKET_CAP
-            && let Some((value, old)) = self.live.pop_front()
-        {
-            self.floor = value;
-            evicted = Some(old);
-        }
-        (QueueTicket::new(self.last), evicted)
-    }
-
-    fn get(&self, ticket: QueueTicket) -> Option<Arc<OwnedEvent>> {
-        let value = ticket.value();
-        if value <= self.floor {
-            return None;
-        }
-        let at = self.live.binary_search_by_key(&value, |(v, _)| *v).ok()?;
-        self.live.get(at).map(|(_, event)| Arc::clone(event))
-    }
-}
-
 struct HipSubmission {
     serial: u64,
     core: Arc<HipCore>,
     event: Mutex<Option<Arc<OwnedEvent>>>,
     /// Dropped only after the event completes.
     lease: Option<PinnedLease>,
-    /// Source-side halves of a cross-device copy. They hold the source's buffers until done.
-    peers: Mutex<Vec<HipSubmission>>,
 }
 
 impl HipSubmission {
-    fn query(&self) -> Result<SubmissionStatus> {
-        self.core.activate()?;
-        let mut event = lock(&self.event)?;
-        let Some(raw) = event.as_ref().map(|e| e.raw) else {
-            return Ok(SubmissionStatus::Complete);
-        };
-        match unsafe { hipEventQuery(raw) } {
-            HIP_SUCCESS => {
-                *event = None;
-                self.core.finish(self.serial);
-                drop(event);
-                self.release_peers();
-                Ok(SubmissionStatus::Complete)
-            }
-            HIP_ERROR_NOT_READY => Ok(SubmissionStatus::Pending),
-            code => {
-                *event = None;
-                self.core.finish(self.serial);
-                Err(self
-                    .core
-                    .check(code, "hipEventQuery")
-                    .err()
-                    .unwrap_or(GpuError::DeviceLost))
-            }
-        }
+    fn event(&self) -> Result<Option<Arc<OwnedEvent>>> {
+        Ok(lock(&self.event)?.clone())
     }
-}
 
-impl HipSubmission {
-    fn release_peers(&self) {
-        let peers = self
-            .peers
-            .lock()
-            .map(|mut p| take(&mut *p))
-            .unwrap_or_default();
-        drop(peers);
+    /// Closes the submission, once.
+    fn close(&self) -> Result<()> {
+        if lock(&self.event)?.take().is_some() {
+            self.core.finish(self.serial);
+        }
+        Ok(())
     }
 }
 
 impl GpuSubmission for HipSubmission {
     fn poll(&self) -> Result<SubmissionStatus> {
-        self.query()
+        if let Some(event) = self.event()? {
+            match self.core.reached(&event) {
+                Ok(false) => return Ok(SubmissionStatus::Pending),
+                Ok(true) => self.close()?,
+                Err(error) => {
+                    self.close()?;
+                    return Err(error);
+                }
+            }
+        }
+        Ok(SubmissionStatus::Complete)
     }
 
     fn wait(&self, timeout: Duration) -> Result<()> {
-        if timeout == Duration::MAX {
-            let start = Instant::now();
-            while start.elapsed() < WAIT_SPIN {
-                if self.query()? == SubmissionStatus::Complete {
-                    return Ok(());
-                }
-                spin_loop();
+        if let Some(event) = self.event()? {
+            let waited = self.core.wait_for(&event, timeout);
+            if !matches!(waited, Err(GpuError::Timeout)) {
+                self.close()?;
             }
-            let event = lock(&self.event)?.clone();
-            if let Some(event) = event {
-                let code = unsafe { hipEventSynchronize(event.raw) };
-                if code != HIP_SUCCESS && code != HIP_ERROR_NOT_READY {
-                    self.core.check(code, "hipEventSynchronize")?;
-                }
-            }
+            waited?;
         }
-        let start = Instant::now();
-        let deadline = start.checked_add(timeout);
-        loop {
-            if self.query()? == SubmissionStatus::Complete {
-                return Ok(());
-            }
-            let now = Instant::now();
-            if timeout == Duration::ZERO || deadline.is_some_and(|d| now >= d) {
-                return Err(GpuError::Timeout);
-            }
-            if now - start < SPIN_BEFORE_SLEEP {
-                yield_now();
-            } else {
-                let left = deadline.map_or(POLL_SLEEP, |d| d - now);
-                sleep(POLL_SLEEP.min(left));
-            }
-        }
+        Ok(())
     }
 }
 
@@ -1481,16 +1345,6 @@ impl Drop for HipSubmission {
             hipEventSynchronize(event.raw);
         }
         self.core.finish(self.serial);
-    }
-}
-
-struct HipFence {
-    event: Arc<OwnedEvent>,
-}
-
-impl GpuFence for HipFence {
-    fn as_any(&self) -> &dyn Any {
-        self
     }
 }
 
@@ -1718,15 +1572,13 @@ impl GpuAdapter for HipAdapter {
                 upload,
                 side,
                 timestamps: Mutex::new(SlotMap::new()),
-                tickets: Mutex::new(TicketTable::default()),
-                ticket_issue: Mutex::new(()),
+                timeline: TIMELINES.open(),
                 buffers: Mutex::new(SlotMap::new()),
                 shaders: Mutex::new(SlotMap::new()),
                 pipelines: Mutex::new(SlotMap::new()),
                 lifetime: Mutex::new(LifetimeState::default()),
                 peer_access: Mutex::new(HashMap::new()),
                 cache_dir: req.pipeline_cache_path.as_deref().map(cache::dir_for),
-                peer_staging: Mutex::new(None),
                 block_cache: Mutex::new(BlockCache::new(
                     (self.dev_info.total_mem / 8).min(512 << 20),
                 )),
@@ -1861,42 +1713,6 @@ impl HipDevice {
             }
         }
     }
-
-    fn submit_compute_on(
-        &self,
-        lane: Lane,
-        ops: &[ComputeOp<'_>],
-        waits: &[QueueTicket],
-    ) -> Result<(Submission, Option<Arc<OwnedEvent>>)> {
-        let touches =
-            |buffers: &BufferTable, op: &ComputeOp<'_>, out: &mut Vec<(usize, bool)>| match op {
-                ComputeOp::CopyBuffer(copy) => {
-                    for (handle, written) in [(copy.src, false), (copy.dst, true)] {
-                        if let Some(buffer) = buffers.get(handle) {
-                            out.push((buffer.ptr as usize, written));
-                        }
-                    }
-                }
-                ComputeOp::Dispatch(dispatch) => HipCore::dispatch_touches(buffers, dispatch, out),
-                ComputeOp::DispatchIndirect(_) | ComputeOp::Timestamp { .. } => {}
-            };
-        self.core.submit_on(
-            lane,
-            ops,
-            waits,
-            touches,
-            |core, stream, pipelines, buffers, op| match op {
-                ComputeOp::CopyBuffer(copy) => core.enqueue_copy(stream, buffers, copy),
-                ComputeOp::Dispatch(dispatch) => core.launch(stream, pipelines, buffers, dispatch),
-                ComputeOp::Timestamp { pool, index } => {
-                    core.record_timestamp(stream, *pool, *index)
-                }
-                ComputeOp::DispatchIndirect(_) => Err(zengpu_hal::GpuError::Unsupported(
-                    "hip: indirect dispatch".into(),
-                )),
-            },
-        )
-    }
 }
 
 impl GpuDevice for HipDevice {
@@ -1965,6 +1781,7 @@ impl GpuDevice for HipDevice {
     }
 
     fn create_buffer(&self, desc: BufferDesc) -> Result<BufferHandle> {
+        self.core.reap(1)?;
         let size =
             usize::try_from(desc.size).map_err(|_| GpuError::OutOfMemory(MemoryUsage::GpuOnly))?;
         self.core.activate()?;
@@ -2080,11 +1897,6 @@ impl GpuDevice for HipDevice {
             .read_into(dst)
     }
 
-    fn copy_buffer(&self, copy: BufferCopyOp) -> Result<()> {
-        self.submit_compute_ops(&[ComputeOp::CopyBuffer(copy)])?
-            .wait(Duration::MAX)
-    }
-
     fn device_ordinal(&self) -> Option<u32> {
         u32::try_from(self.core.info.ordinal).ok()
     }
@@ -2139,125 +1951,15 @@ impl GpuDevice for HipDevice {
 
     fn copy_from_peer(
         &self,
-        dst: BufferHandle,
+        copy: PeerCopyOp,
         src_device: &dyn GpuDevice,
-        src: BufferHandle,
-        bytes: u64,
-    ) -> Result<()> {
+        waits: &[Point],
+    ) -> Result<Point> {
         let src_device = src_device
             .as_any()
             .downcast_ref::<HipDevice>()
             .ok_or_else(|| GpuError::Unsupported("hip: peer source is not a HIP device".into()))?;
-        let dst_buf = self.core.buffer(dst)?;
-        let src_buf = src_device.core.buffer(src)?;
-        checked_range(0, bytes, dst_buf.size, "peer copy destination")?;
-        checked_range(0, bytes, src_buf.size, "peer copy source")?;
-        self.core.settle(&[(dst_buf.ptr as usize, true)])?;
-        src_device.core.settle(&[(src_buf.ptr as usize, false)])?;
-        if bytes == 0 {
-            return Ok(());
-        }
-        let bytes = bytes as usize;
-
-        let dst_ordinal = self.core.info.ordinal;
-        let src_ordinal = src_device.core.info.ordinal;
-        if Arc::ptr_eq(&self.core, &src_device.core) {
-            if src == dst {
-                return Err(binding_error(
-                    "copy_from_peer requires distinct source and destination buffers",
-                ));
-            }
-            self.core.activate()?;
-            unsafe {
-                self.core.check(
-                    hipMemcpyAsync(
-                        dst_buf.ptr,
-                        src_buf.ptr,
-                        bytes,
-                        HIP_MEMCPY_DEFAULT,
-                        self.core.stream,
-                    ),
-                    "hipMemcpyAsync D→D",
-                )?;
-            }
-            return self.core.synchronize();
-        }
-
-        self.core.synchronize()?;
-        src_device.core.synchronize()?;
-        if u32::try_from(src_ordinal).is_ok_and(|peer| self.can_peer(peer)) {
-            self.core.activate()?;
-            unsafe {
-                self.core.check(
-                    hipMemcpyPeer(dst_buf.ptr, dst_ordinal, src_buf.ptr, src_ordinal, bytes),
-                    "hipMemcpyPeer",
-                )?;
-            }
-        } else if let Some(staging) = lock(&self.core.peer_staging)?
-            .get_or_insert_with(|| PeerStaging::new(Arc::clone(&self.core.reaper)))
-            .as_ref()
-        {
-            staging.copy(&self.core, dst_buf, &src_device.core, src_buf, bytes)?;
-        } else {
-            let mut staging = vec![0u8; bytes.min(peer::CHUNK)];
-            for offset in (0..bytes).step_by(peer::CHUNK) {
-                let len = (bytes - offset).min(peer::CHUNK);
-                let chunk = &mut staging[..len];
-                src_device.core.activate()?;
-                unsafe {
-                    src_device.core.check(
-                        hipMemcpy(
-                            chunk.as_mut_ptr() as *mut c_void,
-                            src_buf.ptr.cast::<u8>().add(offset).cast::<c_void>(),
-                            len,
-                            src_buf.copy_kind(HIP_MEMCPY_D2H),
-                        ),
-                        "hipMemcpy peer fallback D→H",
-                    )?;
-                }
-                self.core.activate()?;
-                unsafe {
-                    self.core.check(
-                        hipMemcpy(
-                            dst_buf.ptr.cast::<u8>().add(offset).cast::<c_void>(),
-                            chunk.as_ptr() as *const c_void,
-                            len,
-                            dst_buf.copy_kind(HIP_MEMCPY_H2D),
-                        ),
-                        "hipMemcpy peer fallback H→D",
-                    )?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn signal_fence(&self) -> Result<Fence> {
-        let _queue = lock(&self.core.queue)?;
-        self.core.activate()?;
-        let event = self.core.events.take(&self.core)?;
-        unsafe {
-            self.core.check(
-                hipEventRecord(event.raw, self.core.stream),
-                "hipEventRecord",
-            )?
-        };
-        Ok(Arc::new(HipFence { event }))
-    }
-
-    fn wait_fence(&self, fence: &dyn GpuFence) -> Result<()> {
-        let _queue = lock(&self.core.queue)?;
-        let fence = fence
-            .as_any()
-            .downcast_ref::<HipFence>()
-            .ok_or_else(|| binding_error("hip: wait_fence needs a fence from a HIP device"))?;
-        self.core.activate()?;
-        unsafe {
-            self.core.check(
-                hipStreamWaitEvent(self.core.stream, fence.event.raw, 0),
-                "hipStreamWaitEvent",
-            )
-        }
+        self.peer_copy(src_device, copy, waits)
     }
 
     fn destroy_buffer(&self, buffer: BufferHandle) {
@@ -2451,136 +2153,16 @@ impl GpuDevice for HipDevice {
         }
     }
 
-    fn dispatch(
-        &self,
-        pipeline: PipelineHandle,
-        bindings: Bindings<'_>,
-        grid: [u32; 3],
-    ) -> Result<()> {
-        self.dispatch_batch(&[DispatchOp {
-            pipeline,
-            bindings,
-            grid,
-        }])
+    fn submit(&self, queue: Queue, ops: &[Op<'_>], waits: &[Point]) -> Result<Point> {
+        self.core.submit(queue, ops, waits)
     }
 
-    fn dispatch_batch(&self, ops: &[DispatchOp<'_>]) -> Result<()> {
-        self.submit_batch(ops)?.wait(Duration::MAX)
+    fn is_done(&self, point: Point) -> Result<bool> {
+        self.core.point_done(point)
     }
 
-    fn submit_batch(&self, ops: &[DispatchOp<'_>]) -> Result<Submission> {
-        self.core
-            .submit(ops, HipCore::dispatch_touches, HipCore::launch)
-    }
-
-    fn submit_compute_ops(&self, ops: &[ComputeOp<'_>]) -> Result<Submission> {
-        self.submit_compute_on(Lane::Compute, ops, &[])
-            .map(|(submission, _)| submission)
-    }
-
-    fn submit_compute_async(
-        &self,
-        ops: &[ComputeOp<'_>],
-        waits: &[QueueTicket],
-    ) -> Result<(Submission, QueueTicket)> {
-        let (submission, event) = self.submit_compute_on(Lane::Async, ops, waits)?;
-        let ticket = match event {
-            Some(event) => self.core.issue_ticket(event)?,
-            None => QueueTicket::COMPLETE,
-        };
-        Ok((submission, ticket))
-    }
-
-    fn submit_compute_ops_after(
-        &self,
-        ops: &[ComputeOp<'_>],
-        waits: &[QueueTicket],
-    ) -> Result<Submission> {
-        self.submit_compute_on(Lane::Compute, ops, waits)
-            .map(|(submission, _)| submission)
-    }
-
-    fn submit_copy_async(
-        &self,
-        copies: &[BufferCopyOp],
-        waits: &[QueueTicket],
-    ) -> Result<(Submission, QueueTicket)> {
-        let ops: Vec<ComputeOp<'_>> = copies.iter().copied().map(ComputeOp::CopyBuffer).collect();
-        let (submission, event) = self.submit_compute_on(Lane::Copy, &ops, waits)?;
-        self.ticket_for(submission, event)
-    }
-
-    fn submit_copy_from_peer(
-        &self,
-        copy: PeerCopyOp,
-        src_device: &dyn GpuDevice,
-        waits: &[QueueTicket],
-    ) -> Result<(Submission, QueueTicket)> {
-        let src_device = src_device
-            .as_any()
-            .downcast_ref::<HipDevice>()
-            .ok_or_else(|| GpuError::Unsupported("hip: peer source is not a HIP device".into()))?;
-        let (submission, event) = self.peer_copy_async(src_device, copy, waits)?;
-        self.ticket_for(submission, event)
-    }
-
-    fn signal_ticket(&self) -> Result<QueueTicket> {
-        let _queue = lock(&self.core.queue)?;
-        self.core.activate()?;
-        let event = self.core.events.take(&self.core)?;
-        unsafe {
-            self.core.check(
-                hipEventRecord(event.raw, self.core.stream),
-                "hipEventRecord",
-            )?
-        };
-        self.core.issue_ticket(event)
-    }
-
-    fn poll_ticket(&self, ticket: QueueTicket) -> Result<SubmissionStatus> {
-        self.core.activate()?;
-        let Some(event) = lock(&self.core.tickets)?.get(ticket) else {
-            return Ok(SubmissionStatus::Complete);
-        };
-        match unsafe { hipEventQuery(event.raw) } {
-            HIP_SUCCESS => Ok(SubmissionStatus::Complete),
-            HIP_ERROR_NOT_READY => Ok(SubmissionStatus::Pending),
-            code => Err(self
-                .core
-                .check(code, "hipEventQuery")
-                .err()
-                .unwrap_or(GpuError::DeviceLost)),
-        }
-    }
-
-    fn wait_ticket(&self, ticket: QueueTicket, timeout: Duration) -> Result<()> {
-        let Some(event) = lock(&self.core.tickets)?.get(ticket) else {
-            return Ok(());
-        };
-        if timeout == Duration::MAX {
-            self.core.activate()?;
-            return unsafe {
-                self.core
-                    .check(hipEventSynchronize(event.raw), "hipEventSynchronize")
-            };
-        }
-        let start = Instant::now();
-        let deadline = start.checked_add(timeout);
-        loop {
-            if self.poll_ticket(ticket)? == SubmissionStatus::Complete {
-                return Ok(());
-            }
-            let now = Instant::now();
-            if timeout == Duration::ZERO || deadline.is_some_and(|d| now >= d) {
-                return Err(GpuError::Timeout);
-            }
-            if now - start < SPIN_BEFORE_SLEEP {
-                yield_now();
-            } else {
-                let left = deadline.map_or(POLL_SLEEP, |d| d - now);
-                sleep(POLL_SLEEP.min(left));
-            }
-        }
+    fn wait(&self, point: Point, timeout: Duration) -> Result<()> {
+        self.core.wait_point(point, timeout)
     }
 
     fn create_timestamp_pool(&self, count: u32) -> Result<QueryPoolHandle> {
@@ -2728,7 +2310,7 @@ mod tests {
     use std::thread::spawn;
     use std::time::Instant;
 
-    use zengpu_hal::{BufferUsage, GpuInstance, MemoryUsage};
+    use zengpu_hal::{Bindings, BufferUsage, GpuInstance, MemoryUsage};
 
     const VEC_ADD_SRC: &str = r#"
 extern "C" __global__
@@ -2740,6 +2322,20 @@ void vec_add(const float* __restrict__ a,
     if (i < n) c[i] = a[i] + b[i];
 }
 "#;
+
+    fn submit_one(
+        device: &dyn GpuDevice,
+        pipeline: PipelineHandle,
+        bindings: Bindings<'_>,
+        grid: [u32; 3],
+    ) -> Point {
+        let op = DispatchOp {
+            pipeline,
+            bindings,
+            grid,
+        };
+        device.submit(Queue::Main, &[op.into()], &[]).unwrap()
+    }
 
     fn try_instance() -> Option<HipInstance> {
         match HipInstance::new() {
@@ -2925,7 +2521,7 @@ extern "C" __global__ __launch_bounds__(256) void spill(float* out) {
     }
 
     #[test]
-    fn async_queue_orders_through_tickets() {
+    fn async_queue_orders_through_points() {
         const N: usize = 1024 * 64;
         let Some(inst) = try_instance() else { return };
         let Some(adapter) = inst.request_adapter(AdapterRequest::default()) else {
@@ -2963,7 +2559,7 @@ extern "C" __global__ __launch_bounds__(256) void spill(float* out) {
         };
         let (ab_c, cc_d, db_e) = (add(a, b, c), add(c, c, d), add(d, b, e));
         let op = |buffers| {
-            ComputeOp::Dispatch(DispatchOp {
+            Op::Dispatch(DispatchOp {
                 pipeline,
                 bindings: Bindings {
                     buffers,
@@ -2975,22 +2571,13 @@ extern "C" __global__ __launch_bounds__(256) void spill(float* out) {
             })
         };
 
-        let main = device.submit_compute_ops(&[op(&ab_c)]).unwrap();
-        let after_main = device.signal_ticket().unwrap();
-        let (async_sub, after_async) = device
-            .submit_compute_async(&[op(&cc_d)], &[after_main])
+        let main = device.submit(Queue::Main, &[op(&ab_c)], &[]).unwrap();
+        let side = device
+            .submit(Queue::Compute, &[op(&cc_d)], &[main])
             .unwrap();
-        let last = device
-            .submit_compute_ops_after(&[op(&db_e)], &[after_async])
-            .unwrap();
-        device.wait_ticket(after_async, Duration::MAX).unwrap();
-        assert_eq!(
-            device.poll_ticket(after_async).unwrap(),
-            SubmissionStatus::Complete
-        );
-        last.wait(Duration::MAX).unwrap();
-        main.wait(Duration::MAX).unwrap();
-        async_sub.wait(Duration::MAX).unwrap();
+        let last = device.submit(Queue::Main, &[op(&db_e)], &[side]).unwrap();
+        device.wait(last, Duration::MAX).unwrap();
+        assert!(device.is_done(side).unwrap() && device.is_done(main).unwrap());
 
         let raw = device.read_buffer(e, 0, byte_len).unwrap();
         let got = bytemuck_cast_slice(&raw);
@@ -3611,12 +3198,12 @@ extern "C" __global__ void fill(unsigned int* out, unsigned int value, unsigned 
             scalars: &[zengpu_hal::Scalar::U32(100), zengpu_hal::Scalar::U32(N)],
         };
         let ops = [
-            ComputeOp::Dispatch(DispatchOp {
+            Op::Dispatch(DispatchOp {
                 pipeline,
                 bindings,
                 grid: [N / 256, 1, 1],
             }),
-            ComputeOp::CopyBuffer(zengpu_hal::BufferCopyOp {
+            Op::Copy(zengpu_hal::BufferCopyOp {
                 src,
                 src_offset: 0,
                 dst,
@@ -3624,12 +3211,12 @@ extern "C" __global__ void fill(unsigned int* out, unsigned int value, unsigned 
                 len: u64::from(N) * 4,
             }),
         ];
-        let submission = device.submit_compute_ops(&ops).unwrap();
+        let point = device.submit(Queue::Main, &ops, &[]).unwrap();
         device.destroy_pipeline(pipeline);
         device.destroy_shader(shader);
         device.destroy_buffer(src);
-        submission.wait(Duration::from_secs(30)).unwrap();
-        assert_eq!(submission.poll().unwrap(), SubmissionStatus::Complete);
+        device.wait(point, Duration::from_secs(30)).unwrap();
+        assert!(device.is_done(point).unwrap());
 
         let raw = device.read_buffer(dst, 0, u64::from(N) * 4).unwrap();
         assert_eq!(u32::from_ne_bytes(raw[0..4].try_into().unwrap()), 100);
@@ -3956,18 +3543,10 @@ extern "C" __global__ void spin(unsigned int ticks) {
             let start = Instant::now();
             // Capture earlier compute first, then run later independent compute beside the copy.
             let copy = device.download(buf, 0, host).unwrap();
-            let compute = device.submit(pipeline, bindings, [1, 1, 1]).unwrap();
-            let first_ticket = device.signal_ticket().unwrap();
-            compute.wait(Duration::from_secs(10)).unwrap();
+            let compute = submit_one(device.as_ref(), pipeline, bindings, [1, 1, 1]);
+            device.wait(compute, Duration::from_secs(10)).unwrap();
             host = copy.into_host().unwrap();
             totals.push(start.elapsed().as_secs_f64());
-            device
-                .wait_ticket(first_ticket, Duration::from_secs(10))
-                .unwrap();
-            assert_eq!(
-                device.poll_ticket(first_ticket).unwrap(),
-                SubmissionStatus::Complete
-            );
         }
         let median = |mut values: Vec<f64>| {
             values.sort_by(f64::total_cmp);
@@ -3993,7 +3572,7 @@ extern "C" __global__ void spin(unsigned int ticks) {
     }
 
     #[test]
-    fn main_ticket_completes_before_later_compute() {
+    fn point_is_done_before_later_compute() {
         const SPIN: &str = r#"
 extern "C" __global__ void spin(unsigned int ticks) {
     unsigned long long start = wall_clock64();
@@ -4011,40 +3590,23 @@ extern "C" __global__ void spin(unsigned int ticks) {
             .unwrap();
         let ticks = [Scalar::U32(20_000_000)];
         let work = || {
-            device
-                .submit(
-                    pipeline,
-                    Bindings {
-                        scalars: &ticks,
-                        ..Default::default()
-                    },
-                    [1, 1, 1],
-                )
-                .unwrap()
+            let bindings = Bindings {
+                scalars: &ticks,
+                ..Default::default()
+            };
+            submit_one(device.as_ref(), pipeline, bindings, [1, 1, 1])
         };
         let first = work();
-        let ticket = device.signal_ticket().unwrap();
-        assert_eq!(
-            device.poll_ticket(ticket).unwrap(),
-            SubmissionStatus::Pending
-        );
+        assert!(!device.is_done(first).unwrap());
         assert!(matches!(
-            device.wait_ticket(ticket, Duration::ZERO),
+            device.wait(first, Duration::ZERO),
             Err(GpuError::Timeout)
         ));
         let later = work();
-        device.wait_ticket(ticket, Duration::from_secs(10)).unwrap();
-        assert_eq!(
-            device.poll_ticket(ticket).unwrap(),
-            SubmissionStatus::Complete
-        );
-        assert_eq!(
-            later.poll().unwrap(),
-            SubmissionStatus::Pending,
-            "ticket waited for later work"
-        );
-        first.wait(Duration::from_secs(10)).unwrap();
-        later.wait(Duration::from_secs(10)).unwrap();
+        device.wait(first, Duration::from_secs(10)).unwrap();
+        assert!(device.is_done(first).unwrap());
+        assert!(!device.is_done(later).unwrap(), "waited for later work");
+        device.wait(later, Duration::from_secs(10)).unwrap();
         device.destroy_pipeline(pipeline);
         device.destroy_shader(shader);
     }
@@ -4082,22 +3644,17 @@ extern "C" __global__ void increment(unsigned int* out) {
             buffers: &slots,
             ..Default::default()
         };
-        let first = device.submit(pipeline, bindings, [1, 1, 1]).unwrap();
-        let ticket = device.signal_ticket().unwrap();
+        let first = submit_one(device.as_ref(), pipeline, bindings, [1, 1, 1]);
         let host = upload.into_host().unwrap();
         assert_eq!(host.as_bytes().as_ptr() as usize, original);
         let download = device.download(buf, 0, host).unwrap();
         // The later write must wait for the download to finish reading the buffer.
-        let (later, _) = device
-            .submit_compute_async(
-                &[ComputeOp::Dispatch(DispatchOp {
-                    pipeline,
-                    bindings,
-                    grid: [1, 1, 1],
-                })],
-                &[],
-            )
-            .unwrap();
+        let op = DispatchOp {
+            pipeline,
+            bindings,
+            grid: [1, 1, 1],
+        };
+        let later = device.submit(Queue::Compute, &[op.into()], &[]).unwrap();
         device.destroy_buffer(buf);
         device.destroy_pipeline(pipeline);
         device.destroy_shader(shader);
@@ -4106,13 +3663,8 @@ extern "C" __global__ void increment(unsigned int* out) {
         let host = download.into_host().unwrap();
         assert_eq!(host.as_bytes().as_ptr() as usize, original);
         assert_eq!(host.as_bytes(), 42u32.to_ne_bytes().repeat(64));
-        first.wait(Duration::from_secs(10)).unwrap();
-        later.wait(Duration::from_secs(10)).unwrap();
-        device.wait_ticket(ticket, Duration::from_secs(10)).unwrap();
-        assert_eq!(
-            device.poll_ticket(ticket).unwrap(),
-            SubmissionStatus::Complete
-        );
+        device.wait(first, Duration::from_secs(10)).unwrap();
+        device.wait(later, Duration::from_secs(10)).unwrap();
     }
 
     #[test]
@@ -4200,18 +3752,9 @@ extern "C" __global__ void increment(unsigned int* out) {
                 BufferUsage::STORAGE | BufferUsage::READBACK,
             );
             src_dev.write_buffer(src, 0, &data).unwrap();
-            dst_dev
-                .copy_from_peer(dst, src_dev.as_ref(), src, bytes as u64)
-                .unwrap();
-            assert!(
-                dst_core
-                    .peer_staging
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .unwrap()
-                    .is_some()
-            );
+            let copy = peer_copy(dst, 0, src, 0, bytes as u64);
+            let copied = dst_dev.copy_from_peer(copy, src_dev.as_ref(), &[]).unwrap();
+            dst_dev.wait(copied, Duration::MAX).unwrap();
             let read = dst_dev.submit_read_buffer(dst, 0, bytes as u64).unwrap();
             if iteration % 2 == 0 {
                 src_dev.destroy_buffer(src);
@@ -4248,9 +3791,8 @@ extern "C" __global__ void increment(unsigned int* out) {
             BufferUsage::STORAGE | BufferUsage::READBACK,
         );
         src_dev.write_buffer(src, 0, &data).unwrap();
-        dst_dev
-            .copy_from_peer(dst, src_dev.as_ref(), src, bytes as u64)
-            .unwrap();
+        let copy = peer_copy(dst, 0, src, 0, bytes as u64);
+        dst_dev.copy_from_peer(copy, src_dev.as_ref(), &[]).unwrap();
         assert_eq!(dst_dev.read_buffer(dst, 0, bytes as u64).unwrap(), data);
         src_dev.destroy_buffer(src);
         dst_dev.destroy_buffer(dst);
@@ -4267,7 +3809,7 @@ extern "C" __global__ void increment(unsigned int* out) {
         let b = buffer(device.as_ref(), bytes, usage);
         let pool = device.create_timestamp_pool(3).unwrap();
         let copy = |from, to| {
-            ComputeOp::CopyBuffer(BufferCopyOp {
+            Op::Copy(BufferCopyOp {
                 src: from,
                 src_offset: 0,
                 dst: to,
@@ -4276,23 +3818,20 @@ extern "C" __global__ void increment(unsigned int* out) {
             })
         };
         let ops = [
-            ComputeOp::Timestamp { pool, index: 0 },
+            Op::Timestamp { pool, index: 0 },
             copy(a, b),
-            ComputeOp::Timestamp { pool, index: 1 },
+            Op::Timestamp { pool, index: 1 },
             copy(b, a),
             copy(a, b),
             copy(b, a),
-            ComputeOp::Timestamp { pool, index: 2 },
+            Op::Timestamp { pool, index: 2 },
         ];
         assert_eq!(device.read_timestamp_pool(pool).unwrap(), None);
-        device
-            .submit_compute_ops(&ops)
-            .unwrap()
-            .wait(Duration::from_secs(30))
-            .unwrap();
+        let warm = device.submit(Queue::Main, &ops, &[]).unwrap();
+        device.wait(warm, Duration::from_secs(30)).unwrap();
         let host_start = Instant::now();
-        let submission = device.submit_compute_ops(&ops).unwrap();
-        submission.wait(Duration::from_secs(30)).unwrap();
+        let point = device.submit(Queue::Main, &ops, &[]).unwrap();
+        device.wait(point, Duration::from_secs(30)).unwrap();
         let host_ns = host_start.elapsed().as_nanos() as u64;
         let ticks = device.read_timestamp_pool(pool).unwrap().unwrap();
         assert_eq!(ticks.len(), 3);
@@ -4308,14 +3847,11 @@ extern "C" __global__ void increment(unsigned int* out) {
         device.destroy_timestamp_pool(pool);
         assert!(device.read_timestamp_pool(stale).is_err());
         let out_of_range = device.create_timestamp_pool(1).unwrap();
-        assert!(
-            device
-                .submit_compute_ops(&[ComputeOp::Timestamp {
-                    pool: out_of_range,
-                    index: 1
-                }])
-                .is_err()
-        );
+        let op = Op::Timestamp {
+            pool: out_of_range,
+            index: 1,
+        };
+        assert!(device.submit(Queue::Main, &[op], &[]).is_err());
         device.destroy_timestamp_pool(out_of_range);
         device.destroy_buffer(a);
         device.destroy_buffer(b);
@@ -4342,7 +3878,7 @@ extern "C" __global__ void increment(unsigned int* out) {
     }
 
     #[test]
-    fn async_peer_copy_overlaps_and_orders_compute_by_ticket() {
+    fn async_peer_copy_overlaps_and_orders_compute_by_point() {
         let Some(inst) = try_instance() else { return };
         let adapters = inst.enumerate_adapters();
         if adapters.len() < 2 {
@@ -4364,19 +3900,18 @@ extern "C" __global__ void increment(unsigned int* out) {
 
         for round in 0..2 {
             let started = Instant::now();
-            let (copy, ticket) = dst_dev
-                .submit_copy_from_peer(
+            let copy = dst_dev
+                .copy_from_peer(
                     peer_copy(dst, 0, src, 0, bytes as u64),
                     src_dev.as_ref(),
                     &[],
                 )
                 .unwrap();
             let submitted = started.elapsed();
-            assert_ne!(ticket, QueueTicket::COMPLETE);
             if round == 1 {
-                assert_eq!(copy.poll().unwrap(), SubmissionStatus::Pending);
+                assert!(!dst_dev.is_done(copy).unwrap());
             }
-            let wait_for_copy = ComputeOp::CopyBuffer(BufferCopyOp {
+            let wait_for_copy = Op::Copy(BufferCopyOp {
                 src: dst,
                 src_offset: 0,
                 dst: after,
@@ -4384,10 +3919,10 @@ extern "C" __global__ void increment(unsigned int* out) {
                 len: bytes as u64,
             });
             let follow = dst_dev
-                .submit_compute_ops_after(&[wait_for_copy], &[ticket])
+                .submit(Queue::Main, &[wait_for_copy], &[copy])
                 .unwrap();
-            follow.wait(Duration::from_secs(60)).unwrap();
-            assert_eq!(copy.poll().unwrap(), SubmissionStatus::Complete);
+            dst_dev.wait(follow, Duration::from_secs(60)).unwrap();
+            assert!(dst_dev.is_done(copy).unwrap());
             let total = started.elapsed();
             assert!(submitted < total, "{submitted:?} vs {total:?}");
             assert!(
@@ -4398,20 +3933,19 @@ extern "C" __global__ void increment(unsigned int* out) {
 
         let fresh = pattern(bytes, 11);
         src_dev.write_buffer(src, 0, &fresh).unwrap();
-        let (copy, _) = dst_dev
-            .submit_copy_from_peer(
+        dst_dev
+            .copy_from_peer(
                 peer_copy(dst, 0, src, 0, bytes as u64),
                 src_dev.as_ref(),
                 &[],
             )
             .unwrap();
         assert!(dst_dev.read_buffer(dst, 0, bytes as u64).unwrap() == fresh);
-        drop(copy);
         let len = 3 << 20;
-        let (part, _) = dst_dev
-            .submit_copy_from_peer(peer_copy(dst, 777, src, 12345, len), src_dev.as_ref(), &[])
+        let part = dst_dev
+            .copy_from_peer(peer_copy(dst, 777, src, 12345, len), src_dev.as_ref(), &[])
             .unwrap();
-        part.wait(Duration::from_secs(30)).unwrap();
+        dst_dev.wait(part, Duration::from_secs(30)).unwrap();
         let moved = dst_dev.read_buffer(dst, 0, bytes as u64).unwrap();
         assert!(moved[777..777 + len as usize] == fresh[12345..12345 + len as usize]);
         assert!(
@@ -4420,7 +3954,7 @@ extern "C" __global__ void increment(unsigned int* out) {
         );
         assert!(
             dst_dev
-                .submit_copy_from_peer(
+                .copy_from_peer(
                     peer_copy(dst, 0, src, 0, bytes as u64 + 1),
                     src_dev.as_ref(),
                     &[]
@@ -4435,7 +3969,7 @@ extern "C" __global__ void increment(unsigned int* out) {
     }
 
     #[test]
-    fn copy_lane_moves_buffers_on_one_device_and_chains_by_ticket() {
+    fn copy_queue_moves_buffers_on_one_device_and_chains_by_point() {
         let Some(device) = first_device() else { return };
         let bytes = 8usize << 20;
         let usage = BufferUsage::STORAGE
@@ -4447,22 +3981,12 @@ extern "C" __global__ void increment(unsigned int* out) {
         let b = buffer(device.as_ref(), bytes as u64, usage);
         let c = buffer(device.as_ref(), bytes as u64, usage);
         device.write_buffer(a, 0, &data).unwrap();
-        let copy = |src, dst| BufferCopyOp {
-            src,
-            src_offset: 0,
-            dst,
-            dst_offset: 0,
-            len: bytes as u64,
-        };
-        let (first, t1) = device.submit_copy_async(&[copy(a, b)], &[]).unwrap();
-        let (second, t2) = device.submit_copy_async(&[copy(b, c)], &[t1]).unwrap();
-        device.wait_ticket(t2, Duration::from_secs(30)).unwrap();
-        assert_eq!(second.poll().unwrap(), SubmissionStatus::Complete);
-        assert_eq!(first.poll().unwrap(), SubmissionStatus::Complete);
+        let copy = |src, dst| Op::from(BufferCopyOp::new(src, dst, bytes as u64));
+        let first = device.submit(Queue::Copy, &[copy(a, b)], &[]).unwrap();
+        let second = device.submit(Queue::Copy, &[copy(b, c)], &[first]).unwrap();
+        device.wait(second, Duration::from_secs(30)).unwrap();
+        assert!(device.is_done(second).unwrap() && device.is_done(first).unwrap());
         assert!(device.read_buffer(c, 0, bytes as u64).unwrap() == data);
-        let (none, ticket) = device.submit_copy_async(&[], &[]).unwrap();
-        assert_eq!(none.poll().unwrap(), SubmissionStatus::Complete);
-        assert_eq!(ticket, QueueTicket::COMPLETE);
         for handle in [a, b, c] {
             device.destroy_buffer(handle);
         }
@@ -4555,19 +4079,15 @@ extern "C" __global__ void increment(unsigned int* out) {
         buffers: &[BufferHandle],
         scalars: &[Scalar],
         n: u32,
-    ) -> Submission {
+    ) -> Point {
         let slots: Vec<u32> = buffers.iter().map(|b| b.index()).collect();
-        let op = DispatchOp {
-            pipeline,
-            bindings: Bindings {
-                buffers: &slots,
-                scalars,
-                textures: &[],
-                images: &[],
-            },
-            grid: [n.div_ceil(64), 1, 1],
+        let bindings = Bindings {
+            buffers: &slots,
+            scalars,
+            textures: &[],
+            images: &[],
         };
-        device.submit_batch(from_ref(&op)).unwrap()
+        submit_one(device, pipeline, bindings, [n.div_ceil(64), 1, 1])
     }
 
     fn floats(bytes: &[u8]) -> Vec<f32> {
@@ -4613,26 +4133,24 @@ extern "C" __global__ void slow_copy(const float* in, float* out, unsigned int n
         device
             .write_buffer(host, 0, &float_bytes((0..N).map(|i| i as f32)))
             .unwrap();
-        dispatch(
+        let point = dispatch(
             device,
             copy,
             &[host, y],
             &[Scalar::F32(1.0), Scalar::U32(N as u32)],
             N as u32,
-        )
-        .wait(Duration::from_secs(10))
-        .unwrap();
+        );
+        device.wait(point, Duration::from_secs(10)).unwrap();
         let want: Vec<f32> = (0..N).map(|i| i as f32 + 1.0).collect();
         assert_eq!(floats(&device.read_buffer(y, 0, size).unwrap()), want);
-        dispatch(
+        let point = dispatch(
             device,
             copy,
             &[y, host],
             &[Scalar::F32(1.0), Scalar::U32(N as u32)],
             N as u32,
-        )
-        .wait(Duration::from_secs(10))
-        .unwrap();
+        );
+        device.wait(point, Duration::from_secs(10)).unwrap();
         let want: Vec<f32> = (0..N).map(|i| i as f32 + 2.0).collect();
         assert_eq!(floats(&device.read_buffer(host, 0, size).unwrap()), want);
         let (at, len) = device.host_address(host).unwrap();
@@ -4681,8 +4199,11 @@ extern "C" __global__ void slow_copy(const float* in, float* out, unsigned int n
         assert_eq!(floats(&copied.into_bytes().unwrap()), floats(&first));
         let now = device.submit_read_buffer(x, 0, size).unwrap();
         assert_eq!(now.into_bytes().unwrap(), second);
-        for sub in [write, add, spin, rewrite] {
+        for sub in [write, rewrite] {
             sub.wait(Duration::from_secs(10)).unwrap();
+        }
+        for point in [add, spin] {
+            device.wait(point, Duration::from_secs(10)).unwrap();
         }
         for p in [copy, slow] {
             device.destroy_pipeline(p);
@@ -4716,7 +4237,7 @@ extern "C" __global__ void slow_copy(const float* in, float* out, unsigned int n
         let busy_data = float_bytes((0..N).map(|i| -(i as f32)));
         device.write_buffer(idle, 0, &idle_data).unwrap();
         device.write_buffer(busy, 0, &busy_data).unwrap();
-        spin.wait(Duration::from_secs(30)).unwrap();
+        device.wait(spin, Duration::from_secs(30)).unwrap();
         assert_eq!(device.read_buffer(idle, 0, size).unwrap(), idle_data);
         assert_eq!(device.read_buffer(busy, 0, size).unwrap(), busy_data);
         device.destroy_pipeline(slow);
@@ -4776,26 +4297,22 @@ extern "C" __global__ void touch(unsigned int* out, unsigned int v) {
         }
         println!("hip: dispatch round trip        {:?}", per_iter(t, N));
 
-        let ops: Vec<DispatchOp<'_>> = (0..N)
-            .map(|_| DispatchOp {
-                pipeline,
-                bindings,
-                grid: [1, 1, 1],
-            })
-            .collect();
+        let op = DispatchOp {
+            pipeline,
+            bindings,
+            grid: [1, 1, 1],
+        };
+        let ops = vec![Op::from(op); N as usize];
         let t = Instant::now();
-        dev.dispatch_batch(&ops).unwrap();
+        let point = dev.submit(Queue::Main, &ops, &[]).unwrap();
+        println!("hip: enqueue N dispatches (CPU) {:?}", per_iter(t, N));
+        dev.wait(point, Duration::from_secs(10)).unwrap();
         println!("hip: batched launch             {:?}", per_iter(t, N));
 
         let t = Instant::now();
-        let sub = dev.submit_batch(&ops).unwrap();
-        println!("hip: enqueue N dispatches (CPU) {:?}", per_iter(t, N));
-        sub.wait(Duration::from_secs(10)).unwrap();
-
-        let t = Instant::now();
         for _ in 0..N {
-            let sub = dev.submit(pipeline, bindings, [1, 1, 1]).unwrap();
-            sub.wait(Duration::from_secs(10)).unwrap();
+            let point = submit_one(dev.as_ref(), pipeline, bindings, [1, 1, 1]);
+            dev.wait(point, Duration::from_secs(10)).unwrap();
         }
         println!("hip: submit + wait              {:?}", per_iter(t, N));
 
@@ -4896,8 +4413,8 @@ extern "C" __global__ void spin(unsigned int ticks) {
         let blocking = (wall.elapsed().as_secs_f64(), thread_cpu_seconds() - cpu);
 
         let (wall, cpu) = (Instant::now(), thread_cpu_seconds());
-        let sub = dev.submit(pipeline, bindings, [1, 1, 1]).unwrap();
-        sub.wait(Duration::from_secs(30)).unwrap();
+        let point = submit_one(dev.as_ref(), pipeline, bindings, [1, 1, 1]);
+        dev.wait(point, Duration::from_secs(30)).unwrap();
         let bounded = (wall.elapsed().as_secs_f64(), thread_cpu_seconds() - cpu);
 
         println!(
@@ -4923,7 +4440,7 @@ extern "C" __global__ void spin(unsigned int ticks) {
     }
 
     #[test]
-    fn fence_orders_work_across_devices() {
+    fn point_orders_work_across_devices() {
         const SPIN: &str = r#"
 extern "C" __global__ void spin(unsigned int ticks) {
     unsigned long long start = wall_clock64();
@@ -4959,16 +4476,18 @@ extern "C" __global__ void spin(unsigned int ticks) {
         };
         let (long, short) = (Scalar::U32(30_000_000), Scalar::U32(0));
 
-        let slow = a.submit(pipes[0].1, spin(&long), [1, 1, 1]).unwrap();
-        let fence = a.signal_fence().unwrap();
-        b.wait_fence(fence.as_ref()).unwrap();
+        let slow = submit_one(a.as_ref(), pipes[0].1, spin(&long), [1, 1, 1]);
+        let op = DispatchOp {
+            pipeline: pipes[1].1,
+            bindings: spin(&short),
+            grid: [1, 1, 1],
+        };
         let t = Instant::now();
-        let after = b.submit(pipes[1].1, spin(&short), [1, 1, 1]).unwrap();
-        after.wait(Duration::MAX).unwrap();
+        let after = b.submit(Queue::Main, &[op.into()], &[slow]).unwrap();
+        b.wait(after, Duration::MAX).unwrap();
         let waited = t.elapsed();
-        assert_eq!(slow.poll().unwrap(), SubmissionStatus::Complete);
+        assert!(a.is_done(slow).unwrap());
         assert!(waited > Duration::from_millis(100), "{waited:?}");
-        drop(fence);
 
         for (dev, (shader, pipeline)) in [&a, &b].iter().zip(pipes) {
             dev.destroy_pipeline(pipeline);
@@ -5066,9 +4585,9 @@ extern "C" __global__ void spin(unsigned int ticks) {
         device.destroy_buffer(buf);
     }
 
-    /// Each dispatch in one batch sees the writes of the one before.
+    /// Each dispatch in one submit sees the writes of the one before.
     #[test]
-    fn dispatch_batch_runs_ops_in_order() {
+    fn one_submit_runs_ops_in_order() {
         const INC_SRC: &str = r#"
 extern "C" __global__ void inc(unsigned int* data, unsigned int n) {
     unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -5094,7 +4613,9 @@ extern "C" __global__ void inc(unsigned int* data, unsigned int n) {
             },
             grid: [n.div_ceil(64), 1, 1],
         };
-        device.dispatch_batch(&[op; 100]).unwrap();
+        let ops = [Op::from(op); 100];
+        let point = device.submit(Queue::Main, &ops, &[]).unwrap();
+        device.wait(point, Duration::MAX).unwrap();
         let raw = device.read_buffer(data, 0, u64::from(n) * 4).unwrap();
         assert!(
             raw.as_chunks::<4>()

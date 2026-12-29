@@ -160,9 +160,10 @@ impl VulkanDevice {
         let input = storage.buffer.buffer;
         let graphics = self.inner.graphics;
         let len = data.len() as u64;
-        let (work, _) = self.one_shot_submit_tracked_inner(
+        let (work, _) = self.submit_tracked(
             &[target.index()],
             Some(Arc::clone(&storage)),
+            None,
             |device, cmd| {
                 let (users, access) = barrier::buffer_users(graphics);
                 // Earlier work on this range is done before it changes. Earlier readers are
@@ -261,9 +262,10 @@ impl VulkanDevice {
         validate(&buffers)?;
         let input = buffers.get(source).expect("source was validated").buffer;
         let output = storage.buffer.buffer;
-        let (work, _) = self.one_shot_submit_tracked_inner(
+        let (work, _) = self.submit_tracked(
             &[source.index()],
             Some(Arc::clone(&storage)),
+            None,
             |device, cmd| {
                 // Earlier writers of the source range are unknown here, so the source stage stays broad.
                 let before = barrier::buffer(
@@ -429,22 +431,14 @@ mod tests {
         );
         let data: Vec<u8> = (40..56).collect();
         device.write_buffer(input, 0, &data).unwrap();
-        let producer = device
-            .submit_compute_ops(&[ComputeOp::CopyBuffer(BufferCopyOp {
-                src: input,
-                dst: output,
-                src_offset: 0,
-                dst_offset: 0,
-                len: 16,
-            })])
-            .unwrap();
-        // Do not poll/wait for the producer. A synchronous read currently rejects
+        let copy = Op::Copy(BufferCopyOp::new(input, output, 16));
+        device.submit(Queue::Main, &[copy], &[]).unwrap();
+        // Do not wait for the copy. A synchronous read currently rejects
         // this busy handle; the async path must enqueue after its GPU write.
         let read = device.submit_read_buffer(output, 3, 9).unwrap();
         device.destroy_buffer(input);
         device.destroy_buffer(output);
         assert_eq!(read.into_bytes().unwrap(), data[3..12]);
-        drop(producer);
     }
 
     #[test]

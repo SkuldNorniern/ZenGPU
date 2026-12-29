@@ -5,77 +5,110 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::HashMap;
-use std::mem::take;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use zengpu_hal::{
-    BufferDesc, BufferHandle, BufferUsage, DType, GpuDevice, MemoryUsage, Result, UsageError,
+    BufferDesc, BufferHandle, BufferUsage, DType, GpuDevice, MemoryUsage, Point, Result, UsageError,
 };
 
 use crate::DeviceArray;
 
-/// Top bit: allocation was freed. Low bits: in-flight lease count.
+/// Top bit: allocation was freed. Low bits: leases of lists being submitted.
 const FREED: u64 = 1 << 63;
+
+#[derive(Debug, Default)]
+struct Usage {
+    state: AtomicU64,
+    /// End of the last submission that uses the allocation. All go to the main queue.
+    until: Mutex<Point>,
+}
+
+impl Usage {
+    fn until(&self) -> Point {
+        *self.until.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
 
 /// One pool allocation, shared by an array's clones. Freeing any of them ends it for all.
 #[derive(Debug, Clone)]
 pub(crate) struct Checkout {
     id: u64,
-    state: Arc<AtomicU64>,
+    usage: Arc<Usage>,
 }
 
 impl Checkout {
     pub(crate) fn is_live(&self) -> bool {
-        self.state.load(Ordering::Acquire) & FREED == 0
+        self.usage.state.load(Ordering::Acquire) & FREED == 0
     }
 
     /// Takes a lease unless freed. Validation and lease are one step, so a free either
     /// comes first (this fails) or sees the lease.
     pub(crate) fn try_lease(&self) -> Option<Lease> {
-        let mut s = self.state.load(Ordering::Acquire);
+        let state = &self.usage.state;
+        let mut s = state.load(Ordering::Acquire);
         loop {
             if s & FREED != 0 {
                 return None;
             }
-            match self
-                .state
-                .compare_exchange_weak(s, s + 1, Ordering::AcqRel, Ordering::Acquire)
-            {
-                Ok(_) => return Some(Lease(Arc::clone(&self.state))),
+            match state.compare_exchange_weak(s, s + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Some(Lease(Arc::clone(&self.usage))),
                 Err(now) => s = now,
             }
         }
     }
 }
 
-/// Keeps a freed buffer out of the free list while GPU work may still use it.
+/// Keeps a freed buffer out of the free list while a list that uses it is being submitted.
 #[derive(Debug)]
-pub(crate) struct Lease(Arc<AtomicU64>);
+pub(crate) struct Lease(Arc<Usage>);
+
+impl Lease {
+    /// Ends the lease. The buffer stays out of the free list until the GPU reaches `point`.
+    pub(crate) fn until(self, point: Point) {
+        let mut until = self.0.until.lock().unwrap_or_else(|e| e.into_inner());
+        if point.value() > until.value() {
+            *until = point;
+        }
+    }
+}
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+        self.0.state.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
-/// Leases one submission holds. Released once it completes, or when dropped.
-#[derive(Debug, Default)]
-pub(crate) struct Leases(Mutex<Vec<Lease>>);
+/// Asks a device about points of one queue. Once one is open, so are all after it.
+struct Reached<'d> {
+    device: &'d dyn GpuDevice,
+    open: u64,
+}
 
-impl Leases {
-    pub(crate) fn new(leases: Vec<Lease>) -> Self {
-        Self(Mutex::new(leases))
+impl<'d> Reached<'d> {
+    fn new(device: &'d dyn GpuDevice) -> Self {
+        Self {
+            device,
+            open: u64::MAX,
+        }
     }
 
-    pub(crate) fn release(&self) {
-        drop(take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner())));
+    fn is_done(&mut self, point: Point) -> bool {
+        if point.value() >= self.open {
+            return false;
+        }
+        // an error, like a lost device, means the work is not running either
+        let done = self.device.is_done(point).unwrap_or(true);
+        if !done {
+            self.open = point.value();
+        }
+        done
     }
 }
 
-/// A freed allocation that a submission still holds a lease on.
+/// A freed allocation that a submission may still use.
 struct Retired {
-    state: Arc<AtomicU64>,
+    usage: Arc<Usage>,
     buffer: BufferHandle,
     size: u64,
 }
@@ -102,7 +135,7 @@ pub struct BufferPoolStats {
 struct PoolState {
     free: HashMap<u64, Vec<BufferHandle>>,
     live: HashMap<u64, (BufferHandle, u64)>,
-    /// Freed but still leased; back in `free` once the lease count is zero.
+    /// Freed but still in use; back in `free` once no lease is left and the GPU is done.
     retired: Vec<Retired>,
     live_bytes: u64,
     cached_bytes: u64,
@@ -128,12 +161,15 @@ impl PoolState {
         }
     }
 
-    /// Moves retired buffers with no lease left into the cache. Returns those to destroy.
-    fn sweep(&mut self) -> Vec<(BufferHandle, u64)> {
+    /// Moves retired buffers out of use into the cache. Returns those to destroy.
+    fn sweep(&mut self, device: &dyn GpuDevice) -> Vec<(BufferHandle, u64)> {
         let mut destroy = Vec::new();
+        let mut reached = Reached::new(device);
         let mut i = 0;
         while i < self.retired.len() {
-            if self.retired[i].state.load(Ordering::Acquire) & !FREED == 0 {
+            let usage = &self.retired[i].usage;
+            // leases first: a lease sets the point before it ends
+            if usage.state.load(Ordering::Acquire) & !FREED == 0 && reached.is_done(usage.until()) {
                 let r = self.retired.swap_remove(i);
                 destroy.extend(self.cache(r.buffer, r.size).map(|b| (b, r.size)));
             } else {
@@ -200,7 +236,7 @@ impl BufferPool {
         let removed = {
             let mut state = self.state.lock().unwrap();
             state.cache_limit = max_cached_bytes;
-            let mut removed = state.sweep();
+            let mut removed = state.sweep(&*self.device);
             removed.extend(state.trim(max_cached_bytes));
             removed
         };
@@ -213,7 +249,7 @@ impl BufferPool {
     pub fn trim_unused(&self, keep: u64) -> u64 {
         let removed = {
             let mut state = self.state.lock().unwrap();
-            let mut removed = state.sweep();
+            let mut removed = state.sweep(&*self.device);
             removed.extend(state.trim(keep));
             removed
         };
@@ -251,7 +287,7 @@ impl BufferPool {
 
         let (buffer, swept) = {
             let mut state = self.state.lock().unwrap();
-            let swept = state.sweep();
+            let swept = state.sweep(&*self.device);
             let reused = state.free.get_mut(&allocation_size).and_then(Vec::pop);
             if reused.is_some() {
                 state.cached_bytes -= allocation_size;
@@ -280,7 +316,7 @@ impl BufferPool {
         let mut array = DeviceArray::with_allocation_size(buffer, shape, dtype, allocation_size);
         array.pool_allocation = Some(Checkout {
             id: identity,
-            state: Arc::new(AtomicU64::new(0)),
+            usage: Arc::default(),
         });
         Ok(array)
     }
@@ -317,17 +353,13 @@ impl BufferPool {
         state.live.remove(&checkout.id);
         state.live_bytes -= size;
         // no new lease after this; an old one keeps the buffer retired
-        let leased = checkout.state.fetch_or(FREED, Ordering::AcqRel) != 0;
-        let mut destroy = state.sweep();
-        if leased {
-            state.retired.push(Retired {
-                state: checkout.state,
-                buffer,
-                size,
-            });
-        } else {
-            destroy.extend(state.cache(buffer, size).map(|b| (b, size)));
-        }
+        checkout.usage.state.fetch_or(FREED, Ordering::AcqRel);
+        state.retired.push(Retired {
+            usage: checkout.usage,
+            buffer,
+            size,
+        });
+        let destroy = state.sweep(&*self.device);
         drop(state);
         self.destroy_unused(destroy);
         Ok(())
@@ -375,14 +407,63 @@ impl Drop for BufferPool {
 
 #[cfg(test)]
 mod tests {
+    use std::any::Any;
     use std::sync::Arc;
-    use std::time::Duration;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use zengpu_cpu::CpuDevice;
-    use zengpu_hal::DType;
+    use zengpu_hal::*;
 
     use super::{BufferPool, checked_len, size_class};
     use crate::OpList;
+
+    /// A device whose submissions finish when told to.
+    struct Held {
+        cpu: CpuDevice,
+        line: Timeline<()>,
+        done: AtomicBool,
+    }
+
+    impl GpuDevice for Held {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn capabilities(&self) -> HalCapabilities {
+            self.cpu.capabilities()
+        }
+        fn create_buffer(&self, desc: BufferDesc) -> Result<BufferHandle> {
+            self.cpu.create_buffer(desc)
+        }
+        fn buffer_size(&self, buffer: BufferHandle) -> Result<u64> {
+            self.cpu.buffer_size(buffer)
+        }
+        fn write_buffer(&self, buffer: BufferHandle, offset: u64, data: &[u8]) -> Result<()> {
+            self.cpu.write_buffer(buffer, offset, data)
+        }
+        fn read_buffer(&self, buffer: BufferHandle, offset: u64, len: u64) -> Result<Vec<u8>> {
+            self.cpu.read_buffer(buffer, offset, len)
+        }
+        fn destroy_buffer(&self, buffer: BufferHandle) {
+            self.cpu.destroy_buffer(buffer)
+        }
+        fn create_texture(&self, desc: TextureDesc) -> Result<TextureHandle> {
+            self.cpu.create_texture(desc)
+        }
+        fn upload_texture_data(&self, texture: TextureHandle, data: &[u8]) -> Result<()> {
+            self.cpu.upload_texture_data(texture, data)
+        }
+        fn destroy_texture(&self, _: TextureHandle) {}
+        fn create_sampler(&self, desc: SamplerDesc) -> Result<SamplerHandle> {
+            self.cpu.create_sampler(desc)
+        }
+        fn destroy_sampler(&self, _: SamplerHandle) {}
+        fn submit(&self, queue: Queue, _: &[Op<'_>], _: &[Point]) -> Result<Point> {
+            Ok(self.line.push(queue, ()))
+        }
+        fn is_done(&self, point: Point) -> Result<bool> {
+            Ok(point == Point::DONE || self.done.load(Ordering::Acquire))
+        }
+    }
 
     fn pool() -> BufferPool {
         BufferPool::new(Arc::new(CpuDevice::new()))
@@ -440,19 +521,24 @@ mod tests {
 
     #[test]
     fn submitted_array_freed_early_stays_out_of_reuse_until_complete() {
-        let pool = pool();
+        let device = Arc::new(Held {
+            cpu: CpuDevice::new(),
+            line: Timeline::new(),
+            done: AtomicBool::new(false),
+        });
+        let pool = BufferPool::new(Arc::clone(&device) as Arc<dyn GpuDevice>);
         let mut ops = OpList::new(&pool);
         let a = pool.alloc(vec![8], DType::F32).unwrap();
         let buffer = a.buffer;
         ops.validate_array(&a).unwrap();
-        let submission = ops.submit(pool.device()).unwrap();
+        ops.dispatch(PipelineHandle::from_parts(0, 0), &[], &[], [1, 1, 1]);
+        ops.submit(pool.device()).unwrap();
         pool.free(a);
 
         let b = pool.alloc(vec![8], DType::F32).unwrap();
         assert_ne!(b.buffer, buffer);
 
-        // wait observed completion, so the lease is gone
-        submission.wait(Duration::MAX).unwrap();
+        device.done.store(true, Ordering::Release);
         let c = pool.alloc(vec![8], DType::F32).unwrap();
         assert_eq!(c.buffer, buffer);
     }

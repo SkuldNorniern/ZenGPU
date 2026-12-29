@@ -36,6 +36,7 @@ impl VulkanDevice {
             self.inner.serials.complete_all(idle_through);
         }
         self.drain_in_flight(idle_through);
+        self.settle_reached()?;
         self.recover_raw_waits()?;
         self.reap_orphans();
         self.collect_garbage();
@@ -266,6 +267,24 @@ impl VulkanDevice {
         self.finish_raw(pending)
     }
 
+    /// A command buffer of `pool`, filled by `record` and ended.
+    pub(super) fn record<F>(&self, pool: &CmdListPool, record: F) -> Result<vk::CommandBuffer>
+    where
+        F: FnOnce(&Device, vk::CommandBuffer) -> Result<()>,
+    {
+        let cmd = pool.acquire()?;
+        let recorded = record(&self.inner.device, cmd);
+        let ended = unsafe { self.inner.device.end_command_buffer(cmd) }
+            .map_err(|e| GpuError::Backend(format!("vkEndCommandBuffer: {e}")));
+        match recorded.and(ended) {
+            Ok(()) => Ok(cmd),
+            Err(e) => {
+                pool.release(cmd);
+                Err(e)
+            }
+        }
+    }
+
     /// Submits a one-shot command buffer without waiting.
     ///
     /// Completion never destroys deferred resources, so it is safe while resource
@@ -275,18 +294,7 @@ impl VulkanDevice {
         F: FnOnce(&Device, vk::CommandBuffer) -> Result<()>,
     {
         self.recover_raw_waits()?;
-        let cmd = self.cmd_list_pool.acquire()?;
-        let record_result = record(&self.inner.device, cmd);
-        let end_result = unsafe {
-            self.inner
-                .device
-                .end_command_buffer(cmd)
-                .map_err(|e| GpuError::Backend(format!("vkEndCommandBuffer: {e}")))
-        };
-        if let Err(e) = record_result.and(end_result) {
-            self.cmd_list_pool.release(cmd);
-            return Err(e);
-        }
+        let cmd = self.record(&self.cmd_list_pool, record)?;
         let fence = match self.fence_pool.acquire() {
             Ok(fence) => fence,
             Err(e) => {
@@ -397,16 +405,6 @@ impl VulkanDevice {
         Ok(())
     }
 
-    /// The submission owns the fence and command buffer until it completes.
-    fn one_shot_submit_async<F>(&self, uses: &[u32], record: F) -> Result<Submission>
-    where
-        F: FnOnce(&Device, vk::CommandBuffer) -> Result<()>,
-    {
-        // Compute callers already reaped before taking their resource-table locks.
-        self.one_shot_submit_tracked_inner(uses, None, record)
-            .map(|(submission, _)| submission)
-    }
-
     pub(crate) fn one_shot_submit_tracked<F>(
         &self,
         uses: &[u32],
@@ -416,127 +414,59 @@ impl VulkanDevice {
         F: FnOnce(&Device, vk::CommandBuffer) -> Result<()>,
     {
         self.reap_orphans();
-        self.one_shot_submit_tracked_inner(uses, None, record)
+        self.submit_tracked(uses, None, None, record)
     }
 
-    pub(super) fn one_shot_submit_tracked_inner<F>(
+    /// Records `record` and submits it to the main queue, in turn with the video queue if `link`
+    /// says so. Returns the submission and its serial.
+    pub(super) fn submit_tracked<F>(
         &self,
         uses: &[u32],
         retained: Option<Arc<buffer_transfer::AsyncBuffer>>,
+        link: Option<video::Link>,
         record: F,
     ) -> Result<(Submission, u64)>
     where
         F: FnOnce(&Device, vk::CommandBuffer) -> Result<()>,
     {
-        let (submission, serial, _) =
-            self.submit_on(Lane::Main, uses, retained, After::default(), record)?;
-        Ok((submission, serial))
-    }
-
-    /// Records `record` into a command buffer for `lane`, submits it after `after`, and returns
-    /// the submission with its ticket. The ticket is `COMPLETE` on the main lane.
-    pub(super) fn submit_on<F>(
-        &self,
-        lane: Lane,
-        uses: &[u32],
-        retained: Option<Arc<buffer_transfer::AsyncBuffer>>,
-        after: After<'_>,
-        record: F,
-    ) -> Result<(Submission, u64, QueueTicket)>
-    where
-        F: FnOnce(&Device, vk::CommandBuffer) -> Result<()>,
-    {
-        let After {
-            tickets: waits,
-            link,
-        } = after;
-        let (queue, _, queue_lock) = self.inner.lane_queue(lane)?;
-        let pool = match lane {
-            Lane::Main => Arc::clone(&self.cmd_list_pool),
-            Lane::Async => Arc::clone(&self.async_cmd_pool),
-        };
-        let timeline = match &self.inner.async_lane {
-            Some(async_lane) => async_lane.timeline,
-            None if waits.iter().all(|ticket| ticket.value() == 0) => vk::Semaphore::null(),
-            None => {
-                return Err(GpuError::Unsupported(
-                    "timeline tickets need timeline semaphores".into(),
-                ));
-            }
-        };
-
-        let cmd = pool.acquire()?;
-        let record_result = record(&self.inner.device, cmd);
-        let end_result = unsafe {
-            self.inner
-                .device
-                .end_command_buffer(cmd)
-                .map_err(|e| GpuError::Backend(format!("vkEndCommandBuffer: {e}")))
-        };
-        if let Err(e) = record_result.and(end_result) {
-            pool.release(cmd);
-            return Err(e);
-        }
-
+        let cmd = self.record(&self.cmd_list_pool, record)?;
         let fence = match self.fence_pool.acquire() {
             Ok(fence) => fence,
             Err(error) => {
-                pool.release(cmd);
+                self.cmd_list_pool.release(cmd);
                 return Err(error);
             }
         };
-        let command_buffers = [cmd];
-        let mut wait_values: Vec<u64> = waits.iter().map(|ticket| ticket.value()).collect();
-        let mut wait_semaphores = vec![timeline; waits.len()];
-        if let Some(link) = link {
-            wait_values.push(link.wait);
-            wait_semaphores.push(link.timeline);
+        let cmds = [cmd];
+        let mut submit_info = vk::SubmitInfo::default().command_buffers(&cmds);
+        let (timeline, wait, signal) = link.map_or(Default::default(), |link| {
+            ([link.timeline], [link.wait], [link.signal])
+        });
+        let mut timeline_info = vk::TimelineSemaphoreSubmitInfo::default()
+            .wait_semaphore_values(&wait)
+            .signal_semaphore_values(&signal);
+        if link.is_some() {
+            submit_info = submit_info
+                .wait_semaphores(&timeline)
+                .wait_dst_stage_mask(&[vk::PipelineStageFlags::ALL_COMMANDS])
+                .signal_semaphores(&timeline)
+                .push_next(&mut timeline_info);
         }
-        let wait_stages = vec![vk::PipelineStageFlags::ALL_COMMANDS; wait_values.len()];
         let submitted = {
-            let _queue = queue_lock.lock().unwrap();
-            let signal_value = match (lane, &self.inner.async_lane) {
-                (Lane::Async, Some(async_lane)) => {
-                    let value = async_lane.signalled.load(Ordering::Acquire) + 1;
-                    async_lane.signalled.store(value, Ordering::Release);
-                    Some(value)
-                }
-                _ => None,
-            };
-            let linked = link.map(|link| (link.timeline, link.signal));
-            let signals = signal_value.map(|value| (timeline, value));
-            let (signal_semaphores, signal_values): (Vec<_>, Vec<_>) =
-                signals.into_iter().chain(linked).unzip();
-            let mut timeline_info = vk::TimelineSemaphoreSubmitInfo::default()
-                .wait_semaphore_values(&wait_values)
-                .signal_semaphore_values(&signal_values);
-            let submit_info = vk::SubmitInfo::default()
-                .command_buffers(&command_buffers)
-                .wait_semaphores(&wait_semaphores)
-                .wait_dst_stage_mask(&wait_stages)
-                .signal_semaphores(&signal_semaphores);
-            let submit_info = if wait_values.is_empty() && signal_values.is_empty() {
-                submit_info
-            } else {
-                submit_info.push_next(&mut timeline_info)
-            };
+            let _queue = self.inner.queue_lock.lock().unwrap();
             unsafe {
                 self.inner
                     .device
-                    .queue_submit(queue, &[submit_info], fence)
-                    .map_err(|e| map_vk_err("vkQueueSubmit", e))
+                    .queue_submit(self.inner.queue, &[submit_info], fence)
             }
-            .map(|()| match lane {
-                Lane::Main => self.inner.serials.next(),
-                Lane::Async => self.inner.serials.next_async(),
-            })
-            .map(|serial| (serial, signal_value))
+            .map_err(|e| map_vk_err("vkQueueSubmit", e))
+            .map(|()| self.inner.serials.next())
         };
-        let (serial, signal_value) = match submitted {
-            Ok(done) => done,
+        let serial = match submitted {
+            Ok(serial) => serial,
             Err(e) => {
                 self.fence_pool.release(fence);
-                pool.release(cmd);
+                self.cmd_list_pool.release(cmd);
                 return Err(e);
             }
         };
@@ -544,10 +474,9 @@ impl VulkanDevice {
 
         let submission: Submission = Box::new(VulkanSubmission {
             serial,
-            lane,
             inner: Arc::clone(&self.inner),
             fence_pool: Arc::clone(&self.fence_pool),
-            cmd_pool: Arc::clone(&pool),
+            cmd_pool: Arc::clone(&self.cmd_list_pool),
             buffers: Arc::clone(&self.buffers),
             textures: Arc::clone(&self.textures),
             samplers: Arc::clone(&self.samplers),
@@ -562,8 +491,7 @@ impl VulkanDevice {
                 retained,
             }),
         });
-        let ticket = signal_value.map_or(QueueTicket::COMPLETE, QueueTicket::new);
-        Ok((submission, serial, ticket))
+        Ok((submission, serial))
     }
 
     pub(super) fn find_memory_type(
@@ -805,459 +733,6 @@ impl VulkanDevice {
         self.inner.memory_properties.memory_types[type_index as usize].property_flags
     }
 
-    pub(super) fn submit_mixed_compute_async(&self, ops: &[ComputeOp<'_>]) -> Result<Submission> {
-        self.submit_mixed_compute_on(Lane::Main, ops, &[])
-            .map(|(submission, _)| submission)
-    }
-
-    pub(super) fn submit_mixed_compute_on(
-        &self,
-        lane: Lane,
-        ops: &[ComputeOp<'_>],
-        waits: &[QueueTicket],
-    ) -> Result<(Submission, QueueTicket)> {
-        self.flush_queued_writes()?;
-        self.reap_orphans();
-        if ops.is_empty() && lane == Lane::Main && waits.is_empty() {
-            return Ok((
-                Box::new(zengpu_hal::CompletedSubmission),
-                QueueTicket::COMPLETE,
-            ));
-        }
-        let graphics = lane == Lane::Main && self.inner.graphics;
-
-        enum ResolvedOp {
-            Copy {
-                src: vk::Buffer,
-                src_offset: u64,
-                dst: vk::Buffer,
-                dst_offset: u64,
-                len: u64,
-            },
-            Dispatch {
-                pipeline: vk::Pipeline,
-                layout: vk::PipelineLayout,
-                pc: [u8; COMPUTE_PUSH_CONSTANT_BYTES],
-                pc_len: usize,
-                grid: [u32; 3],
-                /// Group counts read from here instead of `grid`.
-                indirect: Option<(vk::Buffer, u64)>,
-            },
-            Timestamp {
-                pool: vk::QueryPool,
-                index: u32,
-            },
-        }
-
-        let buffers = self.buffers.lock().unwrap();
-        let textures = self.textures.lock().unwrap();
-        let bound_textures = self.bindless.bound_textures.lock().unwrap();
-        let pipelines = self.pipelines.lock().unwrap();
-        let samplers = self.samplers.lock().unwrap();
-        let query_pools = self.query_pools.lock().unwrap();
-        let mut resolved = Vec::with_capacity(ops.len());
-
-        for op in ops {
-            match op {
-                ComputeOp::CopyBuffer(copy) => {
-                    let src = buffers
-                        .get(copy.src)
-                        .ok_or_else(|| stale(copy.src, &buffers))?;
-                    let dst = buffers
-                        .get(copy.dst)
-                        .ok_or_else(|| stale(copy.dst, &buffers))?;
-                    if copy.src == copy.dst {
-                        return Err(GpuError::InvalidUsage(UsageError::BindingMismatch(
-                            "copy_buffer requires distinct source and destination buffers".into(),
-                        )));
-                    }
-                    if !src.usage.contains(BufferUsage::TRANSFER_SRC) {
-                        return Err(GpuError::InvalidUsage(UsageError::MissingUsage {
-                            resource: "source buffer",
-                            needed: "TRANSFER_SRC",
-                        }));
-                    }
-                    if !dst.usage.contains(BufferUsage::TRANSFER_DST) {
-                        return Err(GpuError::InvalidUsage(UsageError::MissingUsage {
-                            resource: "destination buffer",
-                            needed: "TRANSFER_DST",
-                        }));
-                    }
-                    let src_end = copy.src_offset.checked_add(copy.len).ok_or_else(|| {
-                        GpuError::InvalidUsage(UsageError::BindingMismatch(
-                            "source copy range overflows u64".into(),
-                        ))
-                    })?;
-                    let dst_end = copy.dst_offset.checked_add(copy.len).ok_or_else(|| {
-                        GpuError::InvalidUsage(UsageError::BindingMismatch(
-                            "destination copy range overflows u64".into(),
-                        ))
-                    })?;
-                    if src_end > src.size || dst_end > dst.size {
-                        return Err(GpuError::InvalidUsage(UsageError::BindingMismatch(
-                            format!(
-                                "copy ranges src {}..{src_end}/{} dst {}..{dst_end}/{}",
-                                copy.src_offset, src.size, copy.dst_offset, dst.size
-                            ),
-                        )));
-                    }
-                    resolved.push(ResolvedOp::Copy {
-                        src: src.buffer,
-                        src_offset: copy.src_offset,
-                        dst: dst.buffer,
-                        dst_offset: copy.dst_offset,
-                        len: copy.len,
-                    });
-                }
-                ComputeOp::Timestamp { pool, index } => {
-                    let query_pool = query_pools
-                        .get(*pool)
-                        .ok_or_else(|| GpuError::Backend("stale query pool handle".to_string()))?;
-                    if *index >= query_pool.count {
-                        return Err(GpuError::Backend(format!(
-                            "timestamp index {index} is outside a pool of {}",
-                            query_pool.count
-                        )));
-                    }
-                    resolved.push(ResolvedOp::Timestamp {
-                        pool: query_pool.pool,
-                        index: *index,
-                    });
-                }
-                ComputeOp::Dispatch(_) | ComputeOp::DispatchIndirect(_) => {
-                    let (pipeline_handle, bindings, grid, indirect) = match op {
-                        ComputeOp::Dispatch(op) => (op.pipeline, op.bindings, op.grid, None),
-                        ComputeOp::DispatchIndirect(op) => {
-                            let args = buffers
-                                .get(op.args)
-                                .ok_or_else(|| stale(op.args, &buffers))?;
-                            if !args.usage.contains(BufferUsage::INDIRECT) {
-                                return Err(GpuError::InvalidUsage(UsageError::MissingUsage {
-                                    resource: "indirect dispatch arguments",
-                                    needed: "INDIRECT",
-                                }));
-                            }
-                            let fits = op.offset.is_multiple_of(4)
-                                && op
-                                    .offset
-                                    .checked_add(12)
-                                    .is_some_and(|end| end <= args.size);
-                            if !fits {
-                                return Err(GpuError::InvalidUsage(UsageError::BindingMismatch(
-                                    format!(
-                                        "indirect dispatch arguments at {} do not fit {} bytes, 4 aligned",
-                                        op.offset, args.size
-                                    ),
-                                )));
-                            }
-                            (
-                                op.pipeline,
-                                op.bindings,
-                                [1, 1, 1],
-                                Some((args.buffer, op.offset)),
-                            )
-                        }
-                        ComputeOp::CopyBuffer(_) | ComputeOp::Timestamp { .. } => unreachable!(),
-                    };
-                    let op = DispatchOp {
-                        pipeline: pipeline_handle,
-                        bindings,
-                        grid,
-                    };
-                    if op.grid.contains(&0)
-                        || op
-                            .grid
-                            .iter()
-                            .zip(self.inner.limits.max_dispatch_size)
-                            .any(|(requested, limit)| *requested > limit)
-                    {
-                        return Err(GpuError::Dispatch(format!(
-                            "invalid dispatch grid {:?}; device limit {:?}",
-                            op.grid, self.inner.limits.max_dispatch_size
-                        )));
-                    }
-                    for &idx in op.bindings.buffers {
-                        let buffer = buffers.get_by_slot_index(idx).ok_or_else(|| {
-                            GpuError::InvalidUsage(UsageError::BindingMismatch(format!(
-                                "buffer binding index {idx} is not live"
-                            )))
-                        })?;
-                        if idx >= self.bindless.buffer_capacity {
-                            return Err(GpuError::InvalidUsage(UsageError::BindingMismatch(
-                                format!("buffer binding index {idx} exceeds bindless capacity"),
-                            )));
-                        }
-                        if !buffer.usage.contains(BufferUsage::STORAGE) {
-                            return Err(GpuError::InvalidUsage(UsageError::MissingUsage {
-                                resource: "bound buffer",
-                                needed: "STORAGE",
-                            }));
-                        }
-                    }
-                    self.check_texel_bindings(&op.bindings, &textures, &bound_textures)?;
-                    let (pipeline, layout) = match pipelines
-                        .get(op.pipeline)
-                        .ok_or_else(|| GpuError::Dispatch("stale pipeline handle".to_string()))?
-                    {
-                        VulkanPipeline::Compute { layout, pipeline } => (*pipeline, *layout),
-                        VulkanPipeline::Graphics { .. } => {
-                            return Err(GpuError::Dispatch(
-                                "dispatch called with a graphics pipeline handle".into(),
-                            ));
-                        }
-                    };
-                    let (pc, pc_len) = push_constants(&op.bindings)?;
-                    resolved.push(ResolvedOp::Dispatch {
-                        pipeline,
-                        layout,
-                        pc,
-                        pc_len,
-                        grid: op.grid,
-                        indirect,
-                    });
-                }
-            }
-        }
-
-        drop(query_pools);
-        let uses = mixed_buffer_uses(ops);
-        let bindless_set = self.bindless.set;
-        let after = After {
-            tickets: waits,
-            link: None,
-        };
-        let submission = self.submit_on(lane, &uses, None, after, move |dev, cmd| {
-            let barrier = vk::MemoryBarrier {
-                src_access_mask: vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE,
-                dst_access_mask: vk::AccessFlags::SHADER_READ
-                    | vk::AccessFlags::SHADER_WRITE
-                    | vk::AccessFlags::TRANSFER_READ
-                    | vk::AccessFlags::TRANSFER_WRITE
-                    | vk::AccessFlags::INDIRECT_COMMAND_READ,
-                ..Default::default()
-            };
-            unsafe {
-                for (index, op) in resolved.iter().enumerate() {
-                    if index != 0 {
-                        dev.cmd_pipeline_barrier(
-                            cmd,
-                            vk::PipelineStageFlags::COMPUTE_SHADER
-                                | vk::PipelineStageFlags::TRANSFER,
-                            vk::PipelineStageFlags::COMPUTE_SHADER
-                                | vk::PipelineStageFlags::TRANSFER
-                                | vk::PipelineStageFlags::DRAW_INDIRECT,
-                            vk::DependencyFlags::empty(),
-                            &[barrier],
-                            &[],
-                            &[],
-                        );
-                    }
-                    match op {
-                        ResolvedOp::Copy {
-                            src,
-                            src_offset,
-                            dst,
-                            dst_offset,
-                            len,
-                        } => {
-                            if *len != 0 {
-                                dev.cmd_copy_buffer(
-                                    cmd,
-                                    *src,
-                                    *dst,
-                                    &[vk::BufferCopy {
-                                        src_offset: *src_offset,
-                                        dst_offset: *dst_offset,
-                                        size: *len,
-                                    }],
-                                );
-                            }
-                        }
-                        ResolvedOp::Dispatch {
-                            pipeline,
-                            layout,
-                            pc,
-                            pc_len,
-                            grid,
-                            indirect,
-                        } => {
-                            dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, *pipeline);
-                            dev.cmd_bind_descriptor_sets(
-                                cmd,
-                                vk::PipelineBindPoint::COMPUTE,
-                                *layout,
-                                0,
-                                &[bindless_set],
-                                &[],
-                            );
-                            if *pc_len != 0 {
-                                dev.cmd_push_constants(
-                                    cmd,
-                                    *layout,
-                                    vk::ShaderStageFlags::COMPUTE,
-                                    0,
-                                    &pc[..*pc_len],
-                                );
-                            }
-                            match indirect {
-                                Some((args, offset)) => {
-                                    dev.cmd_dispatch_indirect(cmd, *args, *offset)
-                                }
-                                None => dev.cmd_dispatch(cmd, grid[0], grid[1], grid[2]),
-                            }
-                        }
-                        ResolvedOp::Timestamp { pool, index } => {
-                            dev.cmd_reset_query_pool(cmd, *pool, *index, 1);
-                            dev.cmd_write_timestamp(
-                                cmd,
-                                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
-                                *pool,
-                                *index,
-                            );
-                        }
-                    }
-                }
-                hand_off(dev, cmd, graphics);
-            }
-            Ok(())
-        });
-        drop(samplers);
-        submission.map(|(submission, _, ticket)| (submission, ticket))
-    }
-
-    pub(super) fn submit_compute_batch_async(&self, ops: &[DispatchOp<'_>]) -> Result<Submission> {
-        self.flush_queued_writes()?;
-        self.reap_orphans();
-        if ops.is_empty() {
-            return Ok(Box::new(zengpu_hal::CompletedSubmission));
-        }
-
-        let buffers = self.buffers.lock().unwrap();
-        let textures = self.textures.lock().unwrap();
-        let bound_textures = self.bindless.bound_textures.lock().unwrap();
-        let pipelines = self.pipelines.lock().unwrap();
-        let samplers = self.samplers.lock().unwrap();
-
-        #[allow(clippy::type_complexity)]
-        let resolved: Vec<(
-            vk::Pipeline,
-            vk::PipelineLayout,
-            [u8; COMPUTE_PUSH_CONSTANT_BYTES],
-            usize,
-            [u32; 3],
-        )> = {
-            let mut out = Vec::with_capacity(ops.len());
-            for op in ops {
-                if op.grid.contains(&0) {
-                    return Err(GpuError::Dispatch(format!(
-                        "dispatch grid dimensions must be non-zero, got {:?}",
-                        op.grid
-                    )));
-                }
-                if op
-                    .grid
-                    .iter()
-                    .zip(self.inner.limits.max_dispatch_size)
-                    .any(|(requested, limit)| *requested > limit)
-                {
-                    return Err(GpuError::Dispatch(format!(
-                        "dispatch grid {:?} exceeds device limit {:?}",
-                        op.grid, self.inner.limits.max_dispatch_size
-                    )));
-                }
-                for &idx in op.bindings.buffers {
-                    if idx >= self.bindless.buffer_capacity {
-                        return Err(GpuError::InvalidUsage(UsageError::BindingMismatch(
-                            format!(
-                                "buffer binding index {idx} exceeds bindless capacity {}",
-                                self.bindless.buffer_capacity
-                            ),
-                        )));
-                    }
-                    let buffer = buffers.get_by_slot_index(idx).ok_or_else(|| {
-                        GpuError::InvalidUsage(UsageError::BindingMismatch(format!(
-                            "buffer binding index {idx} is not live"
-                        )))
-                    })?;
-                    if !buffer.usage.contains(BufferUsage::STORAGE) {
-                        return Err(GpuError::InvalidUsage(UsageError::MissingUsage {
-                            resource: "bound buffer",
-                            needed: "STORAGE",
-                        }));
-                    }
-                }
-                self.check_texel_bindings(&op.bindings, &textures, &bound_textures)?;
-                let p = pipelines
-                    .get(op.pipeline)
-                    .ok_or_else(|| GpuError::Dispatch("stale pipeline handle".to_string()))?;
-                let (vk_pipeline, vk_layout) = match p {
-                    VulkanPipeline::Compute { layout, pipeline } => (*pipeline, *layout),
-                    VulkanPipeline::Graphics { .. } => {
-                        return Err(GpuError::Dispatch(
-                            "dispatch called with a graphics pipeline handle".to_string(),
-                        ));
-                    }
-                };
-
-                let (pc, pc_len) = push_constants(&op.bindings)?;
-                out.push((vk_pipeline, vk_layout, pc, pc_len, op.grid));
-            }
-            out
-        };
-
-        let uses: Vec<u32> = ops
-            .iter()
-            .flat_map(|op| op.bindings.buffers.iter().copied())
-            .collect();
-        let bindless_set = self.bindless.set;
-        let last = resolved.len() - 1;
-        let submission = self.one_shot_submit_async(&uses, move |dev, cmd| {
-            let barrier = vk::MemoryBarrier {
-                src_access_mask: vk::AccessFlags::SHADER_WRITE,
-                dst_access_mask: vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
-                ..Default::default()
-            };
-            unsafe {
-                for (i, (vk_pipeline, vk_layout, pc, pc_len, grid)) in resolved.iter().enumerate() {
-                    dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, *vk_pipeline);
-                    dev.cmd_bind_descriptor_sets(
-                        cmd,
-                        vk::PipelineBindPoint::COMPUTE,
-                        *vk_layout,
-                        0,
-                        &[bindless_set],
-                        &[],
-                    );
-                    if *pc_len != 0 {
-                        dev.cmd_push_constants(
-                            cmd,
-                            *vk_layout,
-                            vk::ShaderStageFlags::COMPUTE,
-                            0,
-                            &pc[..*pc_len],
-                        );
-                    }
-                    dev.cmd_dispatch(cmd, grid[0], grid[1], grid[2]);
-                    if i != last {
-                        dev.cmd_pipeline_barrier(
-                            cmd,
-                            vk::PipelineStageFlags::COMPUTE_SHADER,
-                            vk::PipelineStageFlags::COMPUTE_SHADER,
-                            vk::DependencyFlags::empty(),
-                            &[barrier],
-                            &[],
-                            &[],
-                        );
-                    }
-                }
-                hand_off(dev, cmd, self.inner.graphics);
-            }
-            Ok(())
-        });
-        drop(samplers);
-        submission
-    }
-
     /// Pooled [`VulkanCommandList`], already recording.
     pub(crate) fn create_command_list_impl(&self) -> Result<VulkanCommandList> {
         let cmd = self.cmd_list_pool.acquire()?;
@@ -1347,24 +822,6 @@ pub(crate) fn push_constants(
         pc_len += 4;
     }
     Ok((pc, pc_len))
-}
-
-/// Buffers a mixed batch reads or writes, by bindless index: dispatch bindings and both ends of
-/// each copy.
-fn mixed_buffer_uses(ops: &[ComputeOp<'_>]) -> Vec<u32> {
-    let mut uses = Vec::new();
-    for op in ops {
-        match op {
-            ComputeOp::Dispatch(dispatch) => uses.extend_from_slice(dispatch.bindings.buffers),
-            ComputeOp::DispatchIndirect(dispatch) => {
-                uses.extend_from_slice(dispatch.bindings.buffers);
-                uses.push(dispatch.args.index());
-            }
-            ComputeOp::CopyBuffer(copy) => uses.extend([copy.src.index(), copy.dst.index()]),
-            ComputeOp::Timestamp { .. } => {}
-        }
-    }
-    uses
 }
 
 /// Makes compute and copy writes visible to the next reader: a later dispatch, a sampling render

@@ -1,6 +1,8 @@
+use std::time::Duration;
+
 use zengpu_hal::{
     BackendPreference, Bindings, BufferHandle, ComputePipelineDesc, ComputePipelineHints,
-    DispatchOp, GpuDevice, PipelineHandle, PipelineStats, ShaderDesc, ShaderHandle,
+    DispatchOp, GpuDevice, Op, PipelineHandle, PipelineStats, Queue, ShaderDesc, ShaderHandle,
 };
 
 use crate::TileError;
@@ -213,20 +215,21 @@ impl TileProgram {
             .iter()
             .map(|p| p.slot_indices(buffers))
             .collect::<Result<Vec<_>, _>>()?;
-        let mut ops: Vec<DispatchOp<'_>> = Vec::with_capacity(count * passes.len());
+        let mut ops: Vec<Op<'_>> = Vec::with_capacity(count * passes.len());
         for _ in 0..count {
             for (pass, slots) in passes.iter().zip(&slots) {
-                ops.push(DispatchOp {
+                ops.push(Op::Dispatch(DispatchOp {
                     pipeline: pass.pipeline,
                     bindings: Bindings {
                         buffers: slots,
                         ..Bindings::default()
                     },
                     grid: pass.grid,
-                });
+                }));
             }
         }
-        gpu(device.dispatch_batch(&ops))
+        let done = gpu(device.submit(Queue::Main, &ops, &[]))?;
+        gpu(device.wait(done, Duration::MAX))
     }
 
     /// The program, then its reduction pass if it has one.

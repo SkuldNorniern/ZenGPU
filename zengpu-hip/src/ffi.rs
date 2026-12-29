@@ -193,9 +193,7 @@ entry_points! {
     fn hipHostMalloc(ptr: *mut *mut c_void, size: usize, flags: u32) -> HipError = HIP_ERROR_NOT_SUPPORTED;
     fn hipHostFree(ptr: *mut c_void) -> HipError = HIP_ERROR_NOT_SUPPORTED;
     fn hipHostGetDevicePointer(dev: *mut *mut c_void, host: *mut c_void, flags: u32) -> HipError = HIP_ERROR_NOT_SUPPORTED;
-    fn hipMemcpy(dst: *mut c_void, src: *const c_void, bytes: usize, kind: i32) -> HipError = HIP_ERROR_NOT_SUPPORTED;
     fn hipMemcpyAsync(dst: *mut c_void, src: *const c_void, bytes: usize, kind: i32, stream: HipStream) -> HipError = HIP_ERROR_NOT_SUPPORTED;
-    fn hipMemcpyPeer(dst: *mut c_void, dst_device: i32, src: *const c_void, src_device: i32, bytes: usize) -> HipError = HIP_ERROR_NOT_SUPPORTED;
     fn hipStreamCreateWithPriority(stream: *mut HipStream, flags: u32, priority: i32) -> HipError = HIP_ERROR_NOT_SUPPORTED;
     fn hipDeviceGetStreamPriorityRange(least: *mut i32, greatest: *mut i32) -> HipError = HIP_ERROR_NOT_SUPPORTED;
     fn hipStreamDestroy(stream: HipStream) -> HipError = HIP_ERROR_NOT_SUPPORTED;

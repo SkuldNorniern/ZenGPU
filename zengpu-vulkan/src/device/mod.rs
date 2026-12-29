@@ -18,16 +18,17 @@ use std::{
 
 use ash::{Device, amd, ext, khr, nv, vk};
 use zengpu_hal::{
-    Bindings, BufferDesc, BufferHandle, BufferUsage, CompareFn, ComputeOp, ComputePipelineDesc,
-    DeviceLimits, DeviceRequest, DispatchOp, Features, FilterMode, Format, GpuDevice, GpuError,
-    GpuSubmission, GraphicsDevice, GraphicsPipelineDesc, HalCapabilities, Handle, MemoryBudget,
-    MemoryUsage, PipelineHandle, PolygonMode, QueryPoolHandle, QueueTicket, Result, SamplerDesc,
-    SamplerHandle, Scalar, ShaderDesc, ShaderHandle, ShaderSource, SlotMap, Submission,
-    SubmissionStatus, SurfaceConfig, TargetHandle, TexDim, TextureDesc, TextureHandle,
-    TextureUsage, UsageError, WindowHandles, marker,
+    Bindings, BufferDesc, BufferHandle, BufferUsage, CompareFn, ComputePipelineDesc, DeviceLimits,
+    DeviceRequest, DispatchOp, Features, FilterMode, Format, GpuDevice, GpuError, GpuSubmission,
+    GraphicsDevice, GraphicsPipelineDesc, HalCapabilities, Handle, MemoryBudget, MemoryUsage, Op,
+    PipelineHandle, Point, PolygonMode, QueryPoolHandle, Queue, Result, SamplerDesc, SamplerHandle,
+    Scalar, ShaderDesc, ShaderHandle, ShaderSource, SlotMap, Submission, SubmissionStatus,
+    SurfaceConfig, TargetHandle, TexDim, TextureDesc, TextureHandle, TextureUsage, Timeline,
+    UsageError, WindowHandles, marker,
 };
 
 mod buffer_transfer;
+mod compute;
 mod cooperative;
 mod dispatch;
 pub(crate) use dispatch::push_constants;
@@ -130,7 +131,9 @@ pub(crate) struct VulkanDeviceInner {
     pub queue: vk::Queue,
     /// Queue needs external sync: every submit or present on `queue` holds this mutex.
     pub queue_lock: Mutex<()>,
-    /// Async compute queue, or `None` when timeline semaphores are unavailable.
+    /// Reaches the value of each point on `queue`.
+    pub timeline: vk::Semaphore,
+    /// Async compute queue, if the GPU has a family for one.
     pub async_lane: Option<AsyncLane>,
     /// Video decode queue, when the device was asked for it.
     pub video_lane: Option<video::VideoLane>,
@@ -181,21 +184,11 @@ unsafe impl Send for VulkanDeviceInner {}
 unsafe impl Sync for VulkanDeviceInner {}
 
 impl VulkanDeviceInner {
-    /// Queue, family and lock that `lane` submits under.
-    pub(crate) fn lane_queue(&self, lane: Lane) -> Result<(vk::Queue, u32, &Mutex<()>)> {
-        match lane {
-            Lane::Main => Ok((self.queue, self.queue_family, &self.queue_lock)),
-            Lane::Async => {
-                let async_lane = self.async_lane.as_ref().ok_or_else(|| {
-                    GpuError::Unsupported("async compute needs timeline semaphores".into())
-                })?;
-                let lock = if async_lane.dedicated {
-                    &async_lane.lock
-                } else {
-                    &self.queue_lock
-                };
-                Ok((async_lane.queue, async_lane.family, lock))
-            }
+    /// Queue of `lane`, the lock it submits under, and its timeline.
+    pub(crate) fn lane(&self, lane: Lane) -> (vk::Queue, &Mutex<()>, vk::Semaphore) {
+        match (lane, &self.async_lane) {
+            (Lane::Async, Some(own)) => (own.queue, &own.lock, own.timeline),
+            _ => (self.queue, &self.queue_lock, self.timeline),
         }
     }
 
@@ -274,6 +267,10 @@ impl Drop for VulkanDeviceInner {
         unsafe {
             let _ = self.device.device_wait_idle();
             self.device.destroy_fence(self.probe, None);
+            self.device.destroy_semaphore(self.timeline, None);
+            if let Some(own) = &self.async_lane {
+                self.device.destroy_semaphore(own.timeline, None);
+            }
             self.marks.free(&self.device);
             let _lifecycle = lifecycle();
             self.device.destroy_device(None);
@@ -406,7 +403,8 @@ pub struct VulkanDevice {
     pipeline_cache_path: Option<PathBuf>,
     pub(crate) cmd_list_pool: Arc<CmdListPool>,
     /// Command buffers for the async queue's family.
-    pub(crate) async_cmd_pool: Arc<CmdListPool>,
+    async_cmd_pool: Option<CmdListPool>,
+    points: Timeline<compute::Work>,
     fence_pool: Arc<FencePool>,
     lifetime: Arc<Mutex<VulkanLifetimeState>>,
     /// Staging of `read_textures`.
@@ -459,6 +457,7 @@ impl VulkanDevice {
     /// Reaps finished lists first, so work that is done no longer counts. Does not block.
     pub(crate) fn slot_busy(&self, index: u32) -> bool {
         let _ = self.reap_in_flight();
+        let _ = self.settle_reached();
         let completed = self.inner.serials.completed();
         self.lifetime.lock().unwrap().buffer_busy(index, completed)
     }
@@ -586,6 +585,7 @@ impl Drop for VulkanDevice {
             }
         }
         self.drain_in_flight(u64::MAX);
+        self.settle_all();
         self.reap_orphans();
         self.destroy_video_decoders();
         // destroyed while work ran: idle now, so free them before the device goes
@@ -609,13 +609,6 @@ impl Drop for VulkanDevice {
         }
         if let Some(slots) = self.transfer_slots.get_mut().ok().and_then(Option::take) {
             slots.destroy(&self.inner.device);
-        }
-        if let Some(async_lane) = &self.inner.async_lane {
-            unsafe {
-                self.inner
-                    .device
-                    .destroy_semaphore(async_lane.timeline, None)
-            };
         }
         #[cfg(debug_assertions)]
         {
@@ -643,9 +636,6 @@ impl Drop for VulkanDevice {
             }
             if Arc::strong_count(&self.cmd_list_pool) > 1 {
                 outstanding.push("cmd_list_pool");
-            }
-            if Arc::strong_count(&self.async_cmd_pool) > 1 {
-                outstanding.push("async_cmd_pool");
             }
             if Arc::strong_count(&self.fence_pool) > 1 {
                 outstanding.push("fence_pool");
@@ -760,46 +750,9 @@ mod tests {
         ViewportScissor,
     };
 
-    /// Work numbered while `wait_idle` waits may still be running, so `wait_idle` must not
-    /// complete it.
-    #[test]
-    fn wait_idle_leaves_work_numbered_during_it_open() {
-        let Some((dev, _guard)) = try_async_device(false) else {
-            return;
-        };
-        if !dev.inner.async_lane.as_ref().is_some_and(|l| l.dedicated) {
-            return;
-        }
-        let make = |usage| {
-            dev.create_buffer(BufferDesc {
-                size: 16,
-                usage,
-                memory: MemoryUsage::Upload,
-            })
-            .unwrap()
-        };
-        let (src, dst) = (
-            make(BufferUsage::TRANSFER_SRC),
-            make(BufferUsage::TRANSFER_DST),
-        );
-        let mut late = None;
-        dev.wait_idle_then(|| {
-            let copy = ComputeOp::CopyBuffer(zengpu_hal::BufferCopyOp {
-                src,
-                src_offset: 0,
-                dst,
-                dst_offset: 0,
-                len: 16,
-            });
-            late = Some(dev.submit_compute_async(&[copy], &[]).unwrap());
-        })
-        .unwrap();
-        let (_submission, _) = late.unwrap();
-        let numbered = dev.inner.serials.submitted();
-        assert!(
-            dev.inner.serials.completed() < numbered,
-            "work numbered during wait_idle was completed by it"
-        );
+    fn run_ops(dev: &dyn GpuDevice, ops: &[Op<'_>]) {
+        let done = dev.submit(Queue::Main, ops, &[]).unwrap();
+        dev.wait(done, Duration::from_secs(30)).unwrap();
     }
 
     /// A list submitted from the main lane after `wait_idle` read its serials is not recycled by
@@ -865,7 +818,7 @@ mod tests {
         let (src, out, wide) = (buffer(4), buffer(8), buffer(16));
         dev.write_buffer(src, 0, &8u32.to_le_bytes()).unwrap();
         let bound = [src.index(), out.index(), wide.index()];
-        let ops = [ComputeOp::Dispatch(DispatchOp {
+        let ops = [Op::Dispatch(DispatchOp {
             pipeline,
             bindings: Bindings {
                 buffers: &bound,
@@ -873,10 +826,7 @@ mod tests {
             },
             grid: [1, 1, 1],
         })];
-        dev.submit_compute_ops(&ops)
-            .unwrap()
-            .wait(Duration::from_secs(10))
-            .unwrap();
+        run_ops(&*dev, &ops);
         let words = |bytes: Vec<u8>| -> Vec<u64> {
             bytes
                 .as_chunks::<8>()
@@ -3977,7 +3927,7 @@ mod tests {
             .unwrap();
         let pool = device.create_query_pool(2).unwrap();
         let buffers = [out.index()];
-        let work = ComputeOp::Dispatch(DispatchOp {
+        let work = Op::Dispatch(DispatchOp {
             pipeline,
             bindings: Bindings {
                 buffers: &buffers,
@@ -3986,20 +3936,16 @@ mod tests {
             grid: [N / 64, 1, 1],
         });
         let ops = [
-            ComputeOp::Timestamp { pool, index: 0 },
+            Op::Timestamp { pool, index: 0 },
             work,
-            ComputeOp::Timestamp { pool, index: 1 },
+            Op::Timestamp { pool, index: 1 },
         ];
-        device
-            .submit_compute_ops(&ops)
-            .unwrap()
-            .wait(Duration::from_secs(10))
-            .unwrap();
+        run_ops(&device, &ops);
         let times = device.read_timestamps(pool).unwrap().unwrap();
         assert!(times[1] > times[0], "{times:?}");
 
-        let out_of_range = ComputeOp::Timestamp { pool, index: 2 };
-        assert!(device.submit_compute_ops(&[out_of_range]).is_err());
+        let out_of_range = Op::Timestamp { pool, index: 2 };
+        assert!(device.submit(Queue::Main, &[out_of_range], &[]).is_err());
 
         device.destroy_buffer(out);
         device.destroy_pipeline(pipeline);
@@ -4038,7 +3984,7 @@ mod tests {
         };
         let (a, b) = (make(), make());
         let copy = |src, dst| {
-            ComputeOp::CopyBuffer(BufferCopyOp {
+            Op::Copy(BufferCopyOp {
                 src,
                 src_offset: 0,
                 dst,
@@ -4049,17 +3995,13 @@ mod tests {
         let pool = device.create_timestamp_pool(2).unwrap();
         assert_eq!(device.read_timestamp_pool(pool).unwrap(), None);
         let ops = [
-            ComputeOp::Timestamp { pool, index: 0 },
+            Op::Timestamp { pool, index: 0 },
             copy(a, b),
             copy(b, a),
-            ComputeOp::Timestamp { pool, index: 1 },
+            Op::Timestamp { pool, index: 1 },
         ];
         let started = Instant::now();
-        device
-            .submit_compute_ops(&ops)
-            .unwrap()
-            .wait(Duration::from_secs(30))
-            .unwrap();
+        run_ops(&device, &ops);
         let host_ns = started.elapsed().as_nanos() as f64;
         let ticks = device.read_timestamp_pool(pool).unwrap().unwrap();
         let gpu_ns = (ticks[1] - ticks[0]) as f64 * f64::from(limits.timestamp_period_ns);
@@ -4070,7 +4012,7 @@ mod tests {
     }
 
     #[test]
-    fn async_copies_chain_by_ticket_and_compute_waits_for_them() {
+    fn async_copies_chain_by_point_and_compute_waits_for_them() {
         use zengpu_hal::BufferCopyOp;
         let _guard = crate::test_gpu_lock();
         let Ok(inst) = VulkanInstance::new() else {
@@ -4099,27 +4041,20 @@ mod tests {
         let (a, b, c) = (make(), make(), make());
         let data: Vec<u8> = (0..bytes).map(|i| (i * 7 % 251) as u8).collect();
         device.write_buffer(a, 0, &data).unwrap();
-        let copy = |src, dst| BufferCopyOp {
-            src,
-            src_offset: 0,
-            dst,
-            dst_offset: 0,
-            len: bytes,
-        };
-        let (first, t1) = device.submit_copy_async(&[copy(a, b)], &[]).unwrap();
-        let (second, t2) = device.submit_copy_async(&[copy(b, c)], &[t1]).unwrap();
-        device.wait_ticket(t2, Duration::from_secs(30)).unwrap();
-        first.wait(Duration::from_secs(30)).unwrap();
-        second.wait(Duration::from_secs(30)).unwrap();
+        let copy = |src, dst| Op::Copy(BufferCopyOp::new(src, dst, bytes));
+        let first = device.submit(Queue::Copy, &[copy(a, b)], &[]).unwrap();
+        let second = device.submit(Queue::Copy, &[copy(b, c)], &[first]).unwrap();
+        device.wait(second, Duration::from_secs(30)).unwrap();
+        assert!(device.is_done(first).unwrap());
         assert_eq!(device.read_buffer(c, 0, bytes).unwrap(), data);
 
         let after = make();
-        let (copying, ticket) = device.submit_copy_async(&[copy(a, b)], &[]).unwrap();
+        let copying = device.submit(Queue::Copy, &[copy(a, b)], &[]).unwrap();
         let follow = device
-            .submit_compute_ops_after(&[ComputeOp::CopyBuffer(copy(b, after))], &[ticket])
+            .submit(Queue::Main, &[copy(b, after)], &[copying])
             .unwrap();
-        follow.wait(Duration::from_secs(30)).unwrap();
-        copying.wait(Duration::from_secs(30)).unwrap();
+        device.wait(follow, Duration::from_secs(30)).unwrap();
+        device.wait(copying, Duration::from_secs(30)).unwrap();
         assert_eq!(device.read_buffer(after, 0, bytes).unwrap(), data);
         for handle in [a, b, c, after] {
             device.destroy_buffer(handle);
@@ -5243,7 +5178,6 @@ mod tests {
 
     /// Ms per case for one device: buffer copy, compute, sampled draw, image copy, image upload.
     fn sharing_cases(device: &VulkanDevice) -> Vec<(String, f64)> {
-        use std::time::Duration;
         use zengpu_hal::BufferCopyOp;
         use zengpu_shader::{ZslShader, zsl};
 
@@ -5255,7 +5189,6 @@ mod tests {
                 if i < p.len { out[i] = inp[i] * 3.0 + 1.0 }
             }
         );
-        const WAIT: Duration = Duration::from_secs(60);
         const WARM: usize = 3;
         const REPS: usize = 31;
         let mut out = Vec::new();
@@ -5276,18 +5209,14 @@ mod tests {
             })
             .unwrap();
         let ms = median_ms(WARM, REPS, || {
-            let op = ComputeOp::CopyBuffer(BufferCopyOp {
+            let op = Op::Copy(BufferCopyOp {
                 src,
                 src_offset: 0,
                 dst,
                 dst_offset: 0,
                 len: bytes,
             });
-            device
-                .submit_compute_ops(&[op])
-                .unwrap()
-                .wait(WAIT)
-                .unwrap();
+            run_ops(device, &[op]);
         });
         out.push(("buffer copy 64 MiB".to_string(), ms));
         device.destroy_buffer(src);
@@ -5312,9 +5241,9 @@ mod tests {
         let buffers = [input.index(), output.index()];
         let scalars = [Scalar::U32(n)];
         let ms = median_ms(WARM, REPS, || {
-            let ops: Vec<ComputeOp> = (0..4)
+            let ops: Vec<Op<'_>> = (0..4)
                 .map(|_| {
-                    ComputeOp::Dispatch(DispatchOp {
+                    Op::Dispatch(DispatchOp {
                         pipeline,
                         bindings: Bindings {
                             buffers: &buffers,
@@ -5326,7 +5255,7 @@ mod tests {
                     })
                 })
                 .collect();
-            device.submit_compute_ops(&ops).unwrap().wait(WAIT).unwrap();
+            run_ops(device, &ops);
         });
         out.push(("compute 4x scale, 128 MiB in/out".to_string(), ms));
         device.destroy_pipeline(pipeline);
@@ -5504,25 +5433,21 @@ mod tests {
             per(t.elapsed())
         );
 
-        let ops: Vec<DispatchOp<'_>> = (0..N)
-            .map(|_| DispatchOp {
-                pipeline,
-                bindings,
-                grid: [1, 1, 1],
-            })
-            .collect();
+        let op = Op::Dispatch(DispatchOp {
+            pipeline,
+            bindings,
+            grid: [1, 1, 1],
+        });
+        let ops = vec![op; N as usize];
         let t = Instant::now();
-        let sub = dev.submit_batch(&ops).unwrap();
+        let done = dev.submit(Queue::Main, &ops, &[]).unwrap();
         println!(
             "vulkan: enqueue N dispatches (CPU) {:.2} us",
             per(t.elapsed())
         );
-        sub.wait(Duration::from_secs(10)).unwrap();
-
-        let t = Instant::now();
-        dev.dispatch_batch(&ops).unwrap();
+        dev.wait(done, Duration::from_secs(10)).unwrap();
         println!(
-            "vulkan: dispatch_batch N         {:.2} us",
+            "vulkan: N in one submit          {:.2} us",
             per(t.elapsed())
         );
 
@@ -5670,35 +5595,33 @@ mod tests {
         let values: Vec<f32> = (0..N).map(|i| i as f32 - 17.0).collect();
         let bytes = unsafe { from_raw_parts(values.as_ptr() as *const u8, values.len() * 4) };
         dev.write_buffer(upload, 0, bytes).unwrap();
-        let submission = dev
-            .submit_compute_ops(&[
-                ComputeOp::CopyBuffer(zengpu_hal::BufferCopyOp {
-                    src: upload,
-                    src_offset: 0,
-                    dst: input,
-                    dst_offset: 0,
-                    len: size,
-                }),
-                ComputeOp::Dispatch(DispatchOp {
-                    pipeline,
-                    bindings: Bindings {
-                        buffers: &[input.index(), output.index()],
-                        textures: &[],
-                        images: &[],
-                        scalars: &[Scalar::U32(N)],
-                    },
-                    grid: [1, 1, 1],
-                }),
-                ComputeOp::CopyBuffer(zengpu_hal::BufferCopyOp {
-                    src: output,
-                    src_offset: 0,
-                    dst: readback,
-                    dst_offset: 0,
-                    len: size,
-                }),
-            ])
-            .unwrap();
-        submission.wait(Duration::from_secs(5)).unwrap();
+        let ops = [
+            Op::Copy(zengpu_hal::BufferCopyOp {
+                src: upload,
+                src_offset: 0,
+                dst: input,
+                dst_offset: 0,
+                len: size,
+            }),
+            Op::Dispatch(DispatchOp {
+                pipeline,
+                bindings: Bindings {
+                    buffers: &[input.index(), output.index()],
+                    textures: &[],
+                    images: &[],
+                    scalars: &[Scalar::U32(N)],
+                },
+                grid: [1, 1, 1],
+            }),
+            Op::Copy(zengpu_hal::BufferCopyOp {
+                src: output,
+                src_offset: 0,
+                dst: readback,
+                dst_offset: 0,
+                len: size,
+            }),
+        ];
+        run_ops(&*dev, &ops);
         let actual = dev.read_buffer(readback, 0, size).unwrap();
         for (index, bytes) in actual.as_chunks::<4>().0.iter().enumerate() {
             assert_eq!(f32::from_ne_bytes(*bytes), values[index] * 2.0);
@@ -5913,14 +5836,8 @@ mod tests {
             })
             .unwrap();
         dev.write_buffer(counter, 0, &[0; 16]).unwrap();
-        let run = |ops: &[ComputeOp<'_>]| {
-            dev.submit_compute_ops(ops)
-                .unwrap()
-                .wait(Duration::from_secs(5))
-                .unwrap();
-        };
-        run(&[
-            ComputeOp::Dispatch(DispatchOp {
+        let ops = [
+            Op::Dispatch(DispatchOp {
                 pipeline: write,
                 bindings: Bindings {
                     buffers: &[args.index()],
@@ -5928,7 +5845,7 @@ mod tests {
                 },
                 grid: [1, 1, 1],
             }),
-            ComputeOp::DispatchIndirect(zengpu_hal::IndirectDispatchOp {
+            Op::DispatchIndirect(zengpu_hal::IndirectDispatchOp {
                 pipeline: count,
                 bindings: Bindings {
                     buffers: &[counter.index()],
@@ -5937,20 +5854,21 @@ mod tests {
                 args,
                 offset: 0,
             }),
-            ComputeOp::CopyBuffer(zengpu_hal::BufferCopyOp {
+            Op::Copy(zengpu_hal::BufferCopyOp {
                 src: counter,
                 src_offset: 0,
                 dst: readback,
                 dst_offset: 0,
                 len: 4,
             }),
-        ]);
+        ];
+        run_ops(&*dev, &ops);
         let counted = dev.read_buffer(readback, 0, 4).unwrap();
         assert_eq!(u32::from_ne_bytes(counted.try_into().unwrap()), 3 * 64);
         // arguments past the end, unaligned, or in a buffer without INDIRECT are refused
         let bound = [counter.index()];
         for (from, offset) in [(args, 8), (args, 2), (counter, 0)] {
-            let op = ComputeOp::DispatchIndirect(zengpu_hal::IndirectDispatchOp {
+            let op = Op::DispatchIndirect(zengpu_hal::IndirectDispatchOp {
                 pipeline: count,
                 bindings: Bindings {
                     buffers: &bound,
@@ -5959,7 +5877,7 @@ mod tests {
                 args: from,
                 offset,
             });
-            assert!(dev.submit_compute_ops(&[op]).is_err(), "{offset}");
+            assert!(dev.submit(Queue::Main, &[op], &[]).is_err(), "{offset}");
         }
         for buffer in [args, counter, readback] {
             dev.destroy_buffer(buffer);
@@ -6053,7 +5971,7 @@ mod tests {
         let mid_textures = [mid_slot];
         let out_images = [mid.index(), out.index()];
         let ops = [
-            ComputeOp::Dispatch(DispatchOp {
+            Op::Dispatch(DispatchOp {
                 pipeline: invert,
                 bindings: Bindings {
                     buffers: &[],
@@ -6063,7 +5981,7 @@ mod tests {
                 },
                 grid: [1, 1, 1],
             }),
-            ComputeOp::Dispatch(DispatchOp {
+            Op::Dispatch(DispatchOp {
                 pipeline: combine,
                 bindings: Bindings {
                     buffers: &[],
@@ -6074,10 +5992,7 @@ mod tests {
                 grid: [1, 1, 1],
             }),
         ];
-        dev.submit_compute_ops(&ops)
-            .unwrap()
-            .wait(Duration::from_secs(5))
-            .unwrap();
+        run_ops(&*dev, &ops);
 
         let got = read_texels(vk_dev, out, Format::Rgba32Float, w, h);
         for (i, (texel, src)) in got.iter().zip(texels.as_chunks::<4>().0.iter()).enumerate() {
@@ -6105,7 +6020,7 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_batch_chains_ops_with_visible_writes() {
+    fn submits_chain_with_visible_writes() {
         use zengpu_shader::{ZslShader, zsl};
 
         const ADD_ZSL: ZslShader = zsl!(
@@ -6170,67 +6085,38 @@ mod tests {
         )
         .unwrap();
 
-        let submission = dev
-            .submit_batch(&[
-                DispatchOp {
-                    pipeline: add_pipeline,
-                    bindings: Bindings {
-                        buffers: &[a.index(), b.index(), sum.index()],
-                        textures: &[],
-                        images: &[],
-                        scalars: &[Scalar::U32(n)],
-                    },
-                    grid: [n.div_ceil(64), 1, 1],
-                },
-                DispatchOp {
-                    pipeline: relu_pipeline,
-                    bindings: Bindings {
-                        buffers: &[sum.index(), out.index()],
-                        textures: &[],
-                        images: &[],
-                        scalars: &[Scalar::U32(n)],
-                    },
-                    grid: [n.div_ceil(64), 1, 1],
-                },
-            ])
-            .unwrap();
-        let second_out = dev.create_buffer(storage_rw(n as u64 * 4)).unwrap();
-        let second_submission = dev
-            .submit(
-                relu_pipeline,
-                Bindings {
-                    buffers: &[a.index(), second_out.index()],
+        let n_scalar = [Scalar::U32(n)];
+        let start = |pipeline, slots: &[u32]| {
+            let op = Op::Dispatch(DispatchOp {
+                pipeline,
+                bindings: Bindings {
+                    buffers: slots,
                     textures: &[],
                     images: &[],
-                    scalars: &[Scalar::U32(n)],
+                    scalars: &n_scalar,
                 },
-                [n.div_ceil(64), 1, 1],
-            )
-            .unwrap();
-        assert!(dev.write_buffer(a, 0, &[0; 4]).is_err());
+                grid: [n.div_ceil(64), 1, 1],
+            });
+            dev.submit(Queue::Main, &[op], &[]).unwrap()
+        };
+        start(add_pipeline, &[a.index(), b.index(), sum.index()]);
+        let first = start(relu_pipeline, &[sum.index(), out.index()]);
+        let second_out = dev.create_buffer(storage_rw(n as u64 * 4)).unwrap();
+        let second = start(relu_pipeline, &[a.index(), second_out.index()]);
         let unrelated = dev.create_buffer(storage_rw(16)).unwrap();
         dev.write_buffer(unrelated, 0, &[1, 2, 3, 4]).unwrap();
         assert_eq!(dev.read_buffer(unrelated, 0, 4).unwrap(), vec![1, 2, 3, 4]);
-        dev.destroy_buffer(unrelated);
         let retired_sum_index = sum.index();
         dev.destroy_buffer(sum);
         dev.destroy_pipeline(add_pipeline);
         assert!(dev.read_buffer(sum, 0, 4).is_err());
-        let allocated_while_pending = dev.create_buffer(storage_rw(n as u64 * 4)).unwrap();
-        assert_ne!(allocated_while_pending.index(), retired_sum_index);
-        let zero_wait = submission.wait(Duration::ZERO);
+        let zero_wait = dev.wait(first, Duration::ZERO);
         assert!(zero_wait.is_ok() || matches!(zero_wait, Err(GpuError::Timeout)));
-        submission.wait(Duration::from_secs(5)).unwrap();
-        assert_eq!(submission.poll().unwrap(), SubmissionStatus::Complete);
-        let allocated_after_first = dev.create_buffer(storage_rw(n as u64 * 4)).unwrap();
-        assert_ne!(allocated_after_first.index(), retired_sum_index);
-        second_submission.wait(Duration::from_secs(5)).unwrap();
-        assert_eq!(
-            second_submission.poll().unwrap(),
-            SubmissionStatus::Complete
-        );
-        let allocated_after_completion = dev.create_buffer(storage_rw(n as u64 * 4)).unwrap();
-        assert_eq!(allocated_after_completion.index(), retired_sum_index);
+        dev.wait(second, Duration::from_secs(5)).unwrap();
+        // earlier on the same queue
+        assert!(dev.is_done(first).unwrap());
+        let reused = dev.create_buffer(storage_rw(n as u64 * 4)).unwrap();
+        assert_eq!(reused.index(), retired_sum_index);
         dev.write_buffer(a, 0, &[0; 4]).unwrap();
 
         let bytes = dev.read_buffer(out, 0, n as u64 * 4).unwrap();
@@ -6240,9 +6126,8 @@ mod tests {
         dev.destroy_shader(add_shader);
         dev.destroy_pipeline(relu_pipeline);
         dev.destroy_shader(relu_shader);
-        dev.destroy_buffer(allocated_while_pending);
-        dev.destroy_buffer(allocated_after_first);
-        dev.destroy_buffer(allocated_after_completion);
+        dev.destroy_buffer(unrelated);
+        dev.destroy_buffer(reused);
         dev.destroy_buffer(second_out);
     }
 
@@ -6258,7 +6143,7 @@ mod tests {
         Some((dev.ok()?, guard))
     }
 
-    /// Dispatches on the async lane, copies after its ticket on the main lane, and checks the
+    /// Dispatches on the compute queue, copies after its point on the main queue, and checks the
     /// copied words.
     fn async_fill_then_copy(dev: &dyn GpuDevice) {
         use zengpu_hal::BufferCopyOp;
@@ -6298,7 +6183,7 @@ mod tests {
             .unwrap();
 
         let (bound, scalars) = ([out.index()], [Scalar::U32(7), Scalar::U32(n)]);
-        let fill = ComputeOp::Dispatch(DispatchOp {
+        let fill = Op::Dispatch(DispatchOp {
             pipeline,
             bindings: Bindings {
                 buffers: &bound,
@@ -6308,19 +6193,12 @@ mod tests {
             },
             grid: [1, 1, 1],
         });
-        let (fill_submission, ticket) = dev.submit_compute_async(&[fill], &[]).unwrap();
-        let copy = ComputeOp::CopyBuffer(BufferCopyOp {
-            src: out,
-            src_offset: 0,
-            dst,
-            dst_offset: 0,
-            len: bytes,
-        });
-        let copy_submission = dev.submit_compute_ops_after(&[copy], &[ticket]).unwrap();
-        copy_submission.wait(Duration::from_secs(5)).unwrap();
-        dev.wait_ticket(ticket, Duration::from_secs(5)).unwrap();
-        assert_eq!(dev.poll_ticket(ticket).unwrap(), SubmissionStatus::Complete);
-        fill_submission.wait(Duration::from_secs(5)).unwrap();
+        let filled = dev.submit(Queue::Compute, &[fill], &[]).unwrap();
+        let copy = Op::Copy(BufferCopyOp::new(out, dst, bytes));
+        let copied = dev.submit(Queue::Main, &[copy], &[filled]).unwrap();
+        dev.wait(copied, Duration::from_secs(5)).unwrap();
+        // the copy waited for it on the GPU
+        assert!(dev.is_done(filled).unwrap());
 
         let read = dev.read_buffer(dst, 0, bytes).unwrap();
         let words: Vec<u32> = read
@@ -6339,27 +6217,24 @@ mod tests {
     }
 
     #[test]
-    fn async_compute_ticket_orders_copy_on_dedicated_queue() {
+    fn a_copy_waits_for_a_point_of_the_compute_queue() {
         let Some((dev, _guard)) = try_async_device(false) else {
             return;
         };
-        let async_lane = dev.inner.async_lane.as_ref().expect("timeline semaphores");
-        eprintln!(
-            "async lane family {} (main {}), dedicated {}",
-            async_lane.family, dev.inner.queue_family, async_lane.dedicated
-        );
         async_fill_then_copy(&dev);
     }
 
     #[test]
-    fn async_compute_falls_back_to_shared_queue() {
+    fn compute_queue_falls_back_to_main() {
         let Some((dev, _guard)) = try_async_device(true) else {
             return;
         };
-        let async_lane = dev.inner.async_lane.as_ref().expect("timeline semaphores");
-        assert!(!async_lane.dedicated);
-        assert_eq!(async_lane.family, dev.inner.queue_family);
+        assert!(dev.inner.async_lane.is_none());
         async_fill_then_copy(&dev);
+        let point = dev.submit(Queue::Compute, &[], &[]).unwrap();
+        assert_eq!(point.queue(), Queue::Main);
+        // covers work given to the queue before it
+        dev.wait(point, Duration::from_secs(5)).unwrap();
     }
 
     #[test]

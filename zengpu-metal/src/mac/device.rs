@@ -22,14 +22,14 @@ use objc::rc::autoreleasepool;
 use objc::runtime::{BOOL, NO, Object};
 use objc::{msg_send, sel, sel_impl};
 use zengpu_hal::{
-    BackendPreference, Bindings, BufferCopyOp, BufferDesc, BufferHandle, BufferUsage, ComputeCaps,
-    ComputeOp, ComputePipelineDesc, DType, DeviceLimits, DispatchOp, Features, Format, FormatCaps,
-    GpuDevice, GpuError, GpuSubmission, HalCapabilities, Handle, IndirectDispatchOp, MathMode,
-    MemoryBudget, MmaShape, PipelineHandle, QueryPoolHandle, ReadbackStats, Reduction, Result,
+    BackendPreference, BufferCopyOp, BufferDesc, BufferHandle, BufferUsage, ComputeCaps,
+    ComputePipelineDesc, DType, DeviceLimits, DispatchOp, Features, Format, FormatCaps, GpuDevice,
+    GpuError, GpuSubmission, HalCapabilities, Handle, IndirectDispatchOp, MathMode, MemoryBudget,
+    MmaShape, Op, PipelineHandle, Point, QueryPoolHandle, Queue, ReadbackStats, Reduction, Result,
     SamplerDesc, SamplerHandle, Scalar, ShaderDesc, ShaderHandle, ShaderSource, SlotMap,
     Submission, SubmissionStatus, TargetHandle, TexDim, TextureDesc, TextureHandle, TextureRead,
-    TextureReadback, TextureRegion, TextureUsage, TextureWrite, TransferCaps, UsageError,
-    VideoCodec, VideoDecodeCaps, VideoDecoderHandle, VideoInfo, VideoPlanes, marker,
+    TextureReadback, TextureRegion, TextureUsage, TextureWrite, Timeline, Timelines, TransferCaps,
+    UsageError, VideoCodec, VideoDecodeCaps, VideoDecoderHandle, VideoInfo, VideoPlanes, marker,
 };
 
 use super::convert;
@@ -162,6 +162,8 @@ pub(crate) struct Inner {
     pub(crate) retired: Mutex<Vec<RetiredTexture>>,
     /// Async submissions and their buffer slots. The host must not touch those buffers until done.
     pub(crate) in_flight: Mutex<Vec<(CommandBuffer, Vec<u32>)>>,
+    /// Submitted compute work, all on one queue.
+    points: Arc<Timeline<CommandBuffer>>,
     /// The kernel count driven draws clamp their arguments with, built on first use.
     pub(crate) count_clamp: OnceLock<Option<ComputePipelineState>>,
     pub(crate) query_pools: Mutex<SlotMap<marker::QueryPool, MetalQueryPool>>,
@@ -205,6 +207,9 @@ impl Completions {
 // SAFETY: Metal objects are thread-safe. Rust-side tables sit behind a Mutex.
 unsafe impl Send for Inner {}
 unsafe impl Sync for Inner {}
+
+/// Open devices, so one can wait for a point of another.
+static TIMELINES: Timelines<CommandBuffer> = Timelines::new();
 
 fn is_done(cmd: &CommandBufferRef) -> bool {
     matches!(
@@ -342,6 +347,20 @@ impl Inner {
         Err(GpuError::Backend(format!(
             "metal: command buffer failed (MTLCommandBufferError {code})"
         )))
+    }
+
+    /// Settles finished work up to `point`. Whether that was all of it. Buffers that share nothing
+    /// may finish out of order, so each one counts.
+    fn settle(&self, point: Point) -> Result<bool> {
+        let open = self.points.up_to(point)?;
+        let finished = open.iter().take_while(|cmd| is_done(cmd)).count();
+        let running = open.len() - finished;
+        let last = point.value() - running as u64;
+        let settled = self.points.settle(self.points.at(Queue::Main, last));
+        for cmd in &settled {
+            self.check(cmd)?;
+        }
+        Ok(running == 0)
     }
 
     pub(crate) fn wait_idle(&self) -> Result<()> {
@@ -531,6 +550,7 @@ impl MetalDevice {
                 committed: AtomicU64::new(0),
                 retired: Mutex::new(Vec::new()),
                 in_flight: Mutex::new(Vec::new()),
+                points: TIMELINES.open(),
                 count_clamp: OnceLock::new(),
                 query_pools: Mutex::new(SlotMap::default()),
                 tick_ns: OnceLock::new(),
@@ -1083,16 +1103,17 @@ impl MetalDevice {
     /// any is encoded.
     ///
     /// Dispatches share a serial encoder, so later ops see earlier writes without a barrier.
-    fn commit_ops(&self, ops: &[ComputeOp<'_>]) -> Result<CommandBuffer> {
+    fn commit_ops(&self, ops: &[Op<'_>]) -> Result<CommandBuffer> {
         let resolved = ops
             .iter()
             .map(|op| match op {
-                ComputeOp::Dispatch(d) => self.resolve_dispatch(d).map(Resolved::Dispatch),
-                ComputeOp::CopyBuffer(c) => self.resolve_copy(c).map(Resolved::Copy),
-                ComputeOp::DispatchIndirect(d) => self.resolve_indirect(d).map(Resolved::Dispatch),
-                ComputeOp::Timestamp { pool, index } => self
+                Op::Dispatch(d) => self.resolve_dispatch(d).map(Resolved::Dispatch),
+                Op::Copy(c) => self.resolve_copy(c).map(Resolved::Copy),
+                Op::DispatchIndirect(d) => self.resolve_indirect(d).map(Resolved::Dispatch),
+                Op::Timestamp { pool, index } => self
                     .resolve_timestamp(*pool, *index)
                     .map(Resolved::Timestamp),
+                _ => Err(GpuError::Unsupported("metal: unknown compute op".into())),
             })
             .collect::<Result<Vec<_>>>()?;
         let cmd = self.inner.command_buffer();
@@ -1462,11 +1483,6 @@ impl GpuDevice for MetalDevice {
             copy_nonoverlapping(ptr, dst.as_mut_ptr(), dst.len());
         }
         Ok(())
-    }
-
-    fn copy_buffer(&self, copy: BufferCopyOp) -> Result<()> {
-        let cmd = self.commit_ops(&[ComputeOp::CopyBuffer(copy)])?;
-        self.inner.wait_for(&cmd)
     }
 
     fn copy_texture_to_buffer(&self, texture: TextureHandle, buffer: BufferHandle) -> Result<()> {
@@ -2004,48 +2020,50 @@ impl GpuDevice for MetalDevice {
         }
     }
 
-    fn dispatch(
-        &self,
-        pipeline: PipelineHandle,
-        bindings: Bindings<'_>,
-        grid: [u32; 3],
-    ) -> Result<()> {
-        self.dispatch_batch(&[DispatchOp {
-            pipeline,
-            bindings,
-            grid,
-        }])
-    }
-
-    /// One command buffer for the whole batch, waited on once.
-    fn dispatch_batch(&self, ops: &[DispatchOp<'_>]) -> Result<()> {
-        let ops: Vec<ComputeOp<'_>> = ops.iter().copied().map(ComputeOp::Dispatch).collect();
-        let cmd = self.commit_ops(&ops)?;
-        self.inner.wait_for(&cmd)
-    }
-
-    fn submit_batch(&self, ops: &[DispatchOp<'_>]) -> Result<Submission> {
-        let ops: Vec<ComputeOp<'_>> = ops.iter().copied().map(ComputeOp::Dispatch).collect();
-        self.submit_compute_ops(&ops)
-    }
-
-    fn submit_compute_ops(&self, ops: &[ComputeOp<'_>]) -> Result<Submission> {
+    /// One queue runs everything in order, whichever was asked for.
+    fn submit(&self, _queue: Queue, ops: &[Op<'_>], waits: &[Point]) -> Result<Point> {
+        let points = &self.inner.points;
+        self.inner.settle(points.last(Queue::Main))?;
+        for &point in waits
+            .iter()
+            .filter(|&&p| p != Point::DONE && !points.owns(p))
+        {
+            if let Some(other) = TIMELINES.of(point)? {
+                for cmd in other.up_to(point)? {
+                    cmd.wait_until_completed();
+                }
+            }
+        }
         let cmd = self.commit_ops(ops)?;
         let slots = ops
             .iter()
             .flat_map(|op| match op {
-                ComputeOp::Dispatch(d) => d.bindings.buffers.to_vec(),
-                ComputeOp::DispatchIndirect(d) => {
+                Op::Dispatch(d) => d.bindings.buffers.to_vec(),
+                Op::DispatchIndirect(d) => {
                     let mut slots = d.bindings.buffers.to_vec();
                     slots.push(d.args.index());
                     slots
                 }
-                ComputeOp::CopyBuffer(c) => vec![c.src.index(), c.dst.index()],
-                ComputeOp::Timestamp { .. } => Vec::new(),
+                Op::Copy(c) => vec![c.src.index(), c.dst.index()],
+                _ => Vec::new(),
             })
             .collect();
-        lock(&self.inner.in_flight)?.push((cmd.clone(), slots));
-        Ok(MetalSubmission::boxed(&self.inner, vec![cmd]))
+        self.inner.track(&cmd, slots)?;
+        Ok(points.push(Queue::Main, cmd))
+    }
+
+    fn is_done(&self, point: Point) -> Result<bool> {
+        self.inner.settle(point)
+    }
+
+    fn wait(&self, point: Point, timeout: Duration) -> Result<()> {
+        let work = MetalSubmission {
+            inner: Arc::clone(&self.inner),
+            cmds: self.inner.points.up_to(point)?,
+        };
+        let waited = work.wait(timeout);
+        self.inner.settle(point)?;
+        waited
     }
 }
 

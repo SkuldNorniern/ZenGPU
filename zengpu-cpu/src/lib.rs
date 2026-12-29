@@ -16,9 +16,9 @@ use std::sync::Mutex;
 use zengpu_hal::{
     AdapterInfo, AdapterRequest, BackendPreference, Bindings, BufferCopyOp, BufferDesc,
     BufferHandle, BufferUsage, ComputePipelineDesc, DeviceRequest, DeviceType, GpuAdapter,
-    GpuDevice, GpuError, GpuInstance, HalCapabilities, PipelineHandle, Result, SamplerDesc,
-    SamplerHandle, Scalar, ShaderDesc, ShaderHandle, ShaderSource, SlotMap, TextureDesc,
-    TextureHandle, UsageError, marker,
+    GpuDevice, GpuError, GpuInstance, HalCapabilities, Op, PipelineHandle, Point, Queue, Result,
+    SamplerDesc, SamplerHandle, Scalar, ShaderDesc, ShaderHandle, ShaderSource, SlotMap,
+    TextureDesc, TextureHandle, UsageError, marker,
 };
 
 /// Args for a CPU kernel run by [`CpuDevice::dispatch`]. `buffers[i]` is the data for slot
@@ -288,6 +288,19 @@ impl GpuDevice for CpuDevice {
 
     fn destroy_pipeline(&self, pipeline: PipelineHandle) {
         self.pipelines.lock().unwrap().remove(pipeline);
+    }
+
+    /// Runs `ops` before returning, so the point is already reached.
+    fn submit(&self, _queue: Queue, ops: &[Op<'_>], _waits: &[Point]) -> Result<Point> {
+        for op in ops {
+            match op {
+                Op::Copy(copy) => self.copy_buffer(*copy)?,
+                Op::Dispatch(op) => self.dispatch(op.pipeline, op.bindings, op.grid)?,
+                Op::Timestamp { .. } => {}
+                _ => return Err(GpuError::Unsupported("cpu: indirect dispatch".into())),
+            }
+        }
+        Ok(Point::DONE)
     }
 
     fn dispatch(

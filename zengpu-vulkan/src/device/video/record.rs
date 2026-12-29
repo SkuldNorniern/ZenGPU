@@ -221,10 +221,6 @@ impl VulkanDevice {
         let (source, layer) = session.output(slot);
         let range = source.layers(layer, 1);
         let (users, access) = barrier::image_users(self.inner.graphics);
-        let after = After {
-            tickets: &[],
-            link: Some(link),
-        };
         let (from, to) = (
             vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
@@ -233,7 +229,7 @@ impl VulkanDevice {
             vk::AccessFlags::TRANSFER_READ,
             vk::AccessFlags::TRANSFER_WRITE,
         );
-        let (submission, ..) = self.submit_on(Lane::Main, &[], None, after, |dev, cmd| {
+        let (submission, _) = self.submit_tracked(&[], None, Some(link), |dev, cmd| {
             let undefined = vk::ImageLayout::UNDEFINED;
             let mut before = vec![barrier::image(
                 source.image,

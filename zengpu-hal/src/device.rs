@@ -7,7 +7,7 @@ use core::time::Duration;
 
 use crate::caps::ComputeCaps;
 use crate::codec::{ImageCodec, ImageCodecCaps, ImageDecodeRequest, ImageEncodeRequest};
-use crate::command::{Bindings, BufferCopyOp, ComputeOp, DispatchOp, PeerCopyOp};
+use crate::command::{Bindings, BufferCopyOp, DispatchOp, Op, PeerCopyOp};
 use crate::desc::{
     BufferDesc, ComputePipelineDesc, ComputePipelineHints, PipelineStats, SamplerDesc, ShaderDesc,
     TextureDesc, TextureRead, TextureRegion, TextureWrite,
@@ -17,10 +17,10 @@ use crate::handle::{
     BufferHandle, PipelineHandle, QueryPoolHandle, SamplerHandle, ShaderHandle, TextureHandle,
     VideoDecoderHandle,
 };
+use crate::point::{Point, Queue};
 use crate::request::{DeviceLimits, FormatCaps, HalCapabilities, MemoryBudget, ReadbackStats};
 use crate::submission::{
-    CompletedReadback, CompletedSubmission, Fence, GpuFence, QueueTicket, ReadSubmission,
-    Submission, SubmissionStatus, TextureReadback,
+    CompletedReadback, CompletedSubmission, ReadSubmission, Submission, TextureReadback,
 };
 use crate::types::{BackendPreference, BufferUsage, Features, Format, TextureUsage};
 use crate::video::{VideoCodec, VideoDecodeCaps, VideoInfo, VideoPlanes};
@@ -277,8 +277,9 @@ pub trait GpuDevice: Send + Sync {
     /// Runs one copy and waits for it. Bytes are visible to later ops on return. `copy.src` needs
     /// `TRANSFER_SRC` and `copy.dst` needs `TRANSFER_DST`. Same-buffer copies are rejected.
     /// A zero length is a no-op after validation.
-    fn copy_buffer(&self, _copy: BufferCopyOp) -> Result<()> {
-        Err(GpuError::Unsupported("buffer copy".into()))
+    fn copy_buffer(&self, copy: BufferCopyOp) -> Result<()> {
+        let done = self.submit(Queue::Main, &[Op::Copy(copy)], &[])?;
+        self.wait(done, Duration::MAX)
     }
 
     /// Copies mip 0, layer 0 of a texture into `buffer` at byte 0, synchronously. `buffer` needs
@@ -299,27 +300,19 @@ pub trait GpuDevice: Send + Sync {
         false
     }
 
-    /// The default returns an error, since multi-device copies are not supported.
+    /// Pulls `copy.len` bytes from `copy.src` on `src_device`, a device of the same backend, into
+    /// `copy.dst` here, after every point in `waits`. The copy runs after queued work that writes
+    /// `src` and before later work that writes it, on either device. Later work here that touches
+    /// `dst` follows the copy.
+    ///
+    /// The default returns `GpuError::Unsupported`.
     fn copy_from_peer(
         &self,
-        _dst: BufferHandle,
+        _copy: PeerCopyOp,
         _src_device: &dyn GpuDevice,
-        _src: BufferHandle,
-        _bytes: u64,
-    ) -> Result<()> {
+        _waits: &[Point],
+    ) -> Result<Point> {
         Err(GpuError::Unsupported("peer device copy".into()))
-    }
-
-    /// Marks the end of the compute work queued so far. Transfers queued with `submit_write_buffer`
-    /// or `submit_read_buffer` are not covered. The default returns `GpuError::Unsupported`.
-    fn signal_fence(&self) -> Result<Fence> {
-        Err(GpuError::Unsupported("device fence".into()))
-    }
-
-    /// Makes compute work queued after this call wait on the GPU for `fence`, which may come from
-    /// another device of the same backend. The default returns `GpuError::Unsupported`.
-    fn wait_fence(&self, _fence: &dyn GpuFence) -> Result<()> {
-        Err(GpuError::Unsupported("device fence".into()))
     }
 
     /// A stale handle is a no-op.
@@ -392,7 +385,7 @@ pub trait GpuDevice: Send + Sync {
 
     /// Reads every region of `reads` in one submission, without a buffer or a wait per region.
     /// Returns before the GPU is done. Queued texture writes and work submitted earlier are seen;
-    /// for `submit_compute_async` work, wait for its ticket first. Regions may overlap. Each
+    /// wait for the point of `Queue::Compute` or `Queue::Copy` work first. Regions may overlap. Each
     /// texture needs `TRANSFER_SRC`.
     ///
     /// Fails without submitting on an empty list, a bad region, a missing usage flag or a
@@ -614,154 +607,55 @@ pub trait GpuDevice: Send + Sync {
         None
     }
 
-    /// Dispatches a compute kernel and blocks until the GPU work completes. `submit` is the
-    /// pollable, bounded version.
+    /// Runs one kernel and waits for it. For more than one, `submit` them together.
     ///
     /// `bindings.buffers` are bindless SSBO slots, read with `nonuniformEXT`. `bindings.scalars`
     /// become push constants, packed after the buffer indices. `grid` is the number of workgroups
     /// per axis.
     fn dispatch(
         &self,
-        _pipeline: PipelineHandle,
-        _bindings: Bindings<'_>,
-        _grid: [u32; 3],
-    ) -> Result<()> {
-        Err(GpuError::UnsupportedFeatures(Features::COMPUTE))
-    }
-
-    /// Dispatches a batch of ops as one submission that blocks once, instead of one per op. Chained
-    /// kernels (e.g. `relu(add(a, b))`) should use this instead of a `dispatch` loop.
-    ///
-    /// The default calls `dispatch` per op, so unimplemented backends stay correct.
-    fn dispatch_batch(&self, ops: &[DispatchOp<'_>]) -> Result<()> {
-        for op in ops {
-            self.dispatch(op.pipeline, op.bindings, op.grid)?;
-        }
-        Ok(())
-    }
-
-    /// Starts a dispatch and returns its submission.
-    ///
-    /// The default dispatches synchronously and returns a completed handle.
-    fn submit(
-        &self,
         pipeline: PipelineHandle,
         bindings: Bindings<'_>,
         grid: [u32; 3],
-    ) -> Result<Submission> {
-        self.submit_batch(&[DispatchOp {
+    ) -> Result<()> {
+        let op = Op::Dispatch(DispatchOp {
             pipeline,
             bindings,
             grid,
-        }])
+        });
+        let done = self.submit(Queue::Main, &[op], &[])?;
+        self.wait(done, Duration::MAX)
     }
 
-    /// Starts a batch of dispatches as one submission and returns it. Keep the handle and all
-    /// referenced resources until it completes.
+    /// Starts `ops` on `queue` as one unit, after every point in `waits`, and returns the point
+    /// where they are done. Each op sees the writes of the ops before it. Never waits on the host.
     ///
-    /// The default has no async submission and runs synchronously.
-    fn submit_batch(&self, ops: &[DispatchOp<'_>]) -> Result<Submission> {
-        self.dispatch_batch(ops)?;
-        Ok(Box::new(CompletedSubmission))
-    }
-
-    /// Runs a mixed batch of ordered copies and dispatches as one unit, so later ops see
-    /// earlier writes.
+    /// Work on one queue runs in order. Work on two queues that touches the same resource needs
+    /// the first one's point in the second one's `waits`. A point of another device works where
+    /// the backend can share it, and fails elsewhere. Metal waits for such a point on the host.
     ///
-    /// There is no native mixing, so the default runs synchronously.
-    fn submit_compute_ops(&self, ops: &[ComputeOp<'_>]) -> Result<Submission> {
-        for op in ops {
-            match op {
-                ComputeOp::CopyBuffer(copy) => self.copy_buffer(*copy)?,
-                ComputeOp::Dispatch(dispatch) => {
-                    self.dispatch(dispatch.pipeline, dispatch.bindings, dispatch.grid)?
-                }
-                ComputeOp::DispatchIndirect(_) => {
-                    return Err(crate::GpuError::Unsupported(
-                        "indirect dispatch on this backend".into(),
-                    ));
-                }
-                ComputeOp::Timestamp { .. } => {}
-            }
-        }
-        Ok(Box::new(CompletedSubmission))
-    }
-
-    /// Runs `ops` on the async compute queue once each `waits` ticket completes. Returns the
-    /// submission and a ticket for its completion point, which later calls can wait on.
+    /// Without ops, the point marks all work given to `queue` so far, and `waits` hold back what
+    /// comes after. Transfers like `submit_write_buffer` run beside the queues: the buffers they
+    /// share with ops order them, and a point does not cover them.
     ///
-    /// The default runs synchronously, so the ticket is already complete.
-    fn submit_compute_async(
-        &self,
-        ops: &[ComputeOp<'_>],
-        waits: &[QueueTicket],
-    ) -> Result<(Submission, QueueTicket)> {
-        let submission = self.submit_compute_ops_after(ops, waits)?;
-        Ok((submission, QueueTicket::COMPLETE))
+    /// Resources may be destroyed at once: the backend keeps them until the work is done. After
+    /// an error, some of the ops may still run.
+    fn submit(&self, _queue: Queue, _ops: &[Op<'_>], _waits: &[Point]) -> Result<Point> {
+        Err(GpuError::UnsupportedFeatures(Features::COMPUTE))
     }
 
-    /// Like `submit_compute_ops`, but starts after each `waits` ticket completes.
-    ///
-    /// The default blocks on the host for each ticket first.
-    fn submit_compute_ops_after(
-        &self,
-        ops: &[ComputeOp<'_>],
-        waits: &[QueueTicket],
-    ) -> Result<Submission> {
-        for &ticket in waits {
-            self.wait_ticket(ticket, Duration::MAX)?;
-        }
-        self.submit_compute_ops(ops)
+    /// Whether the GPU has reached `point`, one of this device's own. Never waits.
+    fn is_done(&self, _point: Point) -> Result<bool> {
+        Ok(true)
     }
 
-    /// Records completion of compute work queued on the main queue so far. Use `poll_ticket`
-    /// for a nonblocking check, `wait_ticket` for a host wait, or pass to `submit_compute_async`
-    /// for a GPU wait. Independent async compute and copy lanes are not covered.
-    /// The default has no async main queue and returns `QueueTicket::COMPLETE`.
-    fn signal_ticket(&self) -> Result<QueueTicket> {
-        Ok(QueueTicket::COMPLETE)
-    }
-
-    /// Checks a ticket without blocking. The default reports complete.
-    fn poll_ticket(&self, _ticket: QueueTicket) -> Result<SubmissionStatus> {
-        Ok(SubmissionStatus::Complete)
-    }
-
-    /// Blocks until the ticket completes, or returns `GpuError::Timeout` when `timeout` expires.
-    fn wait_ticket(&self, _ticket: QueueTicket, _timeout: Duration) -> Result<()> {
+    /// Blocks until the GPU reaches `point`. Fails with `GpuError::Timeout` once `timeout` is
+    /// over; the work goes on and can be waited for again.
+    fn wait(&self, _point: Point, _timeout: Duration) -> Result<()> {
         Ok(())
     }
 
-    /// Copies buffers on a copy queue that runs beside compute, after each `waits` ticket of this
-    /// device completes on the GPU. Returns the submission and a ticket for its completion,
-    /// which compute (`submit_compute_ops_after`, `submit_compute_async`) can wait on without the
-    /// host. Buffers the copy touches are ordered against queued compute by their accesses.
-    ///
-    /// The default returns `GpuError::Unsupported`.
-    fn submit_copy_async(
-        &self,
-        _copies: &[BufferCopyOp],
-        _waits: &[QueueTicket],
-    ) -> Result<(Submission, QueueTicket)> {
-        Err(GpuError::Unsupported("async copy queue".into()))
-    }
-
-    /// Pulls `copy.len` bytes from `copy.src` on `src_device` into `copy.dst` on the copy queue,
-    /// without a host wait. The copy runs after queued work that writes `src` and before later work that writes
-    /// it, on either device. Later compute here that touches `dst` follows the copy; `waits` are
-    /// tickets of this device. The ticket is valid on this device only.
-    ///
-    /// The default returns `GpuError::Unsupported`.
-    fn submit_copy_from_peer(
-        &self,
-        _copy: PeerCopyOp,
-        _src_device: &dyn GpuDevice,
-        _waits: &[QueueTicket],
-    ) -> Result<(Submission, QueueTicket)> {
-        Err(GpuError::Unsupported("async peer copy".into()))
-    }
-
-    /// A pool of `count` device timestamps for `ComputeOp::Timestamp`. Ticks are in units of
+    /// A pool of `count` device timestamps for `Op::Timestamp`. Ticks are in units of
     /// `limits().timestamp_period_ns` nanoseconds; only differences between timestamps of one
     /// pool carry meaning.
     ///
@@ -775,7 +669,7 @@ pub trait GpuDevice: Send + Sync {
 
     /// A timestamp pool that is read only after work writing every index has completed, which
     /// lets a backend skip the setup of `create_timestamp_pool`. Fails as it does. Used by
-    /// `submit_batch_timed`.
+    /// `submit_timed`.
     fn create_batch_timestamps(&self, count: u32) -> Result<QueryPoolHandle> {
         self.create_timestamp_pool(count)
     }

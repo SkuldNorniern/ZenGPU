@@ -230,6 +230,19 @@ pub struct PeerCopyOp {
     pub len: u64,
 }
 
+impl PeerCopyOp {
+    /// `len` bytes from the start of `src` to the start of `dst`.
+    pub fn new(src: BufferHandle, dst: BufferHandle, len: u64) -> Self {
+        Self {
+            dst,
+            dst_offset: 0,
+            src,
+            src_offset: 0,
+            len,
+        }
+    }
+}
+
 /// A dispatch whose group counts the GPU wrote: three `u32` (x, y, z) at `offset` in `args`,
 /// a buffer with `INDIRECT` usage. `offset` is a multiple of 4.
 #[derive(Debug, Clone, Copy)]
@@ -240,9 +253,11 @@ pub struct IndirectDispatchOp<'a> {
     pub offset: u64,
 }
 
+/// One step of a `GpuDevice::submit`.
 #[derive(Debug, Clone, Copy)]
-pub enum ComputeOp<'a> {
-    CopyBuffer(BufferCopyOp),
+#[non_exhaustive]
+pub enum Op<'a> {
+    Copy(BufferCopyOp),
     Dispatch(DispatchOp<'a>),
     /// Group counts from an earlier op in the same batch are seen.
     DispatchIndirect(IndirectDispatchOp<'a>),
@@ -252,4 +267,22 @@ pub enum ComputeOp<'a> {
         pool: QueryPoolHandle,
         index: u32,
     },
+}
+
+impl<'a> From<DispatchOp<'a>> for Op<'a> {
+    fn from(op: DispatchOp<'a>) -> Self {
+        Self::Dispatch(op)
+    }
+}
+
+impl<'a> From<IndirectDispatchOp<'a>> for Op<'a> {
+    fn from(op: IndirectDispatchOp<'a>) -> Self {
+        Self::DispatchIndirect(op)
+    }
+}
+
+impl From<BufferCopyOp> for Op<'_> {
+    fn from(op: BufferCopyOp) -> Self {
+        Self::Copy(op)
+    }
 }

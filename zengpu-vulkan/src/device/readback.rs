@@ -367,7 +367,7 @@ impl VulkanDevice {
 
         let graphics = self.inner.graphics;
         self.read_pool.submits.fetch_add(1, Ordering::Relaxed);
-        let submitted = self.one_shot_submit_tracked_inner(&[], None, |dev, cmd| {
+        let submitted = self.submit_tracked(&[], None, None, |dev, cmd| {
             let wide = vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE;
             let before: Vec<_> = sources
                 .iter()
@@ -453,7 +453,7 @@ mod tests {
 
     use zengpu_hal::{
         AdapterRequest, Bindings, BufferDesc, BufferUsage, ComputePipelineDesc, DeviceRequest,
-        DispatchOp, Format, GpuDevice, GpuInstance, TexDim, TextureDesc, TextureHandle,
+        DispatchOp, Format, GpuDevice, GpuInstance, Op, TexDim, TextureDesc, TextureHandle,
         TextureUsage, TextureWrite, TimingDetail,
     };
     use zengpu_shader::{ZslShader, zsl};
@@ -725,17 +725,15 @@ mod tests {
             })
             .unwrap();
         let images = [src.index(), dst.index()];
-        let op = DispatchOp {
+        let op = Op::Dispatch(DispatchOp {
             pipeline,
             bindings: Bindings {
                 images: &images,
                 ..Default::default()
             },
             grid: [2, 2, 1],
-        };
-        let batch = dev
-            .submit_batch_timed(&[op, op], TimingDetail::PerDispatch)
-            .unwrap();
+        });
+        let batch = dev.submit_timed(&[op, op], TimingDetail::PerOp).unwrap();
         // not waited on: the read has to order itself after the dispatch
         let read = dev
             .read_textures(&[TextureRead::new(dst, TextureRegion::rect(0, 0, 16, 16))])
@@ -750,16 +748,16 @@ mod tests {
         let times = batch.times().unwrap();
         assert_eq!(times.is_some(), dev.limits().timestamp_supported);
         if let Some(times) = times {
-            assert_eq!(times.dispatch_ns.len(), 2);
-            let sum: u64 = times.dispatch_ns.iter().sum();
+            assert_eq!(times.op_ns.len(), 2);
+            let sum: u64 = times.op_ns.iter().sum();
             assert!(sum.abs_diff(times.total_ns) <= 2, "{times:?}");
         }
-        let whole = dev.submit_batch_timed(&[op], TimingDetail::Batch).unwrap();
+        let whole = dev.submit_timed(&[op], TimingDetail::Batch).unwrap();
         whole.wait(Duration::MAX).unwrap();
         if let Some(times) = whole.times().unwrap() {
-            assert!(times.dispatch_ns.is_empty());
+            assert!(times.op_ns.is_empty());
         }
-        let empty = dev.submit_batch_timed(&[], TimingDetail::Batch).unwrap();
+        let empty = dev.submit_timed(&[], TimingDetail::Batch).unwrap();
         assert_eq!(empty.times().unwrap(), None);
         drop((batch, whole, empty));
         dev.destroy_pipeline(pipeline);

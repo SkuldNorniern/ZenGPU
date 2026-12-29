@@ -263,8 +263,8 @@ mod tests {
     fn compute_ops_time_their_work_with_timestamps() {
         use std::time::Duration;
         use zengpu_hal::{
-            Bindings, BufferUsage, ComputeOp, ComputePipelineDesc, DispatchOp, GraphicsDevice,
-            MemoryUsage,
+            Bindings, BufferUsage, ComputePipelineDesc, DispatchOp, GpuDevice, GraphicsDevice,
+            MemoryUsage, Op, Queue,
         };
         use zengpu_shader::{ZslShader, zsl};
 
@@ -316,8 +316,8 @@ mod tests {
         );
         let buffers = [out.index()];
         let ops = [
-            ComputeOp::Timestamp { pool, index: 0 },
-            ComputeOp::Dispatch(DispatchOp {
+            Op::Timestamp { pool, index: 0 },
+            Op::Dispatch(DispatchOp {
                 pipeline,
                 bindings: Bindings {
                     buffers: &buffers,
@@ -325,12 +325,10 @@ mod tests {
                 },
                 grid: [N / 64, 1, 1],
             }),
-            ComputeOp::Timestamp { pool, index: 1 },
+            Op::Timestamp { pool, index: 1 },
         ];
-        dev.submit_compute_ops(&ops)
-            .unwrap()
-            .wait(Duration::from_secs(10))
-            .unwrap();
+        let point = dev.submit(Queue::Main, &ops, &[]).unwrap();
+        dev.wait(point, Duration::from_secs(10)).unwrap();
         let times = dev.read_timestamps(pool).unwrap().expect("both written");
         assert!(times[0] != 0 && times[1] > times[0], "{times:?}");
         let ns = (times[1] - times[0]) as f64 * f64::from(limits.timestamp_period_ns);
@@ -345,8 +343,8 @@ mod tests {
     fn indirect_dispatch_runs_the_counts_the_gpu_wrote() {
         use std::time::Duration;
         use zengpu_hal::{
-            Bindings, BufferCopyOp, BufferUsage, ComputeOp, ComputePipelineDesc, DispatchOp,
-            IndirectDispatchOp, MemoryUsage,
+            Bindings, BufferCopyOp, BufferUsage, ComputePipelineDesc, DispatchOp,
+            IndirectDispatchOp, MemoryUsage, Op, Queue,
         };
         use zengpu_shader::{ZslShader, zsl};
 
@@ -393,8 +391,8 @@ mod tests {
         let args = buffer(BufferUsage::STORAGE | BufferUsage::INDIRECT);
         let counter = buffer(BufferUsage::STORAGE | BufferUsage::TRANSFER_SRC);
         let readback = buffer(BufferUsage::TRANSFER_DST | BufferUsage::READBACK);
-        dev.submit_compute_ops(&[
-            ComputeOp::Dispatch(DispatchOp {
+        let ops = [
+            Op::Dispatch(DispatchOp {
                 pipeline: write,
                 bindings: Bindings {
                     buffers: &[args.index()],
@@ -402,7 +400,7 @@ mod tests {
                 },
                 grid: [1, 1, 1],
             }),
-            ComputeOp::DispatchIndirect(IndirectDispatchOp {
+            Op::DispatchIndirect(IndirectDispatchOp {
                 pipeline: count,
                 bindings: Bindings {
                     buffers: &[counter.index()],
@@ -411,22 +409,21 @@ mod tests {
                 args,
                 offset: 0,
             }),
-            ComputeOp::CopyBuffer(BufferCopyOp {
+            Op::Copy(BufferCopyOp {
                 src: counter,
                 src_offset: 0,
                 dst: readback,
                 dst_offset: 0,
                 len: 4,
             }),
-        ])
-        .unwrap()
-        .wait(Duration::from_secs(5))
-        .unwrap();
+        ];
+        let point = dev.submit(Queue::Main, &ops, &[]).unwrap();
+        dev.wait(point, Duration::from_secs(5)).unwrap();
         let counted = dev.read_buffer(readback, 0, 4).unwrap();
         assert_eq!(u32::from_le_bytes(counted.try_into().unwrap()), 3 * 64);
         let bound = [counter.index()];
         for (from, offset) in [(args, 8), (args, 2), (counter, 0)] {
-            let op = ComputeOp::DispatchIndirect(IndirectDispatchOp {
+            let op = Op::DispatchIndirect(IndirectDispatchOp {
                 pipeline: count,
                 bindings: Bindings {
                     buffers: &bound,
@@ -435,7 +432,7 @@ mod tests {
                 args: from,
                 offset,
             });
-            assert!(dev.submit_compute_ops(&[op]).is_err(), "{offset}");
+            assert!(dev.submit(Queue::Main, &[op], &[]).is_err(), "{offset}");
         }
     }
 
@@ -1247,8 +1244,8 @@ mod tests {
     fn batched_ops_run_in_order() {
         use std::time::Duration;
         use zengpu_hal::{
-            Bindings, BufferCopyOp, BufferUsage, ComputeOp, ComputePipelineDesc, DispatchOp,
-            MemoryUsage, SubmissionStatus,
+            Bindings, BufferCopyOp, BufferUsage, ComputePipelineDesc, DispatchOp, MemoryUsage, Op,
+            Queue,
         };
         use zengpu_shader::{ZslShader, zsl};
 
@@ -1295,9 +1292,11 @@ mod tests {
             bindings,
             grid: [n.div_ceil(64), 1, 1],
         };
-        dev.dispatch_batch(&[dispatch; 100]).unwrap();
-        let mut ops = vec![ComputeOp::Dispatch(dispatch); 50];
-        ops.push(ComputeOp::CopyBuffer(BufferCopyOp {
+        let ops = [Op::Dispatch(dispatch); 100];
+        let point = dev.submit(Queue::Main, &ops, &[]).unwrap();
+        dev.wait(point, Duration::from_secs(10)).unwrap();
+        let mut ops = vec![Op::Dispatch(dispatch); 50];
+        ops.push(Op::Copy(BufferCopyOp {
             src: data,
             src_offset: 0,
             dst: copy,
@@ -1305,12 +1304,12 @@ mod tests {
             len: desc.size,
         }));
         let other = dev.create_buffer(desc).unwrap();
-        let sub = dev.submit_compute_ops(&ops).unwrap();
+        let point = dev.submit(Queue::Main, &ops, &[]).unwrap();
         dev.write_buffer(other, 0, &[1; 4]).unwrap();
         if dev.read_buffer(copy, 0, 4).is_ok() {
-            assert_eq!(sub.poll().unwrap(), SubmissionStatus::Complete);
+            assert!(dev.is_done(point).unwrap());
         }
-        sub.wait(Duration::from_secs(10)).unwrap();
+        dev.wait(point, Duration::from_secs(10)).unwrap();
         let words = |b| {
             dev.read_buffer(b, 0, desc.size)
                 .unwrap()
@@ -2490,7 +2489,7 @@ mod graphics_tests {
     /// Metal twin of zengpu-vulkan's `compute_chains_texture_passes_in_one_submission`.
     #[test]
     fn compute_chains_texture_passes() {
-        use zengpu_hal::{ComputeOp, ComputePipelineDesc, DispatchOp};
+        use zengpu_hal::{ComputePipelineDesc, DispatchOp, GpuDevice, Op, Queue};
 
         const INVERT: ZslShader = zsl!(
             push P { w: u32, h: u32 }
@@ -2563,7 +2562,7 @@ mod graphics_tests {
         let mid_textures = [mid_slot];
         let out_images = [mid.index(), out.index()];
         let ops = [
-            ComputeOp::Dispatch(DispatchOp {
+            Op::Dispatch(DispatchOp {
                 pipeline: invert,
                 bindings: Bindings {
                     buffers: &[],
@@ -2573,7 +2572,7 @@ mod graphics_tests {
                 },
                 grid: [1, 1, 1],
             }),
-            ComputeOp::Dispatch(DispatchOp {
+            Op::Dispatch(DispatchOp {
                 pipeline: combine,
                 bindings: Bindings {
                     buffers: &[],
@@ -2584,7 +2583,7 @@ mod graphics_tests {
                 grid: [1, 1, 1],
             }),
         ];
-        dev.submit_compute_ops(&ops).unwrap();
+        dev.submit(Queue::Main, &ops, &[]).unwrap();
         for (i, (got, src)) in pixels(&dev, out, w, h)
             .iter()
             .zip(texels.as_chunks::<4>().0.iter())

@@ -24,14 +24,13 @@ use std::time::{Duration, Instant};
 use std::{env, fs, io, process, ptr, slice};
 
 use zengpu_hal::{
-    AdapterInfo, AdapterRequest, BackendPreference, Bindings, BufferCopyOp, BufferDesc,
-    BufferHandle, BufferUsage, CompletedReadback, CompletedSubmission, ComputeCaps, ComputeOp,
-    ComputePipelineDesc, DType, DeviceLimits, DeviceRequest, DeviceType, Features, GpuAdapter,
-    GpuDevice, GpuError, GpuInstance, GpuReadback, GpuSubmission, HalCapabilities, InFlight,
-    MemoryBudget, MmaShape, PeerCopyOp, PipelineHandle, QueryPoolHandle, QueueTicket,
-    ReadSubmission, Result, SamplerDesc, SamplerHandle, Scalar, ShaderDesc, ShaderHandle,
-    ShaderSource, SlotMap, Submission, SubmissionStatus, TextureDesc, TextureHandle, UsageError,
-    WaitPolicy, marker,
+    AdapterInfo, AdapterRequest, BackendPreference, BufferDesc, BufferHandle, BufferUsage,
+    CompletedReadback, CompletedSubmission, ComputeCaps, ComputePipelineDesc, DType, DeviceLimits,
+    DeviceRequest, DeviceType, Features, GpuAdapter, GpuDevice, GpuError, GpuInstance, GpuReadback,
+    GpuSubmission, HalCapabilities, InFlight, MemoryBudget, MmaShape, Op, PipelineHandle, Point,
+    QueryPoolHandle, Queue, ReadSubmission, Result, SamplerDesc, SamplerHandle, Scalar, ShaderDesc,
+    ShaderHandle, ShaderSource, SlotMap, Submission, SubmissionStatus, TextureDesc, TextureHandle,
+    Timeline, Timelines, UsageError, WaitPolicy, marker,
 };
 
 use error::cu;
@@ -645,6 +644,7 @@ impl CudaAdapter {
                 lifetime: Mutex::new(CudaLifetimeState::default()),
             }),
             timestamps: Mutex::new(SlotMap::new()),
+            timeline: TIMELINES.open(),
         })
     }
 }
@@ -1474,6 +1474,50 @@ impl CudaShared {
         Ok(())
     }
 
+    /// Whether the GPU has passed `event`.
+    fn reached(&self, event: &OwnedEvent) -> Result<bool> {
+        self.bind()?;
+        // SAFETY: the event is alive while borrowed.
+        match unsafe { sys::cuEventQuery(event.ev) } {
+            sys::CUDA_ERROR_NOT_READY => Ok(false),
+            code => cu(code).map(|()| true),
+        }
+    }
+
+    /// Waits for `event` as the wait policy says. `GpuError::Timeout` once `timeout` is over.
+    fn wait_for(&self, event: &OwnedEvent, timeout: Duration) -> Result<()> {
+        if self.reached(event)? {
+            return Ok(());
+        }
+        if timeout == Duration::ZERO {
+            return Err(GpuError::Timeout);
+        }
+        let start = Instant::now();
+        let deadline = start.checked_add(timeout);
+        // `Block` polls like `Yield` for short work, then naps longer each time, up to a cap
+        // that bounds the late wake. `cuEventSynchronize` spins too on WSL.
+        let mut nap = Duration::from_micros(20);
+        loop {
+            match self.wait {
+                WaitPolicy::Spin => hint::spin_loop(),
+                WaitPolicy::Yield => yield_now(),
+                _ if start.elapsed() < Duration::from_micros(100) => yield_now(),
+                _ => {
+                    let left =
+                        deadline.map_or(nap, |d| d.saturating_duration_since(Instant::now()));
+                    thread::sleep(nap.min(left));
+                    nap = (nap * 2).min(Duration::from_micros(250));
+                }
+            }
+            if self.reached(event)? {
+                return Ok(());
+            }
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                return Err(GpuError::Timeout);
+            }
+        }
+    }
+
     /// Keeps the unified memory at `ptr` in host memory, mapped for the device to read in
     /// place. The context must be current. Without concurrent managed access (WSL) the driver
     /// takes no advice and pages move on use.
@@ -1933,7 +1977,21 @@ pub struct CudaDevice {
     shared: Arc<CudaShared>,
     tables: Arc<CudaTables>,
     timestamps: Mutex<SlotMap<marker::QueryPool, TimestampPool>>,
+    timeline: Arc<Timeline<Work>>,
 }
+
+/// Open submissions before a submit looks for finished ones.
+const OPEN_SUBMITS: usize = 32;
+
+/// One submission on the compute stream.
+#[derive(Clone)]
+struct Work {
+    serial: u64,
+    event: Arc<OwnedEvent>,
+}
+
+/// Open devices, so one can wait for a point of another.
+static TIMELINES: Timelines<Work> = Timelines::new();
 
 // SAFETY: see the CudaShared doc comment above.
 unsafe impl Send for CudaDevice {}
@@ -1954,63 +2012,37 @@ unsafe impl Send for CudaSubmission {}
 unsafe impl Sync for CudaSubmission {}
 
 impl CudaSubmission {
-    fn query(&self) -> Result<SubmissionStatus> {
-        let mut event = self.event.lock().map_err(|_| GpuError::DeviceLost)?;
-        let Some(raw) = event.as_ref().map(|ev| ev.ev) else {
-            return Ok(SubmissionStatus::Complete);
-        };
-        self.shared.bind()?;
-        // SAFETY: `raw` is kept alive by `event` while its lock is held.
-        let code = unsafe { sys::cuEventQuery(raw) };
-        if code == 0 {
-            *event = None;
+    fn event(&self) -> Result<Option<Arc<OwnedEvent>>> {
+        Ok(self.event.lock().map_err(|_| GpuError::DeviceLost)?.clone())
+    }
+
+    /// Closes the submission, once.
+    fn finish(&self) -> Result<()> {
+        let event = self.event.lock().map_err(|_| GpuError::DeviceLost)?.take();
+        if event.is_some() {
             self.tables.finish(&self.shared, self.serial);
-            Ok(SubmissionStatus::Complete)
-        } else if code == sys::CUDA_ERROR_NOT_READY {
-            Ok(SubmissionStatus::Pending)
-        } else {
-            cu(code)?;
-            unreachable!()
         }
+        Ok(())
     }
 }
 
 impl GpuSubmission for CudaSubmission {
     fn poll(&self) -> Result<SubmissionStatus> {
-        self.query()
+        if let Some(event) = self.event()? {
+            if !self.shared.reached(&event)? {
+                return Ok(SubmissionStatus::Pending);
+            }
+            self.finish()?;
+        }
+        Ok(SubmissionStatus::Complete)
     }
 
     fn wait(&self, timeout: Duration) -> Result<()> {
-        if self.query()? == SubmissionStatus::Complete {
-            return Ok(());
+        if let Some(event) = self.event()? {
+            self.shared.wait_for(&event, timeout)?;
+            self.finish()?;
         }
-        if timeout == Duration::ZERO {
-            return Err(GpuError::Timeout);
-        }
-        let start = Instant::now();
-        let deadline = start.checked_add(timeout);
-        // `Block` polls like `Yield` for short work, then naps longer each time, up to a cap
-        // that bounds the late wake. `cuEventSynchronize` spins too on WSL.
-        let mut nap = Duration::from_micros(20);
-        loop {
-            match self.shared.wait {
-                WaitPolicy::Spin => hint::spin_loop(),
-                WaitPolicy::Yield => yield_now(),
-                _ if start.elapsed() < Duration::from_micros(100) => yield_now(),
-                _ => {
-                    let left =
-                        deadline.map_or(nap, |d| d.saturating_duration_since(Instant::now()));
-                    thread::sleep(nap.min(left));
-                    nap = (nap * 2).min(Duration::from_micros(250));
-                }
-            }
-            if self.query()? == SubmissionStatus::Complete {
-                return Ok(());
-            }
-            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                return Err(GpuError::Timeout);
-            }
-        }
+        Ok(())
     }
 }
 
@@ -2109,6 +2141,8 @@ impl CudaTables {
 
 impl Drop for CudaDevice {
     fn drop(&mut self) {
+        let _ = self.shared.with_current(|| self.shared.sync_stream());
+        self.settle(self.timeline.last(Queue::Main));
         let buffers: Vec<CudaBuffer> = self.tables.buffers.lock().unwrap().drain().collect();
         let shaders: Vec<CudaShader> = self.tables.shaders.lock().unwrap().drain().collect();
         let pipelines: Vec<CudaPipeline> = self.tables.pipelines.lock().unwrap().drain().collect();
@@ -2148,7 +2182,24 @@ impl CudaDevice {
         self.alloc_buffer(desc, true)
     }
 
+    /// Closes `point` and all before it, and frees what waited for them.
+    fn settle(&self, point: Point) {
+        for work in self.timeline.settle(point) {
+            self.tables.finish(&self.shared, work.serial);
+        }
+    }
+
+    /// Closes finished work once at least `long` submissions are open.
+    fn reap(&self, long: usize) -> Result<()> {
+        let done = |work: &Work| self.shared.reached(&work.event);
+        for work in self.timeline.settle_done(Queue::Main, long, done)? {
+            self.tables.finish(&self.shared, work.serial);
+        }
+        Ok(())
+    }
+
     fn alloc_buffer(&self, desc: BufferDesc, host: bool) -> Result<BufferHandle> {
+        self.reap(1)?;
         self.shared.with_current(|| {
             let mut ptr: u64 = 0;
             let len = driver_len(desc.size)?;
@@ -2546,27 +2597,6 @@ impl CudaDevice {
 }
 
 impl GpuDevice for CudaDevice {
-    fn submit_copy_async(
-        &self,
-        _copies: &[BufferCopyOp],
-        _waits: &[QueueTicket],
-    ) -> Result<(Submission, QueueTicket)> {
-        Err(GpuError::Unsupported(
-            "cuda: async copy queue is not implemented".into(),
-        ))
-    }
-
-    fn submit_copy_from_peer(
-        &self,
-        _copy: PeerCopyOp,
-        _src_device: &dyn GpuDevice,
-        _waits: &[QueueTicket],
-    ) -> Result<(Submission, QueueTicket)> {
-        Err(GpuError::Unsupported(
-            "cuda: async peer copy is not implemented".into(),
-        ))
-    }
-
     fn create_timestamp_pool(&self, count: u32) -> Result<QueryPoolHandle> {
         self.shared.with_current(|| {
             let pool = TimestampPool::new(count)?;
@@ -2769,11 +2799,6 @@ impl GpuDevice for CudaDevice {
             .read_into(dst)
     }
 
-    fn copy_buffer(&self, copy: BufferCopyOp) -> Result<()> {
-        self.submit_compute_ops(&[ComputeOp::CopyBuffer(copy)])?
-            .wait(Duration::MAX)
-    }
-
     fn destroy_buffer(&self, buffer: BufferHandle) {
         let cb = {
             let mut buffers = match self.tables.buffers.lock() {
@@ -2964,60 +2989,51 @@ impl GpuDevice for CudaDevice {
         }
     }
 
-    fn dispatch(
-        &self,
-        pipeline: PipelineHandle,
-        bindings: Bindings<'_>,
-        grid: [u32; 3],
-    ) -> Result<()> {
-        self.dispatch_batch(&[zengpu_hal::DispatchOp {
-            pipeline,
-            bindings,
-            grid,
-        }])
-    }
-
-    fn dispatch_batch(&self, ops: &[zengpu_hal::DispatchOp<'_>]) -> Result<()> {
-        self.submit_batch(ops)?.wait(Duration::MAX)
-    }
-
-    fn submit_batch(&self, ops: &[zengpu_hal::DispatchOp<'_>]) -> Result<Submission> {
-        if ops.is_empty() {
-            return Ok(Box::new(zengpu_hal::CompletedSubmission));
+    /// Every queue is the compute stream.
+    fn submit(&self, _queue: Queue, ops: &[Op<'_>], waits: &[Point]) -> Result<Point> {
+        self.reap(OPEN_SUBMITS)?;
+        let mut after = Vec::new();
+        for &point in waits {
+            // own points are before this one on the same stream
+            if !self.timeline.owns(point) {
+                after.extend(TIMELINES.find(point)?);
+            }
         }
-
         let serial = self.begin_submission()?;
-        let event = self.shared.with_current(|| {
-            let (plan, resolve_error) = resolve_all(ops, |op| self.resolve_dispatch(op).map(Some));
-            self.compute_plan(&plan, ops.len(), resolve_error)
-        });
-        match event {
-            Ok(event) => Ok(Box::new(self.submission(serial, event, None))),
-            Err(error) => Err(self.fail_submission(serial, Lane::Compute, error)),
-        }
-    }
-
-    fn submit_compute_ops(&self, ops: &[ComputeOp<'_>]) -> Result<Submission> {
-        if ops.is_empty() {
-            return Ok(Box::new(zengpu_hal::CompletedSubmission));
-        }
-
-        let serial = self.begin_submission()?;
-        let event = self.shared.with_current(|| {
+        let queued = self.shared.with_current(|| {
+            for work in &after {
+                // SAFETY: `after` keeps the event alive; the wait captures its current record.
+                cu(unsafe { sys::cuStreamWaitEvent(self.shared.stream, work.event.ev, 0) })?;
+            }
             let (plan, resolve_error) = resolve_all(ops, |op| match op {
-                ComputeOp::CopyBuffer(copy) => self.resolve_copy(copy),
-                ComputeOp::Dispatch(op) => self.resolve_dispatch(op).map(Some),
-                ComputeOp::Timestamp { pool, index } => self.resolve_timestamp(*pool, *index),
-                ComputeOp::DispatchIndirect(_) => Err(zengpu_hal::GpuError::Unsupported(
-                    "cuda: indirect dispatch".into(),
-                )),
+                Op::Copy(copy) => self.resolve_copy(copy),
+                Op::Dispatch(op) => self.resolve_dispatch(op).map(Some),
+                Op::Timestamp { pool, index } => self.resolve_timestamp(*pool, *index),
+                _ => Err(GpuError::Unsupported("cuda: indirect dispatch".into())),
             });
-            self.compute_plan(&plan, ops.len(), resolve_error)
+            let event = self.compute_plan(&plan, ops.len(), resolve_error)?;
+            Ok(self.timeline.push(Queue::Main, Work { serial, event }))
         });
-        match event {
-            Ok(event) => Ok(Box::new(self.submission(serial, event, None))),
-            Err(error) => Err(self.fail_submission(serial, Lane::Compute, error)),
+        queued.map_err(|error| self.fail_submission(serial, Lane::Compute, error))
+    }
+
+    fn is_done(&self, point: Point) -> Result<bool> {
+        let Some(work) = self.timeline.find(point)? else {
+            return Ok(true);
+        };
+        let done = self.shared.reached(&work.event)?;
+        if done {
+            self.settle(point);
         }
+        Ok(done)
+    }
+
+    fn wait(&self, point: Point, timeout: Duration) -> Result<()> {
+        if let Some(work) = self.timeline.find(point)? {
+            self.shared.wait_for(&work.event, timeout)?;
+            self.settle(point);
+        }
+        Ok(())
     }
 
     fn submit_write_buffer(
@@ -3184,6 +3200,7 @@ mod tests {
     use std::thread;
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    use zengpu_hal::{Bindings, BufferCopyOp};
     use zengpu_shader::{ZslShader, zsl};
 
     const TRIG_ZSL: ZslShader = zsl!(
@@ -4078,7 +4095,7 @@ mod tests {
         let (a, b) = (make(), make());
         let pool = device.create_timestamp_pool(3).unwrap();
         let copy = |from, to| {
-            ComputeOp::CopyBuffer(zengpu_hal::BufferCopyOp {
+            Op::Copy(zengpu_hal::BufferCopyOp {
                 src: from,
                 src_offset: 0,
                 dst: to,
@@ -4087,26 +4104,18 @@ mod tests {
             })
         };
         let ops = [
-            ComputeOp::Timestamp { pool, index: 0 },
+            Op::Timestamp { pool, index: 0 },
             copy(a, b),
-            ComputeOp::Timestamp { pool, index: 1 },
+            Op::Timestamp { pool, index: 1 },
             copy(b, a),
             copy(a, b),
             copy(b, a),
-            ComputeOp::Timestamp { pool, index: 2 },
+            Op::Timestamp { pool, index: 2 },
         ];
         assert_eq!(device.read_timestamp_pool(pool).unwrap(), None);
-        device
-            .submit_compute_ops(&ops)
-            .unwrap()
-            .wait(Duration::from_secs(30))
-            .unwrap();
+        run_ops(&*device, &ops);
         let host_start = Instant::now();
-        device
-            .submit_compute_ops(&ops)
-            .unwrap()
-            .wait(Duration::from_secs(30))
-            .unwrap();
+        run_ops(&*device, &ops);
         let host_ns = host_start.elapsed().as_nanos() as u64;
         let ticks = device.read_timestamp_pool(pool).unwrap().unwrap();
         assert_eq!(ticks.len(), 3);
@@ -4119,10 +4128,14 @@ mod tests {
         let small = device.create_timestamp_pool(1).unwrap();
         assert!(
             device
-                .submit_compute_ops(&[ComputeOp::Timestamp {
-                    pool: small,
-                    index: 1
-                }])
+                .submit(
+                    Queue::Main,
+                    &[Op::Timestamp {
+                        pool: small,
+                        index: 1
+                    }],
+                    &[]
+                )
                 .is_err()
         );
         device.destroy_timestamp_pool(small);
@@ -4178,7 +4191,7 @@ mod tests {
             })
             .unwrap();
         let copy_to = |dst| {
-            ComputeOp::CopyBuffer(zengpu_hal::BufferCopyOp {
+            Op::Copy(zengpu_hal::BufferCopyOp {
                 src: upload,
                 src_offset: 0,
                 dst,
@@ -4186,30 +4199,28 @@ mod tests {
                 len: size,
             })
         };
-        let submission = device
-            .submit_compute_ops(&[
-                copy_to(a),
-                copy_to(b),
-                ComputeOp::Dispatch(zengpu_hal::DispatchOp {
-                    pipeline,
-                    bindings: Bindings {
-                        buffers: &[a.index(), b.index(), output.index()],
-                        scalars: &[Scalar::U32(N as u32)],
-                        textures: &[],
-                        images: &[],
-                    },
-                    grid: [1, 1, 1],
-                }),
-                ComputeOp::CopyBuffer(zengpu_hal::BufferCopyOp {
-                    src: output,
-                    src_offset: 0,
-                    dst: readback,
-                    dst_offset: 0,
-                    len: size,
-                }),
-            ])
-            .unwrap();
-        submission.wait(Duration::from_secs(5)).unwrap();
+        let ops = [
+            copy_to(a),
+            copy_to(b),
+            Op::Dispatch(zengpu_hal::DispatchOp {
+                pipeline,
+                bindings: Bindings {
+                    buffers: &[a.index(), b.index(), output.index()],
+                    scalars: &[Scalar::U32(N as u32)],
+                    textures: &[],
+                    images: &[],
+                },
+                grid: [1, 1, 1],
+            }),
+            Op::Copy(zengpu_hal::BufferCopyOp {
+                src: output,
+                src_offset: 0,
+                dst: readback,
+                dst_offset: 0,
+                len: size,
+            }),
+        ];
+        run_ops(&*device, &ops);
         let actual = device.read_buffer(readback, 0, size).unwrap();
         for (index, bytes) in actual.as_chunks::<4>().0.iter().enumerate() {
             assert_eq!(f32::from_le_bytes(*bytes), values[index] * 2.0);
@@ -4294,64 +4305,37 @@ mod tests {
             .expect("create pipeline");
 
         let grid = [(N as u32).div_ceil(256), 1, 1];
-        let submission = device
-            .submit_batch(&[
-                zengpu_hal::DispatchOp {
-                    pipeline,
-                    bindings: Bindings {
-                        buffers: &[buf_a.index(), buf_b.index(), buf_sum.index()],
-                        scalars: &[Scalar::U32(N as u32)],
-                        textures: &[],
-                        images: &[],
-                    },
-                    grid,
-                },
-                zengpu_hal::DispatchOp {
-                    pipeline,
-                    bindings: Bindings {
-                        buffers: &[buf_sum.index(), buf_sum.index(), buf_out.index()],
-                        scalars: &[Scalar::U32(N as u32)],
-                        textures: &[],
-                        images: &[],
-                    },
-                    grid,
-                },
-            ])
-            .expect("submit_batch");
-        let second_out = device.create_buffer(gpu(size)).unwrap();
-        let second_submission = device
-            .submit(
+        let add = |from: &[u32], scalars: &[Scalar]| {
+            let op = Op::Dispatch(zengpu_hal::DispatchOp {
                 pipeline,
-                Bindings {
-                    buffers: &[buf_a.index(), buf_b.index(), second_out.index()],
-                    scalars: &[Scalar::U32(N as u32)],
+                bindings: Bindings {
+                    buffers: from,
+                    scalars,
                     textures: &[],
                     images: &[],
                 },
                 grid,
-            )
-            .unwrap();
+            });
+            device.submit(Queue::Main, &[op], &[]).unwrap()
+        };
+        let n = [Scalar::U32(N as u32)];
+        let (a, b, sum) = (buf_a.index(), buf_b.index(), buf_sum.index());
+        add(&[a, b, sum], &n);
+        let first = add(&[sum, sum, buf_out.index()], &n);
+        let second_out = device.create_buffer(gpu(size)).unwrap();
+        let second = add(&[a, b, second_out.index()], &n);
         // Waits for the pending reads of `buf_a`, then writes.
         device.write_buffer(buf_a, 0, &[0; 4]).unwrap();
-        let retired_sum_index = buf_sum.index();
         device.destroy_buffer(buf_sum);
         device.destroy_pipeline(pipeline);
         assert!(device.write_buffer(buf_sum, 0, &[0; 4]).is_err());
-        let allocated_while_pending = device.create_buffer(gpu(size)).unwrap();
-        assert_ne!(allocated_while_pending.index(), retired_sum_index);
-        let zero_wait = submission.wait(Duration::ZERO);
+        let zero_wait = device.wait(first, Duration::ZERO);
         assert!(zero_wait.is_ok() || matches!(zero_wait, Err(GpuError::Timeout)));
-        submission.wait(Duration::from_secs(5)).unwrap();
-        assert_eq!(submission.poll().unwrap(), SubmissionStatus::Complete);
-        let allocated_after_first = device.create_buffer(gpu(size)).unwrap();
-        assert_ne!(allocated_after_first.index(), retired_sum_index);
-        second_submission.wait(Duration::from_secs(5)).unwrap();
-        assert_eq!(
-            second_submission.poll().unwrap(),
-            SubmissionStatus::Complete
-        );
-        let allocated_after_completion = device.create_buffer(gpu(size)).unwrap();
-        assert_eq!(allocated_after_completion.index(), retired_sum_index);
+        device.wait(second, Duration::from_secs(5)).unwrap();
+        // earlier on the same queue
+        assert!(device.is_done(first).unwrap());
+        let reused = device.create_buffer(gpu(size)).unwrap();
+        assert_eq!(reused.index(), sum);
 
         let raw = device.read_buffer(buf_out, 0, size).unwrap();
         for i in 0..N {
@@ -4368,9 +4352,7 @@ mod tests {
         device.destroy_buffer(buf_b);
         device.destroy_buffer(buf_sum);
         device.destroy_buffer(buf_out);
-        device.destroy_buffer(allocated_while_pending);
-        device.destroy_buffer(allocated_after_first);
-        device.destroy_buffer(allocated_after_completion);
+        device.destroy_buffer(reused);
         device.destroy_buffer(second_out);
     }
 
@@ -4774,6 +4756,11 @@ extern "C" __global__ void fill(float* out, float v, unsigned int n) {
             .collect()
     }
 
+    fn run_ops(device: &dyn GpuDevice, ops: &[Op<'_>]) {
+        let done = device.submit(Queue::Main, ops, &[]).unwrap();
+        device.wait(done, Duration::from_secs(30)).unwrap();
+    }
+
     fn submit_accum(
         device: &dyn GpuDevice,
         pipeline: PipelineHandle,
@@ -4786,24 +4773,11 @@ extern "C" __global__ void fill(float* out, float v, unsigned int n) {
             .iter()
             .map(|&v| [Scalar::F32(v), Scalar::U32(n)])
             .collect();
-        let ops: Vec<zengpu_hal::DispatchOp<'_>> = scalars
+        let ops: Vec<Op<'_>> = scalars
             .iter()
-            .map(|s| zengpu_hal::DispatchOp {
-                pipeline,
-                bindings: Bindings {
-                    buffers: &slots,
-                    scalars: s,
-                    textures: &[],
-                    images: &[],
-                },
-                grid: [n.div_ceil(64), 1, 1],
-            })
+            .map(|s| graph_op(pipeline, &slots, s, n))
             .collect();
-        device
-            .submit_batch(&ops)
-            .unwrap()
-            .wait(Duration::from_secs(5))
-            .unwrap();
+        run_ops(device, &ops);
     }
 
     #[test]
@@ -4940,9 +4914,9 @@ extern "C" __global__ void fill(float* out, float v, unsigned int n) {
             dst_offset: 0,
             len: size,
         };
-        let mut ops = vec![ComputeOp::CopyBuffer(copy)];
+        let mut ops = vec![Op::Copy(copy)];
         ops.extend(scalars.iter().map(|s| {
-            ComputeOp::Dispatch(zengpu_hal::DispatchOp {
+            Op::Dispatch(zengpu_hal::DispatchOp {
                 pipeline,
                 bindings: Bindings {
                     buffers: &slots,
@@ -4956,11 +4930,7 @@ extern "C" __global__ void fill(float* out, float v, unsigned int n) {
 
         let expected: Vec<f32> = (0..N).map(|i| i as f32 + 6.0).collect();
         for _ in 0..3 {
-            device
-                .submit_compute_ops(&ops)
-                .unwrap()
-                .wait(Duration::from_secs(5))
-                .unwrap();
+            run_ops(&*device, &ops);
             assert_eq!(read_f32(&*device, acc, N), expected);
         }
 
@@ -5041,16 +5011,12 @@ extern "C" __global__ void fill(float* out, float v, unsigned int n) {
             let pool = pools[run % 2];
             let mut ops = Vec::new();
             for index in 0..4 {
-                ops.push(ComputeOp::Timestamp { pool, index });
+                ops.push(Op::Timestamp { pool, index });
                 ops.push(graph_op(pipeline, &slots, &scalars, N as u32));
             }
-            ops.push(ComputeOp::Timestamp { pool, index: 4 });
+            ops.push(Op::Timestamp { pool, index: 4 });
             assert!(ops.len() >= GRAPH_MIN_OPS);
-            device
-                .submit_compute_ops(&ops)
-                .unwrap()
-                .wait(Duration::from_secs(30))
-                .unwrap();
+            run_ops(&*device, &ops);
             let ticks = device.read_timestamp_pool(pool).unwrap().unwrap();
             assert_eq!(ticks.len(), 5);
             assert!(
@@ -5163,9 +5129,9 @@ extern "C" __global__ void fill(float* out, float v, unsigned int n) {
                 dst_offset: 0,
                 len: size,
             };
-            let mut ops = vec![ComputeOp::CopyBuffer(copy)];
+            let mut ops = vec![Op::Copy(copy)];
             ops.extend(scalars.iter().map(|s| {
-                ComputeOp::Dispatch(zengpu_hal::DispatchOp {
+                Op::Dispatch(zengpu_hal::DispatchOp {
                     pipeline,
                     bindings: Bindings {
                         buffers: &slots,
@@ -5176,11 +5142,7 @@ extern "C" __global__ void fill(float* out, float v, unsigned int n) {
                     grid: [(N as u32).div_ceil(64), 1, 1],
                 })
             }));
-            device
-                .submit_compute_ops(&ops)
-                .unwrap()
-                .wait(Duration::from_secs(5))
-                .unwrap();
+            run_ops(&*device, &ops);
             let base_value = if k == 0 { 0.0 } else { 1000.0 };
             let expected: Vec<f32> = (0..N).map(|i| base_value + i as f32 + 6.0).collect();
             assert_eq!(read_f32(&*device, accs[k], N), expected, "run {run}");
@@ -5202,8 +5164,8 @@ extern "C" __global__ void fill(float* out, float v, unsigned int n) {
         slots: &'a [u32],
         scalars: &'a [Scalar],
         n: u32,
-    ) -> ComputeOp<'a> {
-        ComputeOp::Dispatch(zengpu_hal::DispatchOp {
+    ) -> Op<'a> {
+        Op::Dispatch(zengpu_hal::DispatchOp {
             pipeline,
             bindings: Bindings {
                 buffers: slots,
@@ -5348,14 +5310,10 @@ void trig(
                 .flat_map(|i| ((run * 1000 + i) as f32).to_le_bytes())
                 .collect();
             device.write_buffer(bufs[0], 0, &input).unwrap();
-            let ops: Vec<ComputeOp<'_>> = (0..STAGES)
+            let ops: Vec<Op<'_>> = (0..STAGES)
                 .map(|k| graph_op(pipeline, &slots[k], &adds[k], N as u32))
                 .collect();
-            device
-                .submit_compute_ops(&ops)
-                .unwrap()
-                .wait(Duration::from_secs(5))
-                .unwrap();
+            run_ops(&*device, &ops);
             let expected: Vec<f32> = (0..N).map(|i| (run * 1000 + i) as f32 + total).collect();
             assert_eq!(read_f32(&*device, bufs[STAGES], N), expected, "run {run}");
         }
@@ -5415,11 +5373,7 @@ void trig(
                 graph_op(copy, &x_to_z, &two, N as u32),
                 graph_op(copy, &y_to_w, &zero, N as u32),
             ];
-            device
-                .submit_compute_ops(&ops)
-                .unwrap()
-                .wait(Duration::from_secs(5))
-                .unwrap();
+            run_ops(&*device, &ops);
             let old_values: Vec<f32> = (0..N).map(|i| (run * 100 + i) as f32).collect();
             assert_eq!(read_f32(&*device, y, N), old_values, "run {run}: Y");
             assert_eq!(read_f32(&*device, w, N), old_values, "run {run}: W");
@@ -5468,14 +5422,10 @@ void trig(
                     .collect();
                 device.write_buffer(input, 0, &bytes).unwrap();
             }
-            let ops: Vec<ComputeOp<'_>> = (0..OPS)
+            let ops: Vec<Op<'_>> = (0..OPS)
                 .map(|k| graph_op(pipeline, &slots[k], &adds[k], N as u32))
                 .collect();
-            device
-                .submit_compute_ops(&ops)
-                .unwrap()
-                .wait(Duration::from_secs(5))
-                .unwrap();
+            run_ops(&*device, &ops);
             for (k, &out) in outs.iter().enumerate() {
                 let expected: Vec<f32> = (0..N)
                     .map(|i| (run * 1000 + k * 10 + i) as f32 + (k + 1) as f32)
@@ -5542,20 +5492,11 @@ extern "C" __global__ void slow_copy(const float* in, float* out, unsigned int n
         buffers: &[BufferHandle],
         scalars: &[Scalar],
         n: u32,
-    ) -> Submission {
+    ) -> Point {
         let slots: Vec<u32> = buffers.iter().map(|b| b.index()).collect();
-        let op = zengpu_hal::DispatchOp {
-            pipeline,
-            bindings: Bindings {
-                buffers: &slots,
-                scalars,
-                textures: &[],
-                images: &[],
-            },
-            grid: [n.div_ceil(64), 1, 1],
-        };
+        let op = graph_op(pipeline, &slots, scalars, n);
         device
-            .submit_batch(slice::from_ref(&op))
+            .submit(Queue::Main, &[op], &[])
             .expect("submit failed")
     }
 
@@ -5582,7 +5523,7 @@ extern "C" __global__ void slow_copy(const float* in, float* out, unsigned int n
         let expected: Vec<f32> = (0..N).map(|i| i as f32 + 2.0).collect();
         assert_eq!(got, expected);
         write.wait(Duration::from_secs(5)).unwrap();
-        kernel.wait(Duration::from_secs(5)).unwrap();
+        device.wait(kernel, Duration::from_secs(5)).unwrap();
 
         device.destroy_pipeline(pipeline);
         device.destroy_shader(shader);
@@ -5604,13 +5545,13 @@ extern "C" __global__ void slow_copy(const float* in, float* out, unsigned int n
             let (src, dst) = (bufs[round % 2], bufs[(round + 1) % 2]);
             let data = f32_bytes((0..N).map(|i| (round * 1000 + i) as f32));
             pending.push(device.submit_write_buffer(src, 0, &data).unwrap());
-            pending.push(submit_one(
+            submit_one(
                 &*device,
                 pipeline,
                 &[src, dst],
                 &[Scalar::F32(1.0), Scalar::U32(N as u32)],
                 N as u32,
-            ));
+            );
             readbacks.push(device.submit_read_buffer(dst, 0, size).unwrap());
         }
         for (round, readback) in readbacks.into_iter().enumerate() {
@@ -5653,7 +5594,7 @@ extern "C" __global__ void slow_copy(const float* in, float* out, unsigned int n
             .unwrap();
         let readback = device.submit_read_buffer(y, 0, size).unwrap();
         assert_eq!(f32_values(&readback.into_bytes().unwrap()), old);
-        kernel.wait(Duration::from_secs(10)).unwrap();
+        device.wait(kernel, Duration::from_secs(10)).unwrap();
         write.wait(Duration::from_secs(10)).unwrap();
 
         let check = device.submit_read_buffer(x, 0, size).unwrap();
@@ -5694,14 +5635,14 @@ extern "C" __global__ void slow_copy(const float* in, float* out, unsigned int n
         );
         device.destroy_buffer(x);
         if pooled {
-            assert_eq!(kernel.poll().unwrap(), SubmissionStatus::Pending);
+            assert!(!device.is_done(kernel).unwrap());
         }
         // Likely reuses x's memory; the write must land after the kernel's read.
         let z = graph_buffer(&*device, size);
         let write = device
             .submit_write_buffer(z, 0, &f32_bytes((0..N).map(|_| -1.0)))
             .unwrap();
-        kernel.wait(Duration::from_secs(10)).unwrap();
+        device.wait(kernel, Duration::from_secs(10)).unwrap();
         write.wait(Duration::from_secs(10)).unwrap();
         let readback = device.submit_read_buffer(y, 0, size).unwrap();
         assert_eq!(f32_values(&readback.into_bytes().unwrap()), old);

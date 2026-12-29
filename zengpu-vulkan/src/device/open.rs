@@ -151,8 +151,7 @@ impl VulkanDevice {
             .then(|| video::Support::query(&shared.instance, physical, supports_extension))
             .flatten()
             // a queue of its own, with its own lock
-            .filter(|video| video.family != queue_family)
-            .filter(|_| supported_v12.timeline_semaphore == vk::TRUE);
+            .filter(|video| video.family != queue_family);
         if let Some(video) = video {
             available_features |= Features::VIDEO_DECODE;
             extensions.extend(video.extensions().map(CStr::as_ptr));
@@ -236,7 +235,11 @@ impl VulkanDevice {
             && bf16_extension
             && supported_bf16.shader_bfloat16_type == vk::TRUE
             && supported_bf16.shader_bfloat16_cooperative_matrix == vk::TRUE;
-        let timeline_enabled = supported_v12.timeline_semaphore == vk::TRUE;
+        if supported_v12.timeline_semaphore != vk::TRUE {
+            return Err(GpuError::Unsupported(
+                "vulkan: driver has no timeline semaphores".into(),
+            ));
+        }
         #[cfg(test)]
         let shared_only = SHARED_QUEUES_ONLY.load(Ordering::Acquire);
         #[cfg(not(test))]
@@ -251,9 +254,8 @@ impl VulkanDevice {
         } else {
             dedicated_families(&families, queue_family)
         };
-        let async_family = dedicated_async
-            .filter(|_| timeline_enabled)
-            .filter(|&family| video.is_none_or(|video| video.family != family));
+        let async_family =
+            dedicated_async.filter(|&family| video.is_none_or(|video| video.family != family));
         let mut queue_families = vec![queue_family];
         queue_families.extend(async_family);
         queue_families.extend(dedicated_transfer);
@@ -312,7 +314,7 @@ impl VulkanDevice {
             },
             sampler_filter_minmax: on(sampler_minmax),
             shader_buffer_int64_atomics: on(atomic_u64),
-            timeline_semaphore: on(timeline_enabled),
+            timeline_semaphore: vk::TRUE,
             draw_indirect_count: on(indirect_count),
             p_next: if needs_graphics {
                 &mut dynamic_rendering_feat as *mut _ as *mut c_void
@@ -478,32 +480,24 @@ impl VulkanDevice {
         };
 
         let queue = unsafe { device.get_device_queue(queue_family, 0) };
-        let async_lane = if timeline_enabled {
-            let (lane_queue, lane_family, dedicated) = match async_family {
-                Some(family) => (unsafe { device.get_device_queue(family, 0) }, family, true),
-                None => (queue, queue_family, false),
-            };
-            let mut timeline_type = vk::SemaphoreTypeCreateInfo::default()
+        let new_timeline = || {
+            let mut kind = vk::SemaphoreTypeCreateInfo::default()
                 .semaphore_type(vk::SemaphoreType::TIMELINE)
                 .initial_value(0);
-            let timeline = unsafe {
-                device.create_semaphore(
-                    &vk::SemaphoreCreateInfo::default().push_next(&mut timeline_type),
-                    None,
-                )
-            }
-            .map_err(|e| map_vk_err("vkCreateSemaphore", e))?;
-            Some(AsyncLane {
-                family: lane_family,
-                queue: lane_queue,
-                lock: Mutex::new(()),
-                dedicated,
-                timeline,
-                signalled: AtomicU64::new(0),
-            })
-        } else {
-            None
+            let info = vk::SemaphoreCreateInfo::default().push_next(&mut kind);
+            unsafe { device.create_semaphore(&info, None) }
+                .map_err(|e| map_vk_err("vkCreateSemaphore", e))
         };
+        let timeline = new_timeline()?;
+        let async_lane = async_family
+            .map(|family| -> Result<AsyncLane> {
+                Ok(AsyncLane {
+                    queue: unsafe { device.get_device_queue(family, 0) },
+                    lock: Mutex::new(()),
+                    timeline: new_timeline()?,
+                })
+            })
+            .transpose()?;
         let video_lane = video.map(|video| video::VideoLane::new(&shared, &device, video));
         let dynamic_rendering = khr::dynamic_rendering::Device::new(&shared.instance, &device);
         let draw_indirect_count = indirect_count
@@ -542,6 +536,7 @@ impl VulkanDevice {
             queue_family,
             queue,
             queue_lock: Mutex::new(()),
+            timeline,
             async_lane,
             video_lane,
             shared_families,
@@ -586,11 +581,9 @@ impl VulkanDevice {
         };
         let stand_in = Arc::new(StandIn::new(&inner, bindless.set, tables)?);
         let cmd_list_pool = Arc::new(CmdListPool::new(Arc::clone(&inner), queue_family)?);
-        let async_family = inner
-            .async_lane
-            .as_ref()
-            .map_or(queue_family, |lane| lane.family);
-        let async_cmd_pool = Arc::new(CmdListPool::new(Arc::clone(&inner), async_family)?);
+        let async_cmd_pool = async_family
+            .map(|family| CmdListPool::new(Arc::clone(&inner), family))
+            .transpose()?;
         let fence_pool = Arc::new(FencePool::new(Arc::clone(&inner)));
         let initial_cache_data =
             pipeline_cache_path
@@ -645,6 +638,7 @@ impl VulkanDevice {
             pipeline_cache_path,
             cmd_list_pool,
             async_cmd_pool,
+            points: Timeline::new(),
             fence_pool,
             lifetime: Arc::new(Mutex::new(VulkanLifetimeState::default())),
             read_pool,

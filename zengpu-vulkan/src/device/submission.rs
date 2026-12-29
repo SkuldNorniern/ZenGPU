@@ -42,32 +42,18 @@ pub(super) enum DeferredVulkanResource {
     QueryPool(vk::QueryPool),
 }
 
-/// Which queue work goes to. `Async` is the compute family when the GPU has one, else the main
-/// queue.
+/// Which queue work goes to. `Async` only on a GPU with a compute family of its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Lane {
     Main,
     Async,
 }
 
-/// What a submission waits for.
-#[derive(Clone, Copy, Default)]
-pub(super) struct After<'a> {
-    pub(super) tickets: &'a [QueueTicket],
-    /// Its turn on a timeline shared with the video queue.
-    pub(super) link: Option<video::Link>,
-}
-
-/// Compute queue behind `submit_compute_async`, with the timeline its tickets name.
+/// Compute queue beside the main one. Its timeline carries the values of its points.
 pub(crate) struct AsyncLane {
-    pub family: u32,
     pub queue: vk::Queue,
-    /// Own lock when `dedicated`. Otherwise the main queue's lock is used.
     pub lock: Mutex<()>,
-    pub dedicated: bool,
     pub timeline: vk::Semaphore,
-    /// Last value signalled. Advanced under the lane's lock, so values follow queue order.
-    pub signalled: AtomicU64,
 }
 
 /// Queue work, numbered in submission order. Serial `n` is finished once every serial up to `n`
@@ -246,7 +232,6 @@ impl VulkanLifetimeState {
 /// timed-out wait this handle still owns both, so a later poll or wait is safe.
 pub(super) struct VulkanSubmission {
     pub(super) serial: u64,
-    pub(super) lane: Lane,
     pub(super) inner: Arc<VulkanDeviceInner>,
     pub(super) fence_pool: Arc<FencePool>,
     pub(super) cmd_pool: Arc<CmdListPool>,
@@ -285,10 +270,7 @@ impl VulkanSubmission {
     }
 
     fn release_in_flight(&self) {
-        match self.lane {
-            Lane::Main => self.inner.serials.complete(self.serial),
-            Lane::Async => self.inner.serials.complete_async(self.serial),
-        }
+        self.inner.serials.complete(self.serial);
         let deferred = self
             .lifetime
             .lock()
@@ -384,7 +366,6 @@ impl VulkanSubmission {
     fn orphan(&self, state: VulkanSubmissionState) -> Self {
         Self {
             serial: self.serial,
-            lane: self.lane,
             inner: Arc::clone(&self.inner),
             fence_pool: Arc::clone(&self.fence_pool),
             cmd_pool: Arc::clone(&self.cmd_pool),
