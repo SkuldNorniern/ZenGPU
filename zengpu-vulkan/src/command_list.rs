@@ -16,7 +16,7 @@ use zengpu_hal::{
     Bindings, BufferHandle, BufferUsage, CheckedBindings, ColorAttachment, DepthAttachment,
     Features, GpuError, IndexFormat, LoadOp, PipelineHandle, QueryPoolHandle, RenderCommands,
     RenderPassDesc, Result, Scalar, SlotMap, TargetHandle, TextureHandle, TextureUsage, UsageError,
-    ViewportScissor, marker,
+    Viewport, ViewportScissor, marker,
 };
 
 use crate::device::{
@@ -1306,6 +1306,10 @@ impl RenderCommands for VulkanCommandList {
                 .cmd_begin_rendering(self.cmd, &rendering_info);
         }
         self.in_pass = true;
+        self.set_viewport_scissor(ViewportScissor {
+            viewport: Viewport::new(extent.width as f32, extent.height as f32),
+            scissor: None,
+        });
     }
 
     fn set_pipeline(&mut self, pipeline: PipelineHandle) {

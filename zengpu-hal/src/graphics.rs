@@ -161,6 +161,7 @@ pub trait RenderCommands {
     /// and inside the pool.
     fn reset_queries(&mut self, pool: QueryPoolHandle, first: u32, count: u32);
 
+    /// The viewport starts as the whole target.
     fn begin_render_pass(&mut self, desc: &RenderPassDesc<'_>);
 
     fn set_pipeline(&mut self, pipeline: PipelineHandle);
