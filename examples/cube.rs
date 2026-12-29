@@ -20,7 +20,7 @@ use zengpu::{
     GraphicsPipelineDesc, LoadOp, MemoryUsage, PipelineHandle, Pod, PresentMode, PrimitiveTopology,
     Rect, RenderCommands, RenderPassDesc, Scalar, Surface, SurfaceConfig, TargetHandle,
     VertexAttribute, VertexFormat, VertexLayout, Viewport, ViewportScissor, WindowHandles,
-    as_bytes, zsl,
+    as_bytes, zsl_shader,
 };
 
 /// Converts a winit window to `zen-window-handle` types. Libraries depend only on that crate.
@@ -157,14 +157,14 @@ fn perspective(fovy: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
 
 use zengpu::ZslShader;
 
-const VERT_ZSL: ZslShader = zsl!(
+const VERT_ZSL: ZslShader = zsl_shader!(
     push P { mvp: mat4x4<f32> }
     vertex vs(@location(0) in_pos: f32x3, @location(1) in_color: f32x3, p: P) -> (f32x4, f32x3) {
         (p.mvp * in_pos.extend(1.0), in_color)
     }
 );
 
-const FRAG_ZSL: ZslShader = zsl!(
+const FRAG_ZSL: ZslShader = zsl_shader!(
     fragment fs(@location(0) v_color: f32x3) -> f32x4 {
         v_color.extend(1.0)
     }

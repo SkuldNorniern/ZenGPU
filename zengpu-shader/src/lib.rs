@@ -1,7 +1,36 @@
-//! Compiles native ZSL to all backends at build time.
+//! Native ZSL, compiled for all backends at build time.
 //!
-//! [`zsl!`] produces a [`ZslShader`] with SPIR-V (Vulkan), HIP C++ (ROCm), MSL (Metal) and CUDA C++
-//! (NVIDIA). Pick one at runtime with [`ZslShader::for_backend`].
+//! [`zsl!`] turns each kernel into a module. Its `Args` names what the kernel takes, and `run`
+//! takes the number of items:
+//!
+//! ```
+//! use zengpu_shader::{Buffer, DeviceRef, zsl};
+//! # use zengpu_shader::_zsl_priv::Result;
+//!
+//! zsl! {
+//!     @workgroup_size(256)
+//!     kernel scale(src: device buffer<f32>, dst: device mut buffer<f32>, k: f32, id: global_id) {
+//!         dst[id.x] = src[id.x] * k
+//!     }
+//! }
+//!
+//! fn halve(device: &impl DeviceRef, values: &[f32]) -> Result<Vec<f32>> {
+//!     let scale = scale::kernel(device)?;
+//!     let src = Buffer::from_slice(device, values)?;
+//!     let dst = Buffer::new(device, values.len())?;
+//!     scale.run(values.len(), scale::Args { src: &src, dst: &dst, k: 0.5 })?;
+//!     dst.read()
+//! }
+//! ```
+//!
+//! [`Kernel`] has the calls, and [`Batch`] puts many of them in one submit. A kernel whose threads
+//! share memory or wait for each other takes workgroups, with `run_groups`.
+//!
+//! # Raw shaders
+//!
+//! [`zsl_shader!`] gives one entry point as a [`ZslShader`] for code on the raw HAL, and
+//! `scale::SHADER` above is the same thing. It holds SPIR-V (Vulkan), HIP C++ (ROCm), MSL (Metal)
+//! and CUDA C++ (NVIDIA). Pick one at runtime with [`ZslShader::for_backend`].
 //!
 //! Each backend lowers independently. A failed lowering is an `Err` field with its diagnostic, not
 //! a build failure. `@backends(hip, cuda)` before the entry point makes the listed backends a hard
@@ -10,22 +39,6 @@
 //! [`ZslShader::into_compiled`] gives a [`CompiledModule`]. A missing backend returns
 //! [`BackendUnavailable`], never a substituted artifact.
 //!
-//! `ZslShader`, `for_backend` and the current ZSL syntax are supported. A later release adds
-//! deprecation diagnostics before removing them. Prefer [`CompiledModule`] in new code.
-//!
-//! ```ignore
-//! use zengpu_shader::{zsl, ZslShader};
-//!
-//! const KERNEL: ZslShader = zsl!(
-//!     push P { n: u32, scale: f32 }
-//!     @workgroup_size(64)
-//!     kernel scale(src: device buffer<f32>, dst: device mut buffer<f32>, p: P, id: global_id) {
-//!         let i = id.x
-//!         if i < p.n { dst[i] = src[i] * p.scale }
-//!     }
-//! );
-//! ```
-//!
 //! # Language
 //!
 //! Compute, vertex and fragment entry points take bindless buffers and push constants, and use vectors,
@@ -33,6 +46,11 @@
 //! swizzles, constant arrays, `vertex_index`, `frag_coord`, texture sampling, `discard` and dual-source
 //! output. There are no structs, modules or recursion. Clip space is Vulkan's, +y down, on every
 //! backend.
+//!
+//! A block holds any number of entry points, `push` blocks and `fn`s, in any order, except that a
+//! `fn` or `push` block comes before its first use. A kernel takes scalars one by one, as
+//! `k: f32`, `n: u32` or `i: i32`, or as a `push` block, whose fields join the others in `Args`.
+//! `pub kernel` makes the module public.
 //!
 //! ## Kernel parameters
 //!
@@ -100,10 +118,17 @@ use zengpu_hal::{
 #[cfg(test)]
 extern crate self as zengpu_shader;
 
+mod batch;
+mod buffer;
+mod kernel;
 #[cfg(feature = "runtime")]
 mod runtime;
 #[cfg(feature = "runtime")]
 pub use runtime::{ZslValue, ZslVariant, create_zsl, create_zsl_pipeline};
+
+pub use batch::Batch;
+pub use buffer::{Buffer, DeviceRef};
+pub use kernel::{Count, ItemKernel, Kernel, KernelDef};
 
 /// Buffer element kind in `ZslShader` reflection. Own copy: `zengpu-zsl` is a proc-macro crate and
 /// exports no types.
@@ -158,9 +183,11 @@ pub struct ParamLayout {
     pub kind: ParamKind,
 }
 
-/// All backends for one ZSL shader, from `zsl!`. A field is `Err` if the target has no output (not
+/// All backends for one ZSL shader, from `zsl_shader!`. A field is `Err` if the target has no output (not
 /// expressible, or its feature is off). Use `for_backend` at runtime.
 pub struct ZslShader {
+    /// Name of the kernel or entry point.
+    pub name: &'static str,
     /// SPIR-V words for Vulkan (and any other SPIR-V consumer).
     pub spv: Result<&'static [u32], &'static str>,
     /// HIP C++ source for AMD ROCm (compiled at runtime via hipRTC).
@@ -388,20 +415,20 @@ impl ZslShader {
     }
 }
 
-/// Compiles native ZSL to a `ZslShader` for all backends at build time.
-pub use zengpu_zsl::zsl;
+pub use zengpu_zsl::{zsl, zsl_shader};
 
 /// Column-major 4x4 for `#[derive(ZslPushConst)]`. Wrap as `ZslMat4(m.to_cols_array())`. Matches
 /// SPIR-V `ColMajor`.
 #[derive(Debug, Clone, Copy)]
 pub struct ZslMat4(pub [f32; 16]);
 
-/// Private re-exports referenced by code emitted by `#[derive(ZslPushConst)]`. Semver-exempt; do
-/// not use directly.
+/// For code the macros generate. Semver-exempt; do not use directly.
 #[doc(hidden)]
 pub mod _zsl_priv {
     pub use super::ZslMat4;
-    pub use zengpu_hal::Scalar;
+    pub use super::buffer::SharedDevice;
+    pub use super::kernel::{Bind, Bound};
+    pub use zengpu_hal::{Bf16, F16, Result, Scalar, TextureHandle};
 }
 
 /// Converts a push-constant struct to scalars, for `Bindings::scalars`.
@@ -431,9 +458,9 @@ pub use zengpu_zsl::ZslPushConst;
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod zsl_native_tests {
-    //! Native ZSL syntax through the `zsl!` macro (no syn/quote in the pipeline).
+    //! Native ZSL syntax through the macros (no syn/quote in the pipeline).
 
-    use crate::{ZslShader, zsl};
+    use crate::{ZslShader, zsl_shader};
     use zengpu_cpu::CpuDevice;
     use zengpu_hal::{BackendPreference, GpuDevice, GpuError};
 
@@ -441,11 +468,11 @@ mod zsl_native_tests {
 
     #[test]
     fn only_a_kernel_becomes_a_compute_pipeline() {
-        const KERNEL: ZslShader = zsl!(
+        const KERNEL: ZslShader = zsl_shader!(
             @workgroup_size(8, 4)
             kernel clear(x: device mut buffer<f32>, id: global_id) { x[id.x] = 0.0 }
         );
-        const FRAGMENT: ZslShader = zsl!(
+        const FRAGMENT: ZslShader = zsl_shader!(
             fragment fs(@location(0) color: f32x3) -> f32x4 { color.extend(1.0) }
         );
         let device = CpuDevice::new();
@@ -459,7 +486,7 @@ mod zsl_native_tests {
 
     #[test]
     fn native_saxpy_compiles_to_spirv() {
-        const SHADER: ZslShader = zsl!(
+        const SHADER: ZslShader = zsl_shader!(
             push SaxpyPush { n: u32, alpha: f32 }
             @workgroup_size(256)
             kernel saxpy(
@@ -494,23 +521,23 @@ mod zsl_native_tests {
 
     #[test]
     fn native_vertex_fragment_and_module_forms_compile() {
-        const MVP: ZslShader = zsl!(
+        const MVP: ZslShader = zsl_shader!(
             push Mvp { mvp: mat4x4<f32> }
             vertex vs(@location(0) pos: f32x3, m: Mvp) -> f32x4 {
                 m.mvp * pos.extend(1.0)
             }
         );
-        const VARYING: ZslShader = zsl!(
+        const VARYING: ZslShader = zsl_shader!(
             vertex vs(@location(0) pos: f32x4, @location(1) uv: f32x2) -> (f32x4, f32x2) {
                 (pos, uv)
             }
         );
-        const FRAGMENT: ZslShader = zsl!(
+        const FRAGMENT: ZslShader = zsl_shader!(
             fragment fs(@location(0) color: f32x4) -> f32x4 {
                 color * 0.5
             }
         );
-        const COPY: ZslShader = zsl!(
+        const COPY: ZslShader = zsl_shader!(
             module zengpu.examples.copy
             @workgroup_size(64)
             kernel copy(

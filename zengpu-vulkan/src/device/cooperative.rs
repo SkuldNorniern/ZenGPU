@@ -165,9 +165,9 @@ pub(super) fn validate(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zengpu_shader::{ZslShader, zsl};
+    use zengpu_shader::{ZslShader, zsl_shader};
 
-    const MIXED: ZslShader = zsl!(
+    const MIXED: ZslShader = zsl_shader!(
         @workgroup_size(32)
         kernel mixed(a: device buffer<f16>, b: device buffer<f16>, ia: device buffer<u32>, ib: device buffer<u32>, out: device mut buffer<f32>, oi: device mut buffer<i32>) {
             let fa: frag<f16, 16, 16, a> = frag_load_a(a, 0, 16)

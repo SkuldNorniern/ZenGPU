@@ -5,7 +5,8 @@ use crate::ir::Occupancy;
 const MAX_PRIVATE_ARRAY: u64 = 1024;
 
 impl<'a> Parser<'a> {
-    pub(super) fn parse_shader(&mut self) -> Result<Shader, ParseError> {
+    /// At least one entry.
+    pub(super) fn parse_items(&mut self) -> Result<Vec<Item>, ParseError> {
         if self.eat_kw("module") {
             self.ident()?;
             while self.eat(&Tok::Dot) {
@@ -13,14 +14,27 @@ impl<'a> Parser<'a> {
             }
         }
 
-        while self.at_kw("push") {
-            self.parse_push_block()?;
+        let mut items: Vec<Item> = Vec::new();
+        while items.is_empty() || self.peek().is_some() {
+            if self.at_kw("push") {
+                self.parse_push_block()?;
+            } else if self.at_kw("fn") {
+                self.parse_fn_item()?;
+            } else {
+                let item = self.parse_entry()?;
+                if items.iter().any(|other| other.name == item.name) {
+                    return Err(ParseError {
+                        msg: format!("duplicate entry point `{}`", item.name),
+                        at: Some(item.at),
+                    });
+                }
+                items.push(item);
+            }
         }
+        Ok(items)
+    }
 
-        while self.at_kw("fn") {
-            self.parse_fn_item()?;
-        }
-
+    fn parse_entry(&mut self) -> Result<Item, ParseError> {
         let mut local_size = [1u32, 1, 1];
         let mut occupancy = Occupancy::default();
         let mut backends: Vec<Backend> = Vec::new();
@@ -76,7 +90,7 @@ impl<'a> Parser<'a> {
                     self.expect(&Tok::RParen, "`)` closing @backends")?;
                 }
                 other => {
-                    return self.err(format!(
+                    return self.err_last(format!(
                         "unknown attribute `@{other}`; expected @workgroup_size, @launch_bounds, @waves_per_eu, @min_blocks, @cu_mode or @backends"
                     ));
                 }
@@ -92,27 +106,37 @@ impl<'a> Parser<'a> {
             }
         }
 
-        let shader = if self.eat_kw("kernel") {
-            let name = self.ident()?;
-            Shader::Compute(self.parse_kernel_rest(name, local_size, occupancy)?)
-        } else if self.eat_kw("vertex") {
-            let _name = self.ident()?;
-            Shader::Graphics(self.parse_graphics_rest(false)?)
-        } else if self.eat_kw("fragment") {
-            let _name = self.ident()?;
-            Shader::Graphics(self.parse_graphics_rest(true)?)
-        } else {
-            return self.err("expected `kernel`, `vertex`, or `fragment`");
+        let mut vis = String::new();
+        if self.eat_kw("pub") {
+            vis.push_str("pub");
+            if self.eat(&Tok::LParen) {
+                vis = format!("pub({})", self.ident()?);
+                self.expect(&Tok::RParen, "`)` after `pub(`")?;
+            }
+        }
+        let stage = match self.peek() {
+            Some(Tok::Ident(s)) if ["kernel", "vertex", "fragment"].contains(&s.as_str()) => {
+                s.clone()
+            }
+            _ => return self.err("expected `kernel`, `vertex`, or `fragment`"),
         };
-        Ok(match shader {
-            Shader::Compute(mut m) => {
-                m.backends = backends;
-                Shader::Compute(m)
-            }
-            Shader::Graphics(mut m) => {
-                m.backends = backends;
-                Shader::Graphics(m)
-            }
+        self.pos += 1;
+        let at = self.span().unwrap_or_default();
+        let name = self.ident()?;
+        let shader = if stage == "kernel" {
+            let mut m = self.parse_kernel_rest(name.clone(), local_size, occupancy)?;
+            m.backends = backends;
+            Shader::Compute(m)
+        } else {
+            let mut m = self.parse_graphics_rest(stage == "fragment")?;
+            m.backends = backends;
+            Shader::Graphics(m)
+        };
+        Ok(Item {
+            name,
+            vis,
+            at,
+            shader,
         })
     }
 
@@ -125,6 +149,7 @@ impl<'a> Parser<'a> {
         let mut ctx = Ctx {
             buffers: HashMap::new(),
             scalars: HashMap::new(),
+            bare: HashSet::new(),
             push_param: None,
             id_param: None,
             locals: HashMap::new(),
@@ -164,10 +189,6 @@ impl<'a> Parser<'a> {
             })
             .collect();
 
-        if self.pos != self.toks.len() {
-            return self.err("unexpected trailing tokens after kernel");
-        }
-
         let locals = ctx.locals_order;
 
         let body: Vec<IrStmt> = body
@@ -187,7 +208,7 @@ impl<'a> Parser<'a> {
                 locals,
                 body,
             },
-            types: mem::replace(&mut self.types, TypeArena::new()),
+            types: self.types.clone(),
             backends: Vec::new(),
         })
     }
@@ -254,6 +275,7 @@ impl<'a> Parser<'a> {
         let mut ctx = Ctx {
             buffers: HashMap::new(),
             scalars: HashMap::new(),
+            bare: HashSet::new(),
             push_param: None,
             id_param: None,
             locals: HashMap::new(),
@@ -305,6 +327,12 @@ impl<'a> Parser<'a> {
         let mut params = Vec::new();
         while !self.eat(&Tok::RParen) {
             let name = self.ident()?;
+            if ctx.bare.contains(&name)
+                || ctx.buffers.contains_key(&name)
+                || ctx.textures.contains_key(&name)
+            {
+                return self.err_last(format!("duplicate parameter `{name}`"));
+            }
             self.expect(&Tok::Colon, "`:` after param name")?;
             self.parse_param_type(ctx, &name, &mut params)?;
             self.eat(&Tok::Comma);

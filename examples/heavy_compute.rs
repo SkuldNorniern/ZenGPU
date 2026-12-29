@@ -4,13 +4,13 @@ use std::time::Instant;
 
 use zengpu::{
     AdapterRequest, BackendPreference, BufferDesc, BufferUsage, CheckedBindings, Instance,
-    MemoryUsage, PowerPreference, ZslShader, as_bytes, as_bytes_mut, zsl,
+    MemoryUsage, PowerPreference, ZslShader, as_bytes, as_bytes_mut, zsl_shader,
 };
 
 /// Naive f32 SGEMM, one thread per output, 16x16 workgroup.
 ///
 /// A reference for tiled kernels, not a performance target.
-const SGEMM: ZslShader = zsl!(
+const SGEMM: ZslShader = zsl_shader!(
     push P { m: u32, n: u32, k: u32 }
     @workgroup_size(16, 16, 1)
     kernel sgemm(

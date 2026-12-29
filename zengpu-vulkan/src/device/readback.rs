@@ -456,7 +456,7 @@ mod tests {
         DispatchOp, Format, GpuDevice, GpuInstance, Op, TexDim, TextureDesc, TextureHandle,
         TextureUsage, TextureWrite, TimingDetail,
     };
-    use zengpu_shader::{ZslShader, zsl};
+    use zengpu_shader::{ZslShader, zsl_shader};
 
     use super::*;
     use crate::instance::VulkanInstance;
@@ -685,7 +685,7 @@ mod tests {
 
     #[test]
     fn a_read_sees_a_queued_write_and_an_earlier_timed_dispatch() {
-        const PAINT: ZslShader = zsl!(
+        const PAINT: ZslShader = zsl_shader!(
             @workgroup_size(8, 8)
             kernel paint(src: image, dst: image, id: global_id) {
                 let x = id.x

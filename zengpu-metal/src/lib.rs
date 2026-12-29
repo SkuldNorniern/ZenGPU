@@ -1,6 +1,6 @@
 //! ZenGPU Apple Metal backend: graphics and compute on macOS and iOS.
 //!
-//! Shaders come from ZSL (`zsl!(..).msl`). Bindings follow ZSL's MSL: push constants at
+//! Shaders come from ZSL (`zsl_shader!(..).msl`). Bindings follow ZSL's MSL: push constants at
 //! `[[buffer(16)]]`, the bindless texture table at `[[buffer(17)]]` for graphics; buffers then push
 //! constants for compute. Vertex shaders flip clip-space y, so a ZSL shader draws as on Vulkan.
 //!
@@ -77,9 +77,9 @@ mod tests {
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     fn metal_saxpy() {
         use zengpu_hal::{Bindings, ComputePipelineDesc};
-        use zengpu_shader::{ZslShader, zsl};
+        use zengpu_shader::{ZslShader, zsl_shader};
 
-        const SAXPY: ZslShader = zsl!(
+        const SAXPY: ZslShader = zsl_shader!(
             push P { n: u32, alpha: f32 }
             @workgroup_size(64)
             kernel saxpy(x: device buffer<f32>, y: device mut buffer<f32>, p: P, id: global_id) {
@@ -127,9 +127,9 @@ mod tests {
     fn precise_math_keeps_nan_signed_zeros_and_division() {
         use std::hint::black_box;
         use zengpu_hal::{Bindings, ComputePipelineDesc, MathMode};
-        use zengpu_shader::{ZslShader, zsl};
+        use zengpu_shader::{ZslShader, zsl_shader};
 
-        const EDGES: ZslShader = zsl!(
+        const EDGES: ZslShader = zsl_shader!(
             @workgroup_size(1)
             kernel edges(x: device buffer<f32>, out: device mut buffer<f32>, id: global_id) {
                 out[0] = 0.0
@@ -187,9 +187,9 @@ mod tests {
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     fn u64_atomic_max_reads_back_the_packed_winner_or_is_refused() {
         use zengpu_hal::{Bindings, BufferUsage, ComputePipelineDesc, Features, MemoryUsage};
-        use zengpu_shader::{ZslShader, zsl};
+        use zengpu_shader::{ZslShader, zsl_shader};
 
-        const PACK: ZslShader = zsl!(
+        const PACK: ZslShader = zsl_shader!(
             @workgroup_size(64)
             kernel pack(best: device mut buffer<u64>, depth: device buffer<u32>, id: global_id) {
                 let packed = (u64(depth[id.x]) << 32) | u64(id.x)
@@ -266,9 +266,9 @@ mod tests {
             Bindings, BufferUsage, ComputePipelineDesc, DispatchOp, GpuDevice, GraphicsDevice,
             MemoryUsage, Op, Queue,
         };
-        use zengpu_shader::{ZslShader, zsl};
+        use zengpu_shader::{ZslShader, zsl_shader};
 
-        const SPIN: ZslShader = zsl!(
+        const SPIN: ZslShader = zsl_shader!(
             @workgroup_size(64)
             kernel spin(out: device mut buffer<f32>, id: global_id) {
                 let x = f32(id.x)
@@ -346,9 +346,9 @@ mod tests {
             Bindings, BufferCopyOp, BufferUsage, ComputePipelineDesc, DispatchOp,
             IndirectDispatchOp, MemoryUsage, Op, Queue,
         };
-        use zengpu_shader::{ZslShader, zsl};
+        use zengpu_shader::{ZslShader, zsl_shader};
 
-        const WRITE_ARGS: ZslShader = zsl!(
+        const WRITE_ARGS: ZslShader = zsl_shader!(
             @workgroup_size(64)
             kernel write_args(a: device mut buffer<u32>, id: global_id) {
                 if id.x == 0 {
@@ -358,7 +358,7 @@ mod tests {
                 }
             }
         );
-        const COUNT: ZslShader = zsl!(
+        const COUNT: ZslShader = zsl_shader!(
             @workgroup_size(64)
             kernel count(n: device mut buffer<u32>, id: global_id) {
                 let before = atomic_add(n, 0, 1)
@@ -442,9 +442,9 @@ mod tests {
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     fn too_many_bindings_is_an_error() {
         use zengpu_hal::{Bindings, ComputePipelineDesc};
-        use zengpu_shader::{ZslShader, zsl};
+        use zengpu_shader::{ZslShader, zsl_shader};
 
-        const FILL: ZslShader = zsl!(
+        const FILL: ZslShader = zsl_shader!(
             push P { v: f32 }
             @workgroup_size(1)
             kernel fill(y: device mut buffer<f32>, p: P) {
@@ -578,9 +578,9 @@ mod tests {
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     fn shift_counts_mask_to_the_width() {
         use zengpu_hal::{Bindings, BufferUsage, ComputePipelineDesc, MemoryUsage};
-        use zengpu_shader::{ZslShader, zsl};
+        use zengpu_shader::{ZslShader, zsl_shader};
 
-        const SHIFTS: ZslShader = zsl!(
+        const SHIFTS: ZslShader = zsl_shader!(
             @workgroup_size(1)
             kernel shifts(src: device buffer<u32>, out: device mut buffer<u32>, id: global_id) {
                 let x = src[0]
@@ -645,9 +645,9 @@ mod tests {
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     fn integer_and_rounding_builtins_match_the_host() {
         use zengpu_hal::{Bindings, BufferUsage, ComputePipelineDesc, MemoryUsage};
-        use zengpu_shader::{ZslShader, zsl};
+        use zengpu_shader::{ZslShader, zsl_shader};
 
-        const OPS: ZslShader = zsl!(
+        const OPS: ZslShader = zsl_shader!(
             @workgroup_size(64)
             kernel ops(xs: device buffer<i32>, fs: device buffer<f32>, o: device mut buffer<u32>, id: global_id) {
                 let i = id.x
@@ -748,9 +748,9 @@ mod tests {
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     fn fragment_elements_follow_their_mapping() {
         use zengpu_hal::{Bindings, BufferUsage, ComputePipelineDesc, MemoryUsage};
-        use zengpu_shader::{ZslShader, zsl};
+        use zengpu_shader::{ZslShader, zsl_shader};
 
-        const FRAG: ZslShader = zsl!(
+        const FRAG: ZslShader = zsl_shader!(
             @workgroup_size(32)
             kernel frag_map(src: device buffer<f32>, out: device mut buffer<f32>, bad: device mut buffer<u32>) {
                 let c: frag<f32, 16, 16, acc> = frag_load_acc(src, 0, 16)
@@ -816,9 +816,9 @@ mod tests {
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     fn integer_mma_is_exact() {
         use zengpu_hal::{Bindings, BufferUsage, ComputePipelineDesc, MemoryUsage};
-        use zengpu_shader::{ZslShader, zsl};
+        use zengpu_shader::{ZslShader, zsl_shader};
 
-        const IMMA: ZslShader = zsl!(
+        const IMMA: ZslShader = zsl_shader!(
             @workgroup_size(32)
             kernel imma(a: device buffer<u32>, b: device buffer<u32>, c: device buffer<i32>, out: device mut buffer<i32>, big: device mut buffer<i32>) {
                 let fa: frag<i8, 16, 16, a> = frag_load_a(a, 0, 16)
@@ -930,9 +930,9 @@ mod tests {
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     fn half_fragments_load_from_f32_shared() {
         use zengpu_hal::{Bindings, ComputePipelineDesc};
-        use zengpu_shader::{ZslShader, zsl};
+        use zengpu_shader::{ZslShader, zsl_shader};
 
-        const STAGED: ZslShader = zsl!(
+        const STAGED: ZslShader = zsl_shader!(
             @workgroup_size(32)
             kernel staged(src: device buffer<f32>, out: device mut buffer<f32>, out_t: device mut buffer<f32>, id: global_id) {
                 shared s: array<f32, 256>
@@ -995,9 +995,9 @@ mod tests {
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     fn f32_fragments_multiply_in_f32() {
         use zengpu_hal::{Bindings, ComputePipelineDesc, DType};
-        use zengpu_shader::{ZslShader, zsl};
+        use zengpu_shader::{ZslShader, zsl_shader};
 
-        const F32_MMA: ZslShader = zsl!(
+        const F32_MMA: ZslShader = zsl_shader!(
             @workgroup_size(32)
             kernel f32_mma(src: device buffer<f32>, out: device mut buffer<f32>, out_t: device mut buffer<f32>, id: global_id) {
                 shared s: array<f32, 256>
@@ -1080,9 +1080,9 @@ mod tests {
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     fn metal_vec_add_multi_threadgroup() {
         use zengpu_hal::{Bindings, ComputePipelineDesc};
-        use zengpu_shader::{ZslShader, zsl};
+        use zengpu_shader::{ZslShader, zsl_shader};
 
-        const ADD: ZslShader = zsl!(
+        const ADD: ZslShader = zsl_shader!(
             push P { n: u32 }
             @workgroup_size(256)
             kernel add(a: device buffer<f32>, b: device buffer<f32>, out: device mut buffer<f32>, p: P, id: global_id) {
@@ -1247,9 +1247,9 @@ mod tests {
             Bindings, BufferCopyOp, BufferUsage, ComputePipelineDesc, DispatchOp, MemoryUsage, Op,
             Queue,
         };
-        use zengpu_shader::{ZslShader, zsl};
+        use zengpu_shader::{ZslShader, zsl_shader};
 
-        const INC: ZslShader = zsl!(
+        const INC: ZslShader = zsl_shader!(
             push P { n: u32 }
             @workgroup_size(64)
             kernel inc(data: device mut buffer<u32>, p: P, id: global_id) {
@@ -1347,7 +1347,7 @@ mod graphics_tests {
         TextureHandle, TextureUsage, VertexAttribute, VertexFormat, VertexLayout, Viewport,
         ViewportScissor,
     };
-    use zengpu_shader::{ZslShader, zsl};
+    use zengpu_shader::{ZslShader, zsl_shader};
 
     const RED: [u8; 4] = [255, 0, 0, 255];
     const BLACK: [u8; 4] = [0, 0, 0, 255];
@@ -1642,14 +1642,14 @@ mod graphics_tests {
         }
     }
 
-    const FULL_RED_VS: ZslShader = zsl!(
+    const FULL_RED_VS: ZslShader = zsl_shader!(
         vertex vs(vi: vertex_index) -> f32x4 {
             let corner = f32x2(f32((26 >> vi) & 1), f32((52 >> vi) & 1))
             f32x4(corner.x * 4.0 - 1.0, corner.y * 4.0 - 1.0, 0.0, 1.0)
         }
     );
 
-    const RED_FS: ZslShader = zsl!(
+    const RED_FS: ZslShader = zsl_shader!(
         fragment fs() -> f32x4 { f32x4(1.0, 0.0, 0.0, 1.0) }
     );
 
@@ -1700,7 +1700,7 @@ mod graphics_tests {
 
     #[test]
     fn indirect_count_draws_follow_the_gpu_count() {
-        const POS_VS: ZslShader = zsl!(
+        const POS_VS: ZslShader = zsl_shader!(
             vertex vs(@location(0) pos: f32x2) -> f32x4 { f32x4(pos, 0.0, 1.0) }
         );
         let Some(dev) = open() else { return };
@@ -1786,13 +1786,13 @@ mod graphics_tests {
 
     #[test]
     fn each_fragment_counts_once_through_an_atomic() {
-        const FULL_VS: ZslShader = zsl!(
+        const FULL_VS: ZslShader = zsl_shader!(
             vertex vs(vi: vertex_index, hits: device mut buffer<u32>) -> f32x4 {
                 let corner = f32x2(f32((26 >> vi) & 1), f32((52 >> vi) & 1))
                 f32x4(corner.x * 4.0 - 1.0, corner.y * 4.0 - 1.0, 0.0, 1.0)
             }
         );
-        const COUNT_FS: ZslShader = zsl!(
+        const COUNT_FS: ZslShader = zsl_shader!(
             fragment fs(hits: device mut buffer<u32>) -> f32x4 {
                 atomic_add(hits, 0u, 1u)
                 f32x4(1.0, 0.0, 0.0, 1.0)
@@ -1836,12 +1836,12 @@ mod graphics_tests {
 
     #[test]
     fn graphics_shaders_read_and_store_buffers() {
-        const FROM_BUFFER_VS: ZslShader = zsl!(
+        const FROM_BUFFER_VS: ZslShader = zsl_shader!(
             vertex vs(vi: vertex_index, xy: device buffer<f32>, tint: device buffer<f32>, hits: device mut buffer<u32>) -> f32x4 {
                 f32x4(xy[vi * 2u], xy[vi * 2u + 1u], 0.0, 1.0)
             }
         );
-        const TINT_FS: ZslShader = zsl!(
+        const TINT_FS: ZslShader = zsl_shader!(
             push P { slot: u32 }
             fragment fs(xy: device buffer<f32>, tint: device buffer<f32>, hits: device mut buffer<u32>, p: P) -> f32x4 {
                 hits[p.slot] = 7u;
@@ -1900,7 +1900,7 @@ mod graphics_tests {
 
     #[test]
     fn clip_space_y_points_down() {
-        const TOP_HALF: ZslShader = zsl!(
+        const TOP_HALF: ZslShader = zsl_shader!(
             vertex vs(vi: vertex_index) -> f32x4 {
                 let corner = f32x2(f32((26 >> vi) & 1), f32((52 >> vi) & 1))
                 f32x4(corner.x * 2.0 - 1.0, corner.y - 1.0, 0.0, 1.0)
@@ -2025,13 +2025,13 @@ mod graphics_tests {
     /// Texture picked by a push slot: the top-left texel lands at the top left.
     #[test]
     fn samples_the_texture_table_through_push_constants() {
-        const QUAD_VS: ZslShader = zsl!(
+        const QUAD_VS: ZslShader = zsl_shader!(
             vertex vs(vi: vertex_index) -> (f32x4, f32x2) {
                 let corner = f32x2(f32((26 >> vi) & 1), f32((52 >> vi) & 1))
                 (f32x4(corner * 2.0 - 1.0, 0.0, 1.0), corner)
             }
         );
-        const SAMPLE_FS: ZslShader = zsl!(
+        const SAMPLE_FS: ZslShader = zsl_shader!(
             push P { slot: u32 }
             fragment fs(@location(0) uv: f32x2, tex: textures, p: P) -> f32x4 {
                 tex[p.slot].sample(uv)
@@ -2097,13 +2097,13 @@ mod graphics_tests {
     /// A `float2` followed by a texture slot is a 16-byte struct fed from 12 bytes.
     #[test]
     fn texture_indices_follow_scalars_in_the_push_block() {
-        const QUAD_VS: ZslShader = zsl!(
+        const QUAD_VS: ZslShader = zsl_shader!(
             vertex vs(vi: vertex_index) -> (f32x4, f32x2) {
                 let corner = f32x2(f32((26 >> vi) & 1), f32((52 >> vi) & 1))
                 (f32x4(corner * 2.0 - 1.0, 0.0, 1.0), corner)
             }
         );
-        const TINTED_FS: ZslShader = zsl!(
+        const TINTED_FS: ZslShader = zsl_shader!(
             push P { tint: f32x2, slot: u32 }
             fragment fs(@location(0) uv: f32x2, tex: textures, p: P) -> f32x4 {
                 tex[p.slot].sample(uv) * f32x4(p.tint.x, p.tint.y, 1.0, 1.0)
@@ -2157,13 +2157,13 @@ mod graphics_tests {
     /// Tier 1 remaps high public IDs to the draw-local resource set.
     #[test]
     fn tier1_texture_indices_follow_scalars_in_the_push_block() {
-        const QUAD_VS: ZslShader = zsl!(
+        const QUAD_VS: ZslShader = zsl_shader!(
             vertex vs(vi: vertex_index) -> (f32x4, f32x2) {
                 let corner = f32x2(f32((26 >> vi) & 1), f32((52 >> vi) & 1))
                 (f32x4(corner * 2.0 - 1.0, 0.0, 1.0), corner)
             }
         );
-        const TINTED_FS: ZslShader = zsl!(
+        const TINTED_FS: ZslShader = zsl_shader!(
             push P { tint: f32x2, slot: u32 }
             fragment fs(@location(0) uv: f32x2, tex: textures, p: P) -> f32x4 {
                 tex[p.slot].sample(uv) * f32x4(p.tint.x, p.tint.y, 1.0, 1.0)
@@ -2224,7 +2224,7 @@ mod graphics_tests {
     /// Indexed draws honour the instance range: two instances fill the target.
     #[test]
     fn indexed_draws_draw_every_instance() {
-        const HALF_VS: ZslShader = zsl!(
+        const HALF_VS: ZslShader = zsl_shader!(
             vertex vs(@location(0) left: f32, vi: vertex_index) -> f32x4 {
                 let corner = f32x2(f32((26 >> vi) & 1), f32((52 >> vi) & 1))
                 f32x4(left + corner.x, corner.y * 2.0 - 1.0, 0.0, 1.0)
@@ -2270,13 +2270,13 @@ mod graphics_tests {
 
     #[test]
     fn alpha_blends_over_the_clear_colour() {
-        const FULL_VS: ZslShader = zsl!(
+        const FULL_VS: ZslShader = zsl_shader!(
             vertex vs(vi: vertex_index) -> f32x4 {
                 let corner = f32x2(f32((26 >> vi) & 1), f32((52 >> vi) & 1))
                 f32x4(corner * 2.0 - 1.0, 0.0, 1.0)
             }
         );
-        const HALF_RED_FS: ZslShader = zsl!(
+        const HALF_RED_FS: ZslShader = zsl_shader!(
             fragment fs() -> f32x4 { f32x4(1.0, 0.0, 0.0, 0.5) }
         );
         let Some(dev) = open() else { return };
@@ -2317,14 +2317,14 @@ mod graphics_tests {
 
     #[test]
     fn depth_test_keeps_the_nearest() {
-        const DEPTH_VS: ZslShader = zsl!(
+        const DEPTH_VS: ZslShader = zsl_shader!(
             push P { z: f32, r: f32, g: f32, b: f32 }
             vertex vs(vi: vertex_index, p: P) -> (f32x4, f32x4) {
                 let corner = f32x2(f32((26 >> vi) & 1), f32((52 >> vi) & 1))
                 (f32x4(corner * 2.0 - 1.0, p.z, 1.0), f32x4(p.r, p.g, p.b, 1.0))
             }
         );
-        const COLOR_FS: ZslShader = zsl!(
+        const COLOR_FS: ZslShader = zsl_shader!(
             fragment fs(@location(0) c: f32x4) -> f32x4 { c }
         );
         let Some(dev) = open() else { return };
@@ -2389,13 +2389,13 @@ mod graphics_tests {
     /// depth table. Cleared to 0.5 and compared `LessEqual`: 0.1 passes, 0.9 fails.
     #[test]
     fn depth_drawn_in_one_pass_compares_in_the_next() {
-        const QUAD_VS: ZslShader = zsl!(
+        const QUAD_VS: ZslShader = zsl_shader!(
             vertex vs(vi: vertex_index) -> (f32x4, f32x2) {
                 let corner = f32x2(f32((26 >> vi) & 1), f32((52 >> vi) & 1))
                 (f32x4(corner * 2.0 - 1.0, 0.0, 1.0), corner)
             }
         );
-        const COMPARE_FS: ZslShader = zsl!(
+        const COMPARE_FS: ZslShader = zsl_shader!(
             push P { slot: u32, dref: f32 }
             fragment fs(@location(0) uv: f32x2, tex: textures, p: P) -> f32x4 {
                 f32x4(tex[p.slot].sample_compare(uv, p.dref), 0.0, 0.0, 1.0)
@@ -2491,7 +2491,7 @@ mod graphics_tests {
     fn compute_chains_texture_passes() {
         use zengpu_hal::{ComputePipelineDesc, DispatchOp, GpuDevice, Op, Queue};
 
-        const INVERT: ZslShader = zsl!(
+        const INVERT: ZslShader = zsl_shader!(
             push P { w: u32, h: u32 }
             @workgroup_size(8, 8)
             kernel invert(src: texture, dst: image, p: P, id: global_id) {
@@ -2502,7 +2502,7 @@ mod graphics_tests {
                 }
             }
         );
-        const COMBINE: ZslShader = zsl!(
+        const COMBINE: ZslShader = zsl_shader!(
             @workgroup_size(8, 8)
             kernel combine(inv: image, smooth: texture, out: image, id: global_id) {
                 let x = id.x
@@ -2637,7 +2637,7 @@ mod graphics_tests {
     /// Metal records no compute between passes, so the submit says so.
     #[test]
     fn compute_in_a_list_fails_the_submit() {
-        const NOOP: ZslShader = zsl!(
+        const NOOP: ZslShader = zsl_shader!(
             @workgroup_size(1)
             kernel noop(id: global_id) {
             }
@@ -2744,9 +2744,9 @@ mod graphics_tests {
     fn a_layer_view_writes_its_level_and_layer_alone() {
         use std::time::Duration;
         use zengpu_hal::{Bindings, ComputePipelineDesc, TextureRead, TextureRegion};
-        use zengpu_shader::{ZslShader, zsl};
+        use zengpu_shader::{ZslShader, zsl_shader};
 
-        const FILL: ZslShader = zsl!(
+        const FILL: ZslShader = zsl_shader!(
             push P { red: f32 }
             @workgroup_size(1)
             kernel fill(dst: image, p: P, id: global_id) {

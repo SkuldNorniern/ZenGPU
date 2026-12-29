@@ -20,6 +20,7 @@ mod desc;
 mod device;
 mod error;
 mod graphics;
+mod half;
 mod handle;
 mod in_flight;
 mod owned;
@@ -44,6 +45,7 @@ pub use graphics::{
     Acquire, ColorAttachment, DepthAttachment, Frame, GraphicsDevice, LoadOp, RenderCommands,
     RenderPassDesc, Surface, ViewportScissor,
 };
+pub use half::{Bf16, F16};
 pub use point::{Point, Queue, Timeline, Timelines};
 pub use request::{
     AdapterRequest, DeviceLimits, DeviceRequest, FormatCaps, HalCapabilities, MemoryBudget,

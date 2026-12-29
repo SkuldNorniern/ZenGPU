@@ -315,7 +315,7 @@ impl<'a> Parser<'a> {
                     }
                     if ctx.push_param.as_deref() == Some(name.as_str()) {
                         if !ctx.scalars.contains_key(&field) {
-                            return self.err(format!("push struct has no field `{field}`"));
+                            return self.err_last(format!("push struct has no field `{field}`"));
                         }
                         return Ok(IrExpr::ScalarParam(field));
                     }
@@ -325,7 +325,7 @@ impl<'a> Parser<'a> {
                             "y" => 1,
                             "z" => 2,
                             other => {
-                                return self.err(format!(
+                                return self.err_last(format!(
                                     "`global_id` has no field `.{other}`; use .x/.y/.z"
                                 ));
                             }
@@ -397,8 +397,10 @@ impl<'a> Parser<'a> {
                         return self.err(format!("`{name}` is an array; index it as `{name}[i]`"));
                     }
                     Ok(IrExpr::Local(name))
+                } else if ctx.bare.contains(&name) {
+                    Ok(IrExpr::ScalarParam(name))
                 } else {
-                    self.err(format!("unknown identifier `{name}`"))
+                    self.err_last(format!("unknown identifier `{name}`"))
                 }
             }
             _ => self.err("expected an expression"),

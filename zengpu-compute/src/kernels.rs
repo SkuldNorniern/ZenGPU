@@ -2,10 +2,10 @@
 //! summing the slices of a split reduction. Each thread takes eight neighbouring elements; launch
 //! `ceil(n / 8)` threads in workgroups of 256.
 
-use zengpu_shader::{ZslShader, zsl};
+use zengpu_shader::{ZslShader, zsl_shader};
 
 /// `y[i] = x[i]` rounded to f16, for `i < n`.
-pub const TO_F16: ZslShader = zsl!(
+pub const TO_F16: ZslShader = zsl_shader!(
     push P { n: u32 }
     @workgroup_size(256)
     kernel to_f16(x: device buffer<f32>, y: device mut buffer<f16>, p: P, id: global_id) {
@@ -26,7 +26,7 @@ pub const TO_F16: ZslShader = zsl!(
 );
 
 /// `y[i] = f16(act(gate[i]) * up[i])` for `i < n`, `act` silu when `gelu` is 0, else tanh gelu.
-pub const GLU_F16: ZslShader = zsl!(
+pub const GLU_F16: ZslShader = zsl_shader!(
     push P { n: u32, gelu: u32 }
     @workgroup_size(256)
     kernel glu_f16(gate: device buffer<f32>, up: device buffer<f32>, y: device mut buffer<f16>, p: P, id: global_id) {
@@ -55,7 +55,7 @@ pub const GLU_F16: ZslShader = zsl!(
 );
 
 /// `y[i] += part[k * n + i]` over `k < parts`, in order of `k`, for `i < n`.
-pub const SUM_SLICES: ZslShader = zsl!(
+pub const SUM_SLICES: ZslShader = zsl_shader!(
     push P { n: u32, parts: u32 }
     @workgroup_size(256)
     kernel sum_slices(y: device mut buffer<f32>, part: device buffer<f32>, p: P, id: global_id) {
@@ -74,7 +74,7 @@ pub const SUM_SLICES: ZslShader = zsl!(
 );
 
 /// [`SUM_SLICES`] that also writes the sums to `half` as f16.
-pub const SUM_SLICES_F16: ZslShader = zsl!(
+pub const SUM_SLICES_F16: ZslShader = zsl_shader!(
     push P { n: u32, parts: u32 }
     @workgroup_size(256)
     kernel sum_slices_f16(y: device mut buffer<f32>, part: device buffer<f32>, half: device mut buffer<f16>, p: P, id: global_id) {

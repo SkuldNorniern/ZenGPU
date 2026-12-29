@@ -11,11 +11,11 @@
 //! | `cuda`    | no      | CUDA Driver API backend (NVIDIA, compute only). |
 //! | `cpu`     | no      | CPU reference backend for conformance tests. |
 //! | `hip`     | no      | HIP/ROCm backend (AMD, compute only). |
-//! | `zsl-runtime` | no  | Kernels built at runtime: `zsl!` kernels with parameters changed, or ZSL text. |
+//! | `zsl-runtime` | no  | Kernels built at runtime: kernels with parameters changed, or ZSL text. |
 //!
 //! # Backends
 //!
-//! [`native`] is Metal on macOS, Vulkan elsewhere. One `zsl!` shader serves both
+//! [`native`] is Metal on macOS, Vulkan elsewhere. One [`zsl_shader!`] serves both
 //! through [`native::shader`].
 //! Use [`Device::as_vulkan`] for swapchain and frame-graph work, and `Device::as_cpu` for the
 //! CPU conformance oracle.
@@ -23,26 +23,28 @@
 //! [`metal`], `hip`.
 //!
 //! ```no_run
-//! use zengpu::{Instance, AdapterRequest, BufferDesc, BufferUsage, MemoryUsage};
+//! use zengpu::{AdapterRequest, Buffer, Instance, zsl};
 //!
-//! # #[cfg(feature = "vulkan")] {
-//! // Explicitly opt in to the backends you need.
-//! let instance = Instance::builder()
-//!     .vulkan_with_surface()
-//!     .build();
+//! zsl! {
+//!     @workgroup_size(256)
+//!     kernel double(x: device mut buffer<f32>, id: global_id) {
+//!         x[id.x] = x[id.x] * 2.0
+//!     }
+//! }
 //!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! // the backends to look at
+//! let instance = Instance::builder().vulkan().build();
 //! let adapter = instance
 //!     .request_adapter(AdapterRequest::default())
-//!     .expect("no suitable GPU found");
+//!     .ok_or("no suitable GPU")?;
+//! let device = adapter.open_default()?;
 //!
-//! let device = adapter.open_default().expect("device creation failed");
-//!
-//! let buf = device.create_buffer(BufferDesc {
-//!     size:   1024,
-//!     usage:  BufferUsage::STORAGE,
-//!     memory: MemoryUsage::CpuToGpu,
-//! }).unwrap();
-//! device.write_buffer(buf, 0, &[0u8; 1024]).unwrap();
+//! let double = double::kernel(&device)?;
+//! let x = Buffer::from_slice(&device, &[1.0, 2.0, 3.0])?;
+//! double.run(x.len(), double::Args { x: &x })?;
+//! assert_eq!(x.read()?, [2.0, 4.0, 6.0]);
+//! # Ok(())
 //! # }
 //! ```
 
@@ -68,11 +70,12 @@ pub use zengpu_hal as hal;
 
 pub use zengpu_shader as shader;
 
-/// `zsl!`: compile ZSL to all backends at build time. Syntax: [`zengpu_shader::zsl`].
-pub use zengpu_shader::zsl;
+/// ZSL for every backend, compiled at build time. The language: [`zengpu_shader`].
+pub use zengpu_shader::{zsl, zsl_shader};
 
-/// Compiled shader for all backends, from [`zsl!`].
-pub use zengpu_shader::ZslShader;
+pub use zengpu_shader::{
+    Batch, Buffer, Count, DeviceRef, ItemKernel, Kernel, KernelDef, ZslShader,
+};
 
 pub use zengpu_hal::*;
 

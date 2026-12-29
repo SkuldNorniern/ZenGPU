@@ -781,8 +781,8 @@ mod tests {
     /// Shift counts mask to the width, and a literal shifted into a u64 store is a u64 shift.
     #[test]
     fn shifts_mask_the_count_and_widen_literals() {
-        use zengpu_shader::{ZslShader, zsl};
-        const SHIFTS: ZslShader = zsl!(
+        use zengpu_shader::{ZslShader, zsl_shader};
+        const SHIFTS: ZslShader = zsl_shader!(
             @workgroup_size(1)
             kernel shifts(src: device buffer<u32>, out: device mut buffer<u32>, wide: device mut buffer<u64>, id: global_id) {
                 let x = src[0]
@@ -905,8 +905,8 @@ mod tests {
 
     #[test]
     fn cooperative_pipelines_reject_incompatible_subgroups() {
-        use zengpu_shader::{ZslShader, zsl};
-        const MATRIX: ZslShader = zsl!(
+        use zengpu_shader::{ZslShader, zsl_shader};
+        const MATRIX: ZslShader = zsl_shader!(
             @workgroup_size(32)
             kernel matrix(a: device buffer<f16>, b: device buffer<f16>, out: device mut buffer<f32>) {
                 let fa: frag<f16, 16, 16, a> = frag_load_a(a, 0, 16)
@@ -1512,28 +1512,28 @@ mod tests {
     const CLEAR: [f32; 4] = [0.25, 0.5, 0.75, 1.0];
     const TEXELS: [[f32; 4]; 2] = [[0.25, 0.5, 0.75, 1.0], [1.0, 0.75, 0.5, 0.25]];
 
-    const QUAD_VS: zengpu_shader::ZslShader = zengpu_shader::zsl!(
+    const QUAD_VS: zengpu_shader::ZslShader = zengpu_shader::zsl_shader!(
         vertex vs(vi: vertex_index) -> (f32x4, f32x2) {
             let corner = f32x2(f32((26 >> vi) & 1), f32((52 >> vi) & 1))
             (f32x4(corner * 2.0 - 1.0, 0.0, 1.0), corner)
         }
     );
-    const HALF_RED_FS: zengpu_shader::ZslShader = zengpu_shader::zsl!(
+    const HALF_RED_FS: zengpu_shader::ZslShader = zengpu_shader::zsl_shader!(
         fragment fs() -> f32x4 { f32x4(1.0, 0.0, 0.0, 0.5) }
     );
-    const SAMPLE_FS: zengpu_shader::ZslShader = zengpu_shader::zsl!(
+    const SAMPLE_FS: zengpu_shader::ZslShader = zengpu_shader::zsl_shader!(
         push P { slot: u32 }
         fragment fs(@location(0) uv: f32x2, tex: textures, p: P) -> f32x4 {
             tex[p.slot].sample(uv)
         }
     );
-    const COMPARE_FS: zengpu_shader::ZslShader = zengpu_shader::zsl!(
+    const COMPARE_FS: zengpu_shader::ZslShader = zengpu_shader::zsl_shader!(
         push P { slot: u32, dref: f32 }
         fragment fs(@location(0) uv: f32x2, tex: textures, p: P) -> f32x4 {
             f32x4(tex[p.slot].sample_compare(uv, p.dref), 0.0, 0.0, 1.0)
         }
     );
-    const DEPTH_VS: zengpu_shader::ZslShader = zengpu_shader::zsl!(
+    const DEPTH_VS: zengpu_shader::ZslShader = zengpu_shader::zsl_shader!(
         push P { z: f32 }
         vertex vs(vi: vertex_index, p: P) -> f32x4 {
             let corner = f32x2(f32((26 >> vi) & 1), f32((52 >> vi) & 1))
@@ -2026,9 +2026,9 @@ mod tests {
 
     #[test]
     fn commands_out_of_place_fail_the_list() {
-        use zengpu_shader::{ZslShader, zsl};
+        use zengpu_shader::{ZslShader, zsl_shader};
 
-        const NOOP: ZslShader = zsl!(
+        const NOOP: ZslShader = zsl_shader!(
             @workgroup_size(1)
             kernel noop(id: global_id) {}
         );
@@ -2289,13 +2289,13 @@ mod tests {
     fn one_indirect_call_runs_each_draw_from_its_first_instance() {
         use zengpu_hal::{Features, IndexFormat};
 
-        const HALF_VS: zengpu_shader::ZslShader = zengpu_shader::zsl!(
+        const HALF_VS: zengpu_shader::ZslShader = zengpu_shader::zsl_shader!(
             vertex vs(vi: vertex_index, ii: instance_index) -> f32x4 {
                 let corner = f32x2(f32((26 >> vi) & 1), f32((52 >> vi) & 1))
                 f32x4(f32(ii) - 1.0 + corner.x, corner.y * 2.0 - 1.0, 0.0, 1.0)
             }
         );
-        const RED_FS: zengpu_shader::ZslShader = zengpu_shader::zsl!(
+        const RED_FS: zengpu_shader::ZslShader = zengpu_shader::zsl_shader!(
             fragment fs() -> f32x4 { f32x4(1.0, 0.0, 0.0, 1.0) }
         );
         let Some(dev) = try_graphics_device() else {
@@ -2390,10 +2390,10 @@ mod tests {
             Features, IndexFormat, StepMode, VertexAttribute, VertexFormat, VertexLayout,
         };
 
-        const POSITION_VS: zengpu_shader::ZslShader = zengpu_shader::zsl!(
+        const POSITION_VS: zengpu_shader::ZslShader = zengpu_shader::zsl_shader!(
             vertex vs(@location(0) at: f32x2) -> f32x4 { f32x4(at, 0.0, 1.0) }
         );
-        const RED_FS: zengpu_shader::ZslShader = zengpu_shader::zsl!(
+        const RED_FS: zengpu_shader::ZslShader = zengpu_shader::zsl_shader!(
             fragment fs() -> f32x4 { f32x4(1.0, 0.0, 0.0, 1.0) }
         );
         let Some(dev) = try_graphics_device() else {
@@ -2510,10 +2510,10 @@ mod tests {
     fn indexed_draws_find_their_mesh_by_offset_and_base_vertex() {
         use zengpu_hal::{IndexFormat, StepMode, VertexAttribute, VertexFormat, VertexLayout};
 
-        const POSITION_VS: zengpu_shader::ZslShader = zengpu_shader::zsl!(
+        const POSITION_VS: zengpu_shader::ZslShader = zengpu_shader::zsl_shader!(
             vertex vs(@location(0) at: f32x2) -> f32x4 { f32x4(at, 0.0, 1.0) }
         );
-        const RED_FS: zengpu_shader::ZslShader = zengpu_shader::zsl!(
+        const RED_FS: zengpu_shader::ZslShader = zengpu_shader::zsl_shader!(
             fragment fs() -> f32x4 { f32x4(1.0, 0.0, 0.0, 1.0) }
         );
         let Some(dev) = try_graphics_device() else {
@@ -2688,7 +2688,7 @@ mod tests {
 
     #[test]
     fn fragment_atomics_count_overdraw_into_a_u32_buffer() {
-        const COUNT_FS: zengpu_shader::ZslShader = zengpu_shader::zsl!(
+        const COUNT_FS: zengpu_shader::ZslShader = zengpu_shader::zsl_shader!(
             push P { width: u32 }
             fragment fs(pos: frag_coord, hits: device mut buffer<u32>, p: P) -> f32x4 {
                 let at = u32(pos.y) * p.width + u32(pos.x)
@@ -2710,7 +2710,7 @@ mod tests {
 
     #[test]
     fn fragment_atomics_add_signed_steps_into_an_i32_buffer() {
-        const COUNT_FS: zengpu_shader::ZslShader = zengpu_shader::zsl!(
+        const COUNT_FS: zengpu_shader::ZslShader = zengpu_shader::zsl_shader!(
             push P { width: u32 }
             fragment fs(pos: frag_coord, hits: device mut buffer<i32>, step: device buffer<i32>, p: P) -> f32x4 {
                 let at = u32(pos.y) * p.width + u32(pos.x)
@@ -2805,9 +2805,9 @@ mod tests {
 
     #[test]
     fn fragment_u64_atomic_max_keeps_the_deepest_then_highest_id_per_pixel() {
-        use zengpu_shader::{ZslShader, zsl};
+        use zengpu_shader::{ZslShader, zsl_shader};
 
-        const VIS_FS: ZslShader = zsl!(
+        const VIS_FS: ZslShader = zsl_shader!(
             push P { width: u32, depth: u32, id: u32 }
             fragment fs(pos: frag_coord, vis: device mut buffer<u64>, p: P) -> f32x4 {
                 let at = u32(pos.y) * p.width + u32(pos.x)
@@ -2837,9 +2837,9 @@ mod tests {
 
     #[test]
     fn compute_u64_atomic_max_reads_back_the_packed_winner() {
-        use zengpu_shader::{ZslShader, zsl};
+        use zengpu_shader::{ZslShader, zsl_shader};
 
-        const PACK: ZslShader = zsl!(
+        const PACK: ZslShader = zsl_shader!(
             @workgroup_size(64)
             kernel pack(best: device mut buffer<u64>, depth: device buffer<u32>, id: global_id) {
                 let packed = (u64(depth[id.x]) << 32) | u64(id.x)
@@ -3889,7 +3889,7 @@ mod tests {
 
     #[test]
     fn compute_batches_time_their_work_with_timestamps() {
-        const LOOP: zengpu_shader::ZslShader = zengpu_shader::zsl!(
+        const LOOP: zengpu_shader::ZslShader = zengpu_shader::zsl_shader!(
             @workgroup_size(64)
             kernel spin(out: device mut buffer<f32>, id: global_id) {
                 let x = f32(id.x)
@@ -4100,9 +4100,9 @@ mod tests {
     #[test]
     fn pipeline_cache_is_persisted_to_disk() {
         use std::time::{SystemTime, UNIX_EPOCH};
-        use zengpu_shader::{ZslShader, zsl};
+        use zengpu_shader::{ZslShader, zsl_shader};
 
-        const CACHE_TEST_ZSL: ZslShader = zsl!(
+        const CACHE_TEST_ZSL: ZslShader = zsl_shader!(
             @workgroup_size(1)
             kernel cache_test() {}
         );
@@ -4549,7 +4549,7 @@ mod tests {
     /// Slots of freed memory lose the device when they are read.
     #[test]
     fn a_freed_slot_reads_zeros() {
-        const LOOK_FS: zengpu_shader::ZslShader = zengpu_shader::zsl!(
+        const LOOK_FS: zengpu_shader::ZslShader = zengpu_shader::zsl_shader!(
             push P { was: u32 }
             fragment fs(@location(0) uv: f32x2, tex: textures, gone: device buffer<f32>, p: P) -> f32x4 {
                 f32x4(tex[p.was].sample(uv).r, gone[0], gone[1000], 1.0)
@@ -4740,9 +4740,9 @@ mod tests {
 
     #[test]
     fn storage_level_writes_each_mip() {
-        use zengpu_shader::{ZslShader, zsl};
+        use zengpu_shader::{ZslShader, zsl_shader};
 
-        const FILL: ZslShader = zsl!(
+        const FILL: ZslShader = zsl_shader!(
             push P { w: u32, h: u32, r: f32, g: f32, b: f32, a: f32 }
             @workgroup_size(8, 8)
             kernel fill(dst: image, p: P, id: global_id) {
@@ -4876,9 +4876,9 @@ mod tests {
 
     #[test]
     fn storage_level_slots_reusable_after_release() {
-        use zengpu_shader::{ZslShader, zsl};
+        use zengpu_shader::{ZslShader, zsl_shader};
 
-        const FILL: ZslShader = zsl!(
+        const FILL: ZslShader = zsl_shader!(
             push P { w: u32, h: u32, r: f32, g: f32, b: f32, a: f32 }
             @workgroup_size(8, 8)
             kernel fill(dst: image, p: P, id: global_id) {
@@ -4970,9 +4970,9 @@ mod tests {
 
     #[test]
     fn storage_layer_level_builds_mips_inside_an_array() {
-        use zengpu_shader::{ZslShader, zsl};
+        use zengpu_shader::{ZslShader, zsl_shader};
 
-        const DOWN: ZslShader = zsl!(
+        const DOWN: ZslShader = zsl_shader!(
             push P { w: u32, h: u32 }
             @workgroup_size(8, 8)
             kernel down(src: image, dst: image, p: P, id: global_id) {
@@ -5179,9 +5179,9 @@ mod tests {
     /// Ms per case for one device: buffer copy, compute, sampled draw, image copy, image upload.
     fn sharing_cases(device: &VulkanDevice) -> Vec<(String, f64)> {
         use zengpu_hal::BufferCopyOp;
-        use zengpu_shader::{ZslShader, zsl};
+        use zengpu_shader::{ZslShader, zsl_shader};
 
-        const SCALE: ZslShader = zsl!(
+        const SCALE: ZslShader = zsl_shader!(
             push P { len: u32 }
             @workgroup_size(64)
             kernel scale(inp: device buffer<f32>, out: device mut buffer<f32>, p: P, id: global_id) {
@@ -5392,9 +5392,9 @@ mod tests {
     fn dispatch_overhead() {
         use std::time::{Duration, Instant};
 
-        use zengpu_shader::{ZslShader, zsl};
+        use zengpu_shader::{ZslShader, zsl_shader};
 
-        const TOUCH: ZslShader = zsl!(
+        const TOUCH: ZslShader = zsl_shader!(
             @workgroup_size(64)
             kernel touch(out: device mut buffer<f32>, id: global_id) {
                 out[id.x] = 1.0
@@ -5467,15 +5467,15 @@ mod tests {
 
     #[test]
     fn pipeline_stats_order_tiny_and_heavy_kernels_when_reported() {
-        use zengpu_shader::{ZslShader, zsl};
+        use zengpu_shader::{ZslShader, zsl_shader};
 
-        const TINY: ZslShader = zsl!(
+        const TINY: ZslShader = zsl_shader!(
             @workgroup_size(64)
             kernel tiny(out: device mut buffer<f32>, id: global_id) {
                 out[id.x] = 1.0
             }
         );
-        const HEAVY: ZslShader = zsl!(
+        const HEAVY: ZslShader = zsl_shader!(
             @workgroup_size(64)
             kernel heavy(inp: device buffer<f32>, out: device mut buffer<f32>, id: global_id) {
                 let i = id.x
@@ -5543,9 +5543,9 @@ mod tests {
 
     #[test]
     fn mixed_copy_dispatch_submission_round_trips_device_local_data() {
-        use zengpu_shader::{ZslShader, zsl};
+        use zengpu_shader::{ZslShader, zsl_shader};
 
-        const DOUBLE_ZSL: ZslShader = zsl!(
+        const DOUBLE_ZSL: ZslShader = zsl_shader!(
             push P { len: u32 }
             @workgroup_size(64)
             kernel double(inp: device buffer<f32>, out: device mut buffer<f32>, p: P, id: global_id) {
@@ -5636,9 +5636,9 @@ mod tests {
 
     #[test]
     fn a_command_list_runs_compute_between_passes_in_order() {
-        use zengpu_shader::{ZslShader, zsl};
+        use zengpu_shader::{ZslShader, zsl_shader};
 
-        const READ_DEPTH: ZslShader = zsl!(
+        const READ_DEPTH: ZslShader = zsl_shader!(
             @workgroup_size(64)
             kernel read_depth(src: texture, out: device mut buffer<f32>, id: global_id) {
                 if id.x == 0 {
@@ -5646,7 +5646,7 @@ mod tests {
                 }
             }
         );
-        const WRITE_ARGS: ZslShader = zsl!(
+        const WRITE_ARGS: ZslShader = zsl_shader!(
             @workgroup_size(64)
             kernel write_args(a: device mut buffer<u32>, id: global_id) {
                 if id.x == 0 {
@@ -5656,7 +5656,7 @@ mod tests {
                 }
             }
         );
-        const COUNT: ZslShader = zsl!(
+        const COUNT: ZslShader = zsl_shader!(
             @workgroup_size(64)
             kernel count(n: device mut buffer<u32>, id: global_id) {
                 let before = atomic_add(n, 0, 1)
@@ -5788,9 +5788,9 @@ mod tests {
 
     #[test]
     fn a_dispatch_runs_as_many_groups_as_an_earlier_kernel_wrote() {
-        use zengpu_shader::{ZslShader, zsl};
+        use zengpu_shader::{ZslShader, zsl_shader};
 
-        const WRITE_ARGS: ZslShader = zsl!(
+        const WRITE_ARGS: ZslShader = zsl_shader!(
             @workgroup_size(64)
             kernel write_args(a: device mut buffer<u32>, id: global_id) {
                 if id.x == 0 {
@@ -5800,7 +5800,7 @@ mod tests {
                 }
             }
         );
-        const COUNT: ZslShader = zsl!(
+        const COUNT: ZslShader = zsl_shader!(
             @workgroup_size(64)
             kernel count(n: device mut buffer<u32>, id: global_id) {
                 let before = atomic_add(n, 0, 1)
@@ -5888,9 +5888,9 @@ mod tests {
 
     #[test]
     fn compute_chains_texture_passes_in_one_submission() {
-        use zengpu_shader::{ZslShader, zsl};
+        use zengpu_shader::{ZslShader, zsl_shader};
 
-        const INVERT: ZslShader = zsl!(
+        const INVERT: ZslShader = zsl_shader!(
             push P { w: u32, h: u32 }
             @workgroup_size(8, 8)
             kernel invert(src: texture, dst: image, p: P, id: global_id) {
@@ -5901,7 +5901,7 @@ mod tests {
                 }
             }
         );
-        const COMBINE: ZslShader = zsl!(
+        const COMBINE: ZslShader = zsl_shader!(
             @workgroup_size(8, 8)
             kernel combine(inv: image, smooth: texture, out: image, id: global_id) {
                 let x = id.x
@@ -6021,9 +6021,9 @@ mod tests {
 
     #[test]
     fn submits_chain_with_visible_writes() {
-        use zengpu_shader::{ZslShader, zsl};
+        use zengpu_shader::{ZslShader, zsl_shader};
 
-        const ADD_ZSL: ZslShader = zsl!(
+        const ADD_ZSL: ZslShader = zsl_shader!(
             push P { len: u32 }
             @workgroup_size(64)
             kernel add(a: device buffer<f32>, b: device buffer<f32>, out: device mut buffer<f32>, p: P, id: global_id) {
@@ -6031,7 +6031,7 @@ mod tests {
                 if i < p.len { out[i] = a[i] + b[i] }
             }
         );
-        const RELU_ZSL: ZslShader = zsl!(
+        const RELU_ZSL: ZslShader = zsl_shader!(
             push P { len: u32 }
             @workgroup_size(64)
             kernel relu(inp: device buffer<f32>, out: device mut buffer<f32>, p: P, id: global_id) {
@@ -6147,8 +6147,8 @@ mod tests {
     /// copied words.
     fn async_fill_then_copy(dev: &dyn GpuDevice) {
         use zengpu_hal::BufferCopyOp;
-        use zengpu_shader::{ZslShader, zsl};
-        const FILL_ZSL: ZslShader = zsl!(
+        use zengpu_shader::{ZslShader, zsl_shader};
+        const FILL_ZSL: ZslShader = zsl_shader!(
             push P { base: u32, len: u32 }
             @workgroup_size(64)
             kernel fill(out: device mut buffer<u32>, p: P, id: global_id) {
@@ -6239,9 +6239,9 @@ mod tests {
 
     #[test]
     fn dispatch_rejects_invalid_bindless_buffer_indices() {
-        use zengpu_shader::{ZslShader, zsl};
+        use zengpu_shader::{ZslShader, zsl_shader};
 
-        const FILL_ZSL: ZslShader = zsl!(
+        const FILL_ZSL: ZslShader = zsl_shader!(
             @workgroup_size(1)
             kernel fill(out: device mut buffer<f32>, id: global_id) {
                 out[id.x] = 1.0
@@ -6357,9 +6357,9 @@ mod tests {
     #[test]
     fn concurrent_dispatches_share_the_queue_safely() {
         use std::sync::{Arc, Barrier};
-        use zengpu_shader::{ZslShader, zsl};
+        use zengpu_shader::{ZslShader, zsl_shader};
 
-        const FILL_ZSL: ZslShader = zsl!(
+        const FILL_ZSL: ZslShader = zsl_shader!(
             push P { value: f32 }
             @workgroup_size(64)
             kernel fill(out: device mut buffer<f32>, p: P, id: global_id) {
@@ -6437,9 +6437,9 @@ mod tests {
 
     #[test]
     fn zsl_trigonometry_runs_through_vulkan() {
-        use zengpu_shader::{ZslShader, zsl};
+        use zengpu_shader::{ZslShader, zsl_shader};
 
-        const TRIG_ZSL: ZslShader = zsl!(
+        const TRIG_ZSL: ZslShader = zsl_shader!(
             push P { len: u32 }
             @workgroup_size(64)
             kernel trig(src: device buffer<f32>, out: device mut buffer<f32>, p: P, id: global_id) {
@@ -6504,9 +6504,9 @@ mod tests {
 
     #[test]
     fn zsl_shadowed_lets_keep_their_own_values_through_vulkan() {
-        use zengpu_shader::{ZslShader, zsl};
+        use zengpu_shader::{ZslShader, zsl_shader};
 
-        const SHADOW_ZSL: ZslShader = zsl!(
+        const SHADOW_ZSL: ZslShader = zsl_shader!(
             push P { len: u32 }
             @workgroup_size(64)
             kernel shadows(src: device buffer<f32>, out: device mut buffer<f32>, p: P, id: global_id) {
@@ -6580,9 +6580,9 @@ mod tests {
 
     #[test]
     fn zsl_inverse_trigonometry_runs_through_vulkan() {
-        use zengpu_shader::{ZslShader, zsl};
+        use zengpu_shader::{ZslShader, zsl_shader};
 
-        const ARC_ZSL: ZslShader = zsl!(
+        const ARC_ZSL: ZslShader = zsl_shader!(
             push P { len: u32 }
             @workgroup_size(64)
             kernel arcs(src: device buffer<f32>, out: device mut buffer<f32>, p: P, id: global_id) {
@@ -6647,9 +6647,9 @@ mod tests {
 
     #[test]
     fn zsl_dot4_runs_through_vulkan() {
-        use zengpu_shader::{ZslShader, zsl};
+        use zengpu_shader::{ZslShader, zsl_shader};
 
-        const DOT4_ZSL: ZslShader = zsl!(
+        const DOT4_ZSL: ZslShader = zsl_shader!(
             push P { n: u32 }
             @workgroup_size(64)
             kernel dot4(x: device buffer<i32>, y: device buffer<u32>, k: device buffer<i32>, z: device buffer<u32>, out_i: device mut buffer<i32>, out_iu: device mut buffer<i32>, out_u: device mut buffer<u32>, p: P, id: global_id) {
@@ -6955,9 +6955,9 @@ mod tests {
 
     #[test]
     fn zsl_packed_ops_run_through_vulkan() {
-        use zengpu_shader::{ZslShader, zsl};
+        use zengpu_shader::{ZslShader, zsl_shader};
 
-        const PACKED_ZSL: ZslShader = zsl!(
+        const PACKED_ZSL: ZslShader = zsl_shader!(
             push P { n: u32 }
             @workgroup_size(64)
             kernel packed(x: device buffer<u32>, y: device buffer<u32>, z: device buffer<u32>, f: device buffer<f32>, o1: device mut buffer<u32>, o2: device mut buffer<u32>, o3: device mut buffer<u32>, o4: device mut buffer<u32>, o5: device mut buffer<u32>, o6: device mut buffer<u32>, o7: device mut buffer<u32>, o8: device mut buffer<u32>, of: device mut buffer<f32>, o9: device mut buffer<u32>, o10: device mut buffer<u32>, p: P, id: global_id) {
@@ -7124,9 +7124,9 @@ mod tests {
 
     #[test]
     fn zsl_bitwise_ops_unpack_nibbles_through_vulkan() {
-        use zengpu_shader::{ZslShader, zsl};
+        use zengpu_shader::{ZslShader, zsl_shader};
 
-        const NIBBLES_ZSL: ZslShader = zsl!(
+        const NIBBLES_ZSL: ZslShader = zsl_shader!(
             push P { n: u32 }
             @workgroup_size(64)
             kernel nibbles(packed: device buffer<u32>, out: device mut buffer<u32>, p: P, id: global_id) {
@@ -7209,8 +7209,8 @@ mod tests {
 
     #[test]
     fn signed_remainders_keep_the_dividend_sign() {
-        use zengpu_shader::{ZslShader, zsl};
-        const REM: ZslShader = zsl!(
+        use zengpu_shader::{ZslShader, zsl_shader};
+        const REM: ZslShader = zsl_shader!(
             push P { len: u32 }
             @workgroup_size(32)
             kernel rem(a: device buffer<i32>, b: device buffer<i32>, out: device mut buffer<i32>, p: P, id: global_id) {
@@ -7295,9 +7295,9 @@ mod tests {
 
     #[test]
     fn zsl_scalar_features_run_through_vulkan() {
-        use zengpu_shader::{ZslShader, zsl};
+        use zengpu_shader::{ZslShader, zsl_shader};
 
-        const FEATURES_ZSL: ZslShader = zsl!(
+        const FEATURES_ZSL: ZslShader = zsl_shader!(
             @workgroup_size(32)
             kernel scalar_features(ua: device buffer<u32>, ia: device buffer<i32>, fa: device buffer<f32>, sb: device buffer<i8>, ub: device buffer<u8>, ou: device mut buffer<u32>, oi: device mut buffer<i32>, of: device mut buffer<f32>, ob: device mut buffer<i8>, oub: device mut buffer<u8>, oh: device mut buffer<i32>, oh2: device mut buffer<i32>, ofr: device mut buffer<f32>, osel: device mut buffer<i32>, id: global_id) {
                 let i = id.x
@@ -7431,9 +7431,9 @@ mod tests {
     /// `frag_load_a/b` from f32 shared: each subgroup stages its tile in f16 workgroup memory.
     #[test]
     fn zsl_frag_ab_from_shared_runs_through_vulkan() {
-        use zengpu_shader::{ZslShader, zsl};
+        use zengpu_shader::{ZslShader, zsl_shader};
 
-        const SHARED_AB_ZSL: ZslShader = zsl!(
+        const SHARED_AB_ZSL: ZslShader = zsl_shader!(
             @workgroup_size(32)
             kernel frag_shared_ab(a: device buffer<f32>, b: device buffer<f32>, c: device buffer<f32>, out: device mut buffer<f32>) {
                 shared sa: array<f32, 256>
@@ -7536,9 +7536,9 @@ mod tests {
     /// `u32x4` buffer elements on SPIR-V. Scalar tail past the last full vector.
     #[test]
     fn zsl_u32x4_copy_runs_through_vulkan() {
-        use zengpu_shader::{ZslShader, zsl};
+        use zengpu_shader::{ZslShader, zsl_shader};
 
-        const VEC_COPY_ZSL: ZslShader = zsl!(
+        const VEC_COPY_ZSL: ZslShader = zsl_shader!(
             push P { n: u32, tail: u32 }
             @workgroup_size(64)
             kernel vec_copy(src: device buffer<u32x4>, out: device mut buffer<u32x4>, words: device buffer<u32>, out_words: device mut buffer<u32>, p: P, id: global_id) {
@@ -7637,9 +7637,9 @@ mod tests {
     /// `C = A*B + C` on one 16x16x16 tile. Exercise each supported input type.
     #[test]
     fn zsl_frag_mma_runs_through_vulkan() {
-        use zengpu_shader::{ZslShader, zsl};
+        use zengpu_shader::{ZslShader, zsl_shader};
 
-        const FRAG_ZSL: ZslShader = zsl!(
+        const FRAG_ZSL: ZslShader = zsl_shader!(
             @workgroup_size(32)
             kernel frag_gemm(a: device buffer<f16>, b: device buffer<f16>, c: device buffer<f32>, out: device mut buffer<f32>, ba: device buffer<u32>, bb: device buffer<u32>, ci: device buffer<i32>, oi: device mut buffer<i32>, zout: device mut buffer<f32>) {
                 let fa: frag<f16, 16, 16, a> = frag_load_a(a, 0, 16)
@@ -7658,7 +7658,7 @@ mod tests {
             }
         );
 
-        const FLOAT_FRAG: ZslShader = zsl!(
+        const FLOAT_FRAG: ZslShader = zsl_shader!(
             @workgroup_size(32)
             kernel frag_float(a: device buffer<f16>, b: device buffer<f16>, c: device buffer<f32>, out: device mut buffer<f32>, ba: device buffer<u32>, bb: device buffer<u32>, ci: device buffer<i32>, oi: device mut buffer<i32>, zout: device mut buffer<f32>) {
                 let fa: frag<f16, 16, 16, a> = frag_load_a(a, 0, 16)
@@ -7800,9 +7800,9 @@ mod tests {
     /// Stores narrow into shared arrays on RADV (RNE for f16 and bf16).
     #[test]
     fn zsl_typed_shared_round_trips_through_vulkan() {
-        use zengpu_shader::{ZslShader, zsl};
+        use zengpu_shader::{ZslShader, zsl_shader};
 
-        const TYPED_ZSL: ZslShader = zsl!(
+        const TYPED_ZSL: ZslShader = zsl_shader!(
             @workgroup_size(32)
             kernel typed_rt(a: device buffer<f32>, ci: device buffer<i32>, ui: device buffer<u8>, ub: device buffer<u32>, oh: device mut buffer<f32>, oq: device mut buffer<i32>, ou: device mut buffer<u32>, ow: device mut buffer<f32>, on: device mut buffer<u32>) {
                 shared sh: array<f16, 256>
@@ -7976,9 +7976,9 @@ mod tests {
     /// `frag_load_a/b` load straight from f16 and i8 shared arrays, with no f16 stage.
     #[test]
     fn zsl_frag_from_typed_shared_runs_through_vulkan() {
-        use zengpu_shader::{ZslShader, zsl};
+        use zengpu_shader::{ZslShader, zsl_shader};
 
-        const SHARED_FRAG: ZslShader = zsl!(
+        const SHARED_FRAG: ZslShader = zsl_shader!(
             @workgroup_size(32)
             kernel shared_frag(a: device buffer<f16>, b: device buffer<f16>, c: device buffer<f32>, ba: device buffer<i32>, bb: device buffer<i32>, ci: device buffer<i32>, out: device mut buffer<f32>, oi: device mut buffer<i32>) {
                 shared sa: array<f16, 256>
@@ -8004,7 +8004,7 @@ mod tests {
             }
         );
 
-        const FLOAT_SHARED: ZslShader = zsl!(
+        const FLOAT_SHARED: ZslShader = zsl_shader!(
             @workgroup_size(32)
             kernel float_shared(a: device buffer<f16>, b: device buffer<f16>, c: device buffer<f32>, ba: device buffer<i32>, bb: device buffer<i32>, ci: device buffer<i32>, out: device mut buffer<f32>, oi: device mut buffer<i32>) {
                 shared sa: array<f16, 256>
@@ -8152,9 +8152,9 @@ mod tests {
     /// cooperative load.
     #[test]
     fn zsl_frag_load_b_t_runs_through_vulkan() {
-        use zengpu_shader::{ZslShader, zsl};
+        use zengpu_shader::{ZslShader, zsl_shader};
 
-        const BT_ZSL: ZslShader = zsl!(
+        const BT_ZSL: ZslShader = zsl_shader!(
             @workgroup_size(32)
             kernel frag_bt(a: device buffer<f16>, b: device buffer<f16>, c: device buffer<f32>, ba: device buffer<u32>, bb: device buffer<u32>, ci: device buffer<i32>, out: device mut buffer<f32>, oi: device mut buffer<i32>) {
                 let fa: frag<f16, 16, 16, a> = frag_load_a(a, 0, 16)
@@ -8168,7 +8168,7 @@ mod tests {
             }
         );
 
-        const FLOAT_BT: ZslShader = zsl!(
+        const FLOAT_BT: ZslShader = zsl_shader!(
             @workgroup_size(32)
             kernel float_bt(a: device buffer<f16>, b: device buffer<f16>, c: device buffer<f32>, ba: device buffer<u32>, bb: device buffer<u32>, ci: device buffer<i32>, out: device mut buffer<f32>, oi: device mut buffer<i32>) {
                 let fa: frag<f16, 16, 16, a> = frag_load_a(a, 0, 16)
@@ -8307,9 +8307,9 @@ mod tests {
     /// and tie inputs.
     #[test]
     fn zsl_bit_builtins_run_through_vulkan() {
-        use zengpu_shader::{ZslShader, zsl};
+        use zengpu_shader::{ZslShader, zsl_shader};
 
-        const BITS_ZSL: ZslShader = zsl!(
+        const BITS_ZSL: ZslShader = zsl_shader!(
             @workgroup_size(32)
             kernel bits(x: device buffer<u32>, y: device buffer<f32>, z: device buffer<f32>, lo: device mut buffer<f32>, hi: device mut buffer<f32>, packed: device mut buffer<u32>, bf: device mut buffer<f32>, bu: device mut buffer<u32>, bi: device mut buffer<i32>, sb: device mut buffer<i32>, ub: device mut buffer<u32>, id: global_id) {
                 lo[id.x] = f16_lo(x[id.x])
@@ -8503,9 +8503,9 @@ mod tests {
     /// `view` shared arrays on RADV: u32x4 stores through an f16 view, barrier, f16 loads, one mma.
     #[test]
     fn zsl_shared_view_mma_runs_through_vulkan() {
-        use zengpu_shader::{ZslShader, zsl};
+        use zengpu_shader::{ZslShader, zsl_shader};
 
-        const VIEW_ZSL: ZslShader = zsl!(
+        const VIEW_ZSL: ZslShader = zsl_shader!(
             @workgroup_size(32)
             kernel view_mma(a: device buffer<u32x4>, b: device buffer<u32x4>, c: device buffer<f32>, out: device mut buffer<f32>) {
                 shared sa: array<f16, 256>
@@ -8624,9 +8624,9 @@ mod tests {
     /// One buffer, two params (u32x4 writes, f16 reads after a barrier), on RADV.
     #[test]
     fn zsl_one_buffer_two_element_types_runs_through_vulkan() {
-        use zengpu_shader::{ZslShader, zsl};
+        use zengpu_shader::{ZslShader, zsl_shader};
 
-        const ALIAS_ZSL: ZslShader = zsl!(
+        const ALIAS_ZSL: ZslShader = zsl_shader!(
             @workgroup_size(32)
             kernel alias_buf(src: device buffer<u32x4>, x: device mut buffer<u32x4>, xh: device buffer<f16>, out: device mut buffer<f32>, id: global_id) {
                 x[id.x] = src[id.x]
@@ -8718,10 +8718,10 @@ mod tests {
 
     #[test]
     fn zsl_bf16_mma_runs_through_vulkan() {
-        use zengpu_shader::{ZslShader, zsl};
+        use zengpu_shader::{ZslShader, zsl_shader};
 
         // A from a buffer, B from a `view`ed shared array; then B^T
-        const MMA_ZSL: ZslShader = zsl!(
+        const MMA_ZSL: ZslShader = zsl_shader!(
             @workgroup_size(32)
             kernel bf16_mma(a: device buffer<bf16>, b: device buffer<u32x4>, c: device buffer<f32>, out: device mut buffer<f32>, out_t: device mut buffer<f32>) {
                 shared sb: array<bf16, 256>
@@ -8776,10 +8776,10 @@ mod tests {
 
     #[test]
     fn zsl_bf16_frag_elements_run_through_vulkan() {
-        use zengpu_shader::{ZslShader, zsl};
+        use zengpu_shader::{ZslShader, zsl_shader};
 
         // loads from a buffer and from shared words (staged), then one add per element
-        const ELEMENTS_ZSL: ZslShader = zsl!(
+        const ELEMENTS_ZSL: ZslShader = zsl_shader!(
             @workgroup_size(32)
             kernel bf16_elements(a: device buffer<bf16>, out: device mut buffer<f32>, staged: device mut buffer<f32>) {
                 shared tile: array<bf16, 256>
@@ -8927,9 +8927,9 @@ mod tests {
 
     #[test]
     fn zsl_finite_classification_runs_through_vulkan() {
-        use zengpu_shader::{ZslShader, zsl};
+        use zengpu_shader::{ZslShader, zsl_shader};
 
-        const FINITE_ZSL: ZslShader = zsl!(
+        const FINITE_ZSL: ZslShader = zsl_shader!(
             push P { len: u32 }
             @workgroup_size(64)
             kernel classify(src: device buffer<f32>, out: device mut buffer<u32>, p: P, id: global_id) {
@@ -9105,9 +9105,9 @@ mod tests {
 
     #[test]
     fn zsl_mul_add_f32_runs_through_vulkan() {
-        use zengpu_shader::{ZslShader, zsl};
+        use zengpu_shader::{ZslShader, zsl_shader};
 
-        const FMA3: ZslShader = zsl!(
+        const FMA3: ZslShader = zsl_shader!(
             @workgroup_size(64)
             kernel fma3(a: device buffer<f32>, b: device buffer<f32>, c: device buffer<f32>, out: device mut buffer<f32>, id: global_id) {
                 out[id.x] = mul_add_f32(a[id.x], b[id.x], c[id.x])
@@ -9141,9 +9141,9 @@ mod tests {
 
     #[test]
     fn zsl_scatter_add_runs_through_vulkan() {
-        use zengpu_shader::{ZslShader, zsl};
+        use zengpu_shader::{ZslShader, zsl_shader};
 
-        const SCATTER: ZslShader = zsl!(
+        const SCATTER: ZslShader = zsl_shader!(
             push Scatter { n: u32 }
             @workgroup_size(256)
             kernel scatter_add(idx: device buffer<f32>, val: device buffer<f32>, out: device mut buffer<f32>, p: Scatter, id: global_id) {
@@ -9178,9 +9178,9 @@ mod tests {
     /// gaps, so the kept list is exactly the multiples of three.
     #[test]
     fn zsl_atomic_add_hands_each_invocation_its_own_place() {
-        use zengpu_shader::{ZslShader, zsl};
+        use zengpu_shader::{ZslShader, zsl_shader};
 
-        const KEEP: ZslShader = zsl!(
+        const KEEP: ZslShader = zsl_shader!(
             push Keep { n: u32 }
             @workgroup_size(64)
             kernel keep(count: device mut buffer<u32>, kept: device mut buffer<u32>, p: Keep, id: global_id) {
@@ -9221,9 +9221,9 @@ mod tests {
 
     #[test]
     fn zsl_workgroup_reduce_runs_through_vulkan() {
-        use zengpu_shader::{ZslShader, zsl};
+        use zengpu_shader::{ZslShader, zsl_shader};
 
-        const WG_REDUCE: ZslShader = zsl!(
+        const WG_REDUCE: ZslShader = zsl_shader!(
             push P { n: u32 }
             @workgroup_size(256)
             kernel workgroup_reduce(src: device buffer<f32>, out_add: device mut buffer<f32>, out_min: device mut buffer<f32>, out_max: device mut buffer<f32>, p: P, id: global_id) {
@@ -9265,9 +9265,9 @@ mod tests {
 
     #[test]
     fn zsl_subgroup_ops_run_through_vulkan() {
-        use zengpu_shader::{ZslShader, zsl};
+        use zengpu_shader::{ZslShader, zsl_shader};
 
-        const QUERY: ZslShader = zsl!(
+        const QUERY: ZslShader = zsl_shader!(
             @workgroup_size(256)
             kernel query(out_size: device mut buffer<u32>, out_id: device mut buffer<u32>, out_lane: device mut buffer<u32>, id: global_id) {
                 out_size[id.x] = subgroup_size()
@@ -9275,7 +9275,7 @@ mod tests {
                 out_lane[id.x] = subgroup_local_id()
             }
         );
-        const PROOF: ZslShader = zsl!(
+        const PROOF: ZslShader = zsl_shader!(
             @workgroup_size(256)
             kernel proof(out_reduce_add: device mut buffer<u32>, out_scan_inclusive: device mut buffer<u32>, out_scan_exclusive: device mut buffer<u32>, out_reduce_min: device mut buffer<u32>, out_reduce_max: device mut buffer<u32>, id: global_id) {
                 out_reduce_add[id.x] = subgroup_reduce_add(1u32)
@@ -9285,7 +9285,7 @@ mod tests {
                 out_reduce_max[id.x] = subgroup_reduce_max(subgroup_local_id())
             }
         );
-        const XOR: ZslShader = zsl!(
+        const XOR: ZslShader = zsl_shader!(
             @workgroup_size(256)
             kernel shuffle_xor(out: device mut buffer<f32>, id: global_id) {
                 out[id.x] = subgroup_shuffle_xor(id.x * 1.0, 1u32)
@@ -9327,9 +9327,9 @@ mod tests {
 
     #[test]
     fn zsl_tiled_gemm_runs_through_vulkan() {
-        use zengpu_shader::{ZslShader, zsl};
+        use zengpu_shader::{ZslShader, zsl_shader};
 
-        const GEMM: ZslShader = zsl!(
+        const GEMM: ZslShader = zsl_shader!(
             push Shape { m: u32, n: u32, k: u32 }
             @workgroup_size(16, 16)
             kernel tiled_gemm(a: device buffer<f32>, b: device buffer<f32>, c: device mut buffer<f32>, p: Shape) {

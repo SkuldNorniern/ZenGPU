@@ -142,7 +142,7 @@ mod zsl_parity_tests {
         RenderPassDesc, SamplerDesc, Scalar, TexDim, TextureDesc, TextureHandle, TextureRegion,
         TextureUsage, TextureWrite, Viewport, ViewportScissor,
     };
-    use zengpu_shader::{ZslShader, zsl};
+    use zengpu_shader::{ZslShader, zsl_shader};
 
     fn open() -> Option<VulkanDevice> {
         VulkanInstance::new_with_surface()
@@ -237,13 +237,13 @@ mod zsl_parity_tests {
     #[test]
     fn submitted_work_runs_in_order_without_waiting() {
         let _guard = crate::test_gpu_lock();
-        const QUAD_VS: ZslShader = zsl!(
+        const QUAD_VS: ZslShader = zsl_shader!(
             vertex vs(vi: vertex_index) -> f32x4 {
                 let corner = f32x2(f32((26 >> vi) & 1), f32((52 >> vi) & 1))
                 f32x4(corner * 2.0 - 1.0, 0.0, 1.0)
             }
         );
-        const COLOR_FS: ZslShader = zsl!(
+        const COLOR_FS: ZslShader = zsl_shader!(
             push P { r: f32, g: f32 }
             fragment fs(c: P) -> f32x4 { f32x4(c.r, c.g, 0.0, 1.0) }
         );
@@ -314,14 +314,14 @@ mod zsl_parity_tests {
         dev.destroy_buffer(buf);
     }
 
-    const RED_FS: ZslShader = zsl!(
+    const RED_FS: ZslShader = zsl_shader!(
         fragment fs() -> f32x4 { f32x4(1.0, 0.0, 0.0, 1.0) }
     );
 
     #[test]
     fn reversed_draw_ranges_draw_nothing() {
         let _guard = crate::test_gpu_lock();
-        const FULL: ZslShader = zsl!(
+        const FULL: ZslShader = zsl_shader!(
             vertex vs(vi: vertex_index) -> f32x4 {
                 let corner = f32x2(f32((26 >> vi) & 1), f32((52 >> vi) & 1))
                 f32x4(corner * 2.0 - 1.0, 0.0, 1.0)
@@ -340,7 +340,7 @@ mod zsl_parity_tests {
     #[test]
     fn clip_space_y_points_down() {
         let _guard = crate::test_gpu_lock();
-        const TOP_HALF: ZslShader = zsl!(
+        const TOP_HALF: ZslShader = zsl_shader!(
             vertex vs(vi: vertex_index) -> f32x4 {
                 let corner = f32x2(f32((26 >> vi) & 1), f32((52 >> vi) & 1))
                 f32x4(corner.x * 2.0 - 1.0, corner.y - 1.0, 0.0, 1.0)
@@ -363,14 +363,14 @@ mod zsl_parity_tests {
     #[test]
     fn scalars_come_before_buffer_indices_in_the_push_block() {
         let _guard = crate::test_gpu_lock();
-        const FROM_BUFFER_VS: ZslShader = zsl!(
+        const FROM_BUFFER_VS: ZslShader = zsl_shader!(
             push P { other: u32 }
             vertex vs(vi: vertex_index, b: device buffer<f32>, c: P) -> (f32x4, f32x3) {
                 let corner = f32x2(f32((26 >> vi) & 1), f32((52 >> vi) & 1))
                 (f32x4(corner * 2.0 - 1.0, 0.0, 1.0), f32x3(b[0], f32(c.other), b[1]))
             }
         );
-        const COLOR_FS: ZslShader = zsl!(
+        const COLOR_FS: ZslShader = zsl_shader!(
             fragment fs(@location(0) color: f32x3) -> f32x4 { color.extend(1.0) }
         );
         let Some(dev) = open() else { return };
@@ -409,14 +409,14 @@ mod zsl_parity_tests {
     fn stages_read_their_own_buffers_and_shared_scalars() {
         let _guard = crate::test_gpu_lock();
         // buffer slot 0 is `a` in the vertex stage and `b` in the fragment stage, slot 1 is `k`
-        const BUFFERS_VS: ZslShader = zsl!(
+        const BUFFERS_VS: ZslShader = zsl_shader!(
             push P { scale: f32, tint: f32 }
             vertex vs(vi: vertex_index, a: device buffer<f32>, p: P) -> (f32x4, f32x3) {
                 let corner = f32x2(f32((26 >> vi) & 1), f32((52 >> vi) & 1))
                 (f32x4(corner * 2.0 - 1.0, 0.0, 1.0), f32x3(a[0] * p.scale, 0.0, 0.0))
             }
         );
-        const BUFFERS_FS: ZslShader = zsl!(
+        const BUFFERS_FS: ZslShader = zsl_shader!(
             push P { scale: f32, tint: f32 }
             fragment fs(@location(0) v: f32x3, b: device buffer<u32>, k: device buffer<f32>, p: P) -> f32x4 {
                 f32x4(v.x, f32(b[1]) * 0.1, k[0] * p.tint, 1.0)
@@ -463,13 +463,13 @@ mod zsl_parity_tests {
     #[test]
     fn texture_indices_follow_scalars_in_the_push_block() {
         let _guard = crate::test_gpu_lock();
-        const QUAD_VS: ZslShader = zsl!(
+        const QUAD_VS: ZslShader = zsl_shader!(
             vertex vs(vi: vertex_index) -> (f32x4, f32x2) {
                 let corner = f32x2(f32((26 >> vi) & 1), f32((52 >> vi) & 1))
                 (f32x4(corner * 2.0 - 1.0, 0.0, 1.0), corner)
             }
         );
-        const TINTED_FS: ZslShader = zsl!(
+        const TINTED_FS: ZslShader = zsl_shader!(
             push P { tint: f32x2, slot: u32 }
             fragment fs(@location(0) uv: f32x2, tex: textures, p: P) -> f32x4 {
                 tex[p.slot].sample(uv) * f32x4(p.tint.x, p.tint.y, 1.0, 1.0)
@@ -619,13 +619,13 @@ mod zsl_parity_tests {
     #[test]
     fn the_array_table_samples_the_layer_the_shader_names() {
         let _guard = crate::test_gpu_lock();
-        const QUAD_VS: ZslShader = zsl!(
+        const QUAD_VS: ZslShader = zsl_shader!(
             vertex vs(vi: vertex_index) -> (f32x4, f32x2) {
                 let corner = f32x2(f32((26 >> vi) & 1), f32((52 >> vi) & 1))
                 (f32x4(corner * 2.0 - 1.0, 0.0, 1.0), corner)
             }
         );
-        const LAYER_FS: ZslShader = zsl!(
+        const LAYER_FS: ZslShader = zsl_shader!(
             push P { slot: u32, layer: u32 }
             fragment fs(@location(0) uv: f32x2, arr: texture_arrays, p: P) -> f32x4 {
                 arr[p.slot].sample(uv, p.layer)

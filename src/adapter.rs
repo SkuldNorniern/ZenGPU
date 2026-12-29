@@ -32,7 +32,8 @@ impl Adapter {
     ///
     /// Returns an error if a feature in `req.required` is missing or device creation fails.
     pub fn open(&self, req: DeviceRequest) -> Result<Device> {
-        self.inner.open(req).map(|inner| Device { inner })
+        let inner = self.inner.open(req)?.into();
+        Ok(Device { inner })
     }
 
     /// Shorthand for `open(DeviceRequest::default())`.

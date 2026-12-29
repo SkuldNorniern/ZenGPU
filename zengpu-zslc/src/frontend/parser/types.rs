@@ -68,6 +68,18 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn eat_scalar_param_type(&mut self) -> Option<TypeId> {
+        if self.eat_kw("f32") {
+            Some(self.types.f32_id())
+        } else if self.eat_kw("u32") {
+            Some(self.types.u32_id())
+        } else if self.eat_kw("i32") {
+            Some(self.types.i32_id())
+        } else {
+            None
+        }
+    }
+
     pub(super) fn parse_param_type(
         &mut self,
         ctx: &mut Ctx,
@@ -125,16 +137,24 @@ impl<'a> Parser<'a> {
             }
             ctx.id_param = Some(name.to_string());
             Ok(())
+        } else if let Some(ty) = self.eat_scalar_param_type() {
+            if ctx.scalars.contains_key(name) {
+                return self.err(format!("duplicate parameter `{name}`"));
+            }
+            ctx.scalars.insert(name.to_string(), ty);
+            ctx.bare.insert(name.to_string());
+            params.push(PendingParam {
+                name: name.to_string(),
+                kind: PendingParamKind::Scalar(ty),
+            });
+            Ok(())
         } else {
             let struct_name = self.ident()?;
-            let fields = self
-                .pushes
-                .get(&struct_name)
-                .cloned()
-                .ok_or_else(|| ParseError {
-                    msg: format!("unknown type `{struct_name}` (no matching push block)"),
-                    at: self.span(),
-                })?;
+            let Some(fields) = self.pushes.get(&struct_name).cloned() else {
+                return self.err_last(format!(
+                    "unknown type `{struct_name}` (no matching push block)"
+                ));
+            };
             if ctx.push_param.is_some() {
                 return self.err("only one push parameter is supported");
             }
@@ -144,6 +164,9 @@ impl<'a> Parser<'a> {
             for (field, ty) in fields {
                 if ty != u32_id && ty != f32_id {
                     return self.err(format!("compute push field `{field}` must be u32 or f32"));
+                }
+                if ctx.bare.contains(&field) {
+                    return self.err(format!("duplicate parameter `{field}`"));
                 }
                 ctx.scalars.insert(field.clone(), ty);
                 params.push(PendingParam {

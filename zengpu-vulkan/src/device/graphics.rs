@@ -532,7 +532,7 @@ pub(crate) fn push_block_bytes(words: &[u32]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zengpu_shader::{ZslShader, zsl};
+    use zengpu_shader::{ZslShader, zsl_shader};
 
     #[test]
     fn push_range_is_held_to_the_device_limit() {
@@ -546,7 +546,7 @@ mod tests {
 
     #[test]
     fn push_block_spans_its_last_member() {
-        const SCALE_AND_TINT: ZslShader = zsl!(
+        const SCALE_AND_TINT: ZslShader = zsl_shader!(
             push P { scale: f32, tint: f32x4 }
             vertex vs(p: P) -> f32x4 {
                 f32x4(p.scale, p.tint.x, p.tint.y, p.tint.z)
@@ -554,7 +554,7 @@ mod tests {
         );
         let words = SCALE_AND_TINT.spirv_words().unwrap();
         assert_eq!(push_block_bytes(words), 32);
-        const NO_PUSH: ZslShader = zsl!(
+        const NO_PUSH: ZslShader = zsl_shader!(
             vertex vs(@location(0) c: f32x4) -> f32x4 {
                 c
             }

@@ -27,6 +27,8 @@ pub(super) struct FunctionDef {
 pub(super) struct Ctx {
     pub(super) buffers: HashMap<String, BufferSymbol>,
     pub(super) scalars: HashMap<String, TypeId>,
+    /// Scalars that are params of their own, read as `name` and not `p.name`.
+    pub(super) bare: HashSet<String>,
     pub(super) push_param: Option<String>,
     pub(super) id_param: Option<String>,
     pub(super) locals: HashMap<String, TypeId>,
@@ -48,7 +50,7 @@ impl Ctx {
     /// Binds `name` to a local of `ty`: a fresh one when the name is taken, so a shadowing
     /// `let` never shares another's storage or type.
     pub(super) fn declare(&mut self, name: String, ty: TypeId) -> String {
-        let local = if self.locals.contains_key(&name) {
+        let local = if self.locals.contains_key(&name) || self.bare.contains(&name) {
             self.shadows += 1;
             let fresh = format!("__shadow{}_{name}", self.shadows);
             self.renames.insert(name, fresh.clone());

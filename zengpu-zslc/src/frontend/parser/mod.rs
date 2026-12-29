@@ -7,11 +7,12 @@
 //!
 //! Grammar (compute slice):
 //! ```text
-//! module    := ("module" dotted)? param* push* attr* "kernel" Ident "(" params ")" block
-//! param     := see [`crate::frontend::params`]
+//! module    := ("module" dotted)? constant* (push | fn | entry)*
+//! constant  := see [`crate::frontend::params`]
 //! push      := "push" Ident "{" (Ident ":" scalar)* "}"
+//! entry     := attr* ("pub" ("(" Ident ")")?)? "kernel" Ident "(" params ")" block
 //! attr      := "@" "workgroup_size" "(" Int ("," Int)* ")"
-//! param     := Ident ":" ("device" "mut"? "buffer" "<" scalar ">" | "global_id" | Ident)
+//! param     := Ident ":" ("device" "mut"? "buffer" "<" scalar ">" | "global_id" | scalar | Ident)
 //! block     := "{" stmt* "}"
 //! stmt      := "let" Ident (":" scalar)? "=" expr
 //!            | "let" Ident ":" "array" "<" scalar "," Int ">"
@@ -61,7 +62,6 @@ use state::*;
 use types::*;
 
 use std::collections::{HashMap, HashSet};
-use std::mem;
 
 use crate::frontend::lex::{Tok, Token, lex};
 use crate::frontend::params;
@@ -88,30 +88,41 @@ pub enum Shader {
     Graphics(GraphicsModule),
 }
 
-pub fn parse_zsl(src: &str) -> Result<Shader, ParseError> {
-    parse_zsl_with(src, &[])
+/// One entry point of a source that may hold several.
+pub struct Item {
+    pub name: String,
+    /// `pub` or `pub(crate)` as written, else empty.
+    pub vis: String,
+    /// Byte offset of the name.
+    pub at: usize,
+    pub shader: Shader,
 }
 
-/// [`parse_zsl`] with values for the parameters the source declares.
-pub fn parse_zsl_with(src: &str, set: &[(&str, params::Value)]) -> Result<Shader, ParseError> {
+/// Every entry point in `src`, in order. They share its constants, push blocks and functions.
+pub fn parse_items(src: &str, set: &[(&str, params::Value)]) -> Result<Vec<Item>, ParseError> {
     let toks = lex(src).map_err(|e| ParseError {
         msg: e.msg,
         at: Some(e.at),
     })?;
     let toks = params::resolve(toks, set)?;
-    let mut p = Parser::new(&toks);
-    p.parse_shader()
+    Parser::new(&toks).parse_items()
 }
 
-/// Test helper. The macro shell dispatches via [`parse_zsl`].
-#[allow(dead_code)]
+/// The one entry point in `src`.
+pub fn parse_zsl(src: &str) -> Result<Shader, ParseError> {
+    let mut items = parse_items(src, &[])?;
+    if let Some(second) = items.get(1) {
+        return Err(ParseError {
+            msg: format!("one entry point expected, `{}` is another", second.name),
+            at: Some(second.at),
+        });
+    }
+    Ok(items.remove(0).shader)
+}
+
+/// The one compute kernel in `src`.
 pub fn parse_compute(src: &str) -> Result<Module, ParseError> {
-    parse_compute_with(src, &[])
-}
-
-/// [`parse_compute`] with values for the parameters the source declares.
-pub fn parse_compute_with(src: &str, set: &[(&str, params::Value)]) -> Result<Module, ParseError> {
-    match parse_zsl_with(src, set)? {
+    match parse_zsl(src)? {
         Shader::Compute(m) => Ok(m),
         Shader::Graphics(_) => Err(ParseError {
             msg: "expected a compute `kernel`, found a graphics entry".into(),
@@ -159,6 +170,17 @@ impl<'a> Parser<'a> {
         Err(ParseError {
             msg: msg.into(),
             at: self.span(),
+        })
+    }
+
+    /// [`Self::err`] about the token just read.
+    fn err_last<T>(&self, msg: impl Into<String>) -> Result<T, ParseError> {
+        Err(ParseError {
+            msg: msg.into(),
+            at: self
+                .toks
+                .get(self.pos.saturating_sub(1))
+                .map(|t| t.span.start),
         })
     }
 
@@ -305,6 +327,84 @@ mod tests {
                 .is_err()
         );
         assert!(parse_compute("@waves_per_eu(3, 2)\nkernel k(id: global_id) { }").is_err());
+    }
+
+    #[test]
+    fn one_source_holds_many_kernels_in_any_order() {
+        let src = "
+            const N: u32 = 8
+            push P { n: u32 }
+            @workgroup_size(N) kernel first(x: device mut buffer<f32>, p: P, id: global_id) {
+                if id.x < p.n { x[id.x] = 1.0 }
+            }
+            fn twice(out v: f32) { v = v * 2.0 }
+            @workgroup_size(N, N) pub kernel second(x: device mut buffer<u32>, id: global_id) {
+                x[id.x] = id.y
+            }
+            pub(crate) kernel third(x: device mut buffer<f32>, p: P) { x[p.n] = 1.0 }
+        ";
+        let items = parse_items(src, &[("N", params::Value::U32(16))])
+            .map_err(|e| e.msg)
+            .unwrap();
+        let shape = |item: &Item| match &item.shader {
+            Shader::Compute(m) => {
+                let EntryKind::Compute { local_size, .. } = m.entry.kind;
+                local_size
+            }
+            Shader::Graphics(_) => [0; 3],
+        };
+        let found: Vec<_> = items
+            .iter()
+            .map(|i| (i.name.as_str(), i.vis.as_str(), shape(i)))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("first", "", [16, 1, 1]),
+                ("second", "pub", [16, 16, 1]),
+                ("third", "pub(crate)", [1, 1, 1]),
+            ]
+        );
+        for item in &items {
+            assert_eq!(&src[item.at..item.at + item.name.len()], item.name);
+        }
+        let two = parse_zsl("kernel a() {} kernel b() {}").err().unwrap();
+        assert_eq!(two.at, Some(21));
+        assert!(parse_items("kernel a() {} kernel a() {}", &[]).is_err());
+    }
+
+    #[test]
+    fn a_plain_scalar_param_reads_by_name_until_shadowed() {
+        let kernel = |params: &str, body: &str| {
+            parse_compute(&format!(
+                "kernel k(x: device mut buffer<f32>, {params}, id: global_id) {{ {body} }}"
+            ))
+        };
+        // whether each store to `x`, in order, stores the param
+        fn stores(stmts: &[IrStmt], out: &mut Vec<bool>) {
+            for stmt in stmts {
+                match stmt {
+                    IrStmt::AssignBuffer { value, .. } => {
+                        out.push(matches!(value, IrExpr::ScalarParam(k) if k == "k"));
+                    }
+                    IrStmt::If { then, .. } => stores(then, out),
+                    _ => {}
+                }
+            }
+        }
+        // the outer name comes back after the block
+        let body = "x[0] = k if n > i32(0) { let k = 2.0 x[1] = k } x[2] = k";
+        let mut found = Vec::new();
+        stores(
+            &kernel("k: f32, n: i32", body).unwrap().entry.body,
+            &mut found,
+        );
+        assert_eq!(found, [true, false, true]);
+        let unknown = parse_compute("kernel k() { let a = b + 1 }").unwrap_err();
+        assert_eq!(unknown.at, Some(21), "{}", unknown.msg);
+        assert!(kernel("k: f32, k: u32", "").is_err());
+        assert!(kernel("x: u32", "").is_err());
+        assert!(kernel("k: f32", "k = 1.0").is_err());
     }
 
     #[test]

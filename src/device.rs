@@ -2,6 +2,7 @@ use core::any::Any;
 use core::ptr::NonNull;
 use core::time::Duration;
 use std::fmt::{Debug, Formatter, Result as FmtResult};
+use std::sync::Arc;
 
 use zengpu_hal::{
     BackendPreference, Bindings, BufferCopyOp, BufferDesc, BufferHandle, BufferUsage, ComputeCaps,
@@ -13,6 +14,7 @@ use zengpu_hal::{
     TextureRegion, TextureUsage, TextureWrite, TimedBatch, TimingDetail, UploadStats, VideoCodec,
     VideoDecodeCaps, VideoDecoderHandle, VideoInfo, VideoPlanes,
 };
+use zengpu_shader::DeviceRef;
 
 impl Debug for Device {
     fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
@@ -26,8 +28,18 @@ impl Debug for Device {
 /// trait need not be imported.
 ///
 /// Backend-specific work: use the `as_*` downcasts.
+///
+/// A clone is the same device. It closes once the last clone, and the last buffer and kernel made
+/// on it, are gone.
+#[derive(Clone)]
 pub struct Device {
-    pub(crate) inner: Box<dyn GpuDevice>,
+    pub(crate) inner: Arc<dyn GpuDevice>,
+}
+
+impl DeviceRef for Device {
+    fn shared(&self) -> &Arc<dyn GpuDevice> {
+        &self.inner
+    }
 }
 
 impl Device {
@@ -409,7 +421,7 @@ mod tests {
     #[test]
     fn public_and_hal_devices_preserve_host_transfers_and_points() {
         let device = Device {
-            inner: Box::new(AsyncOnly),
+            inner: Arc::new(AsyncOnly),
         };
         let buffer = BufferHandle::from_parts(0, 0);
         let mut host = device.allocate_host_buffer(2).unwrap();
@@ -518,10 +530,10 @@ mod tests {
     fn a_kernel_runs_with_changed_parameters() {
         use crate::{
             Instance,
-            shader::{ZslShader, zsl},
+            shader::{ZslShader, zsl_shader},
         };
         use zengpu_hal::{AdapterRequest, DType, MemoryUsage};
-        const FILL: ZslShader = zsl!(
+        const FILL: ZslShader = zsl_shader!(
             const ROWS: u32 = 4
             const CELLS: u32 = ROWS * 2
             const BASE: f32 = 1.0
@@ -583,7 +595,7 @@ mod tests {
     #[test]
     fn public_devices_preserve_backend_capabilities_statistics_and_trimming() {
         let device = Device {
-            inner: Box::new(AsyncOnly),
+            inner: Arc::new(AsyncOnly),
         };
         let pipeline = PipelineHandle::from_parts(7, 0);
         let expected_caps = AsyncOnly.compute_caps();
@@ -600,7 +612,7 @@ mod tests {
     #[test]
     fn public_and_hal_devices_preserve_async_codec_overrides() {
         let device = Device {
-            inner: Box::new(AsyncOnly),
+            inner: Arc::new(AsyncOnly),
         };
         let decode = ImageDecodeRequest::new(
             ImageCodec::Png,
@@ -656,7 +668,7 @@ mod tests {
     #[test]
     fn public_device_preserves_async_backend_overrides() {
         let device = Device {
-            inner: Box::new(AsyncOnly),
+            inner: Arc::new(AsyncOnly),
         };
         let mut buffers = SlotMap::<marker::Buffer, ()>::new();
         let buffer = buffers.insert(());

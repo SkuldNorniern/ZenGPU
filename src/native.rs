@@ -1,6 +1,6 @@
 //! Platform graphics backend, picked at compile time: Metal on macOS and iOS, Vulkan elsewhere.
 //!
-//! No runtime dispatch: both backends expose the same calls. Shaders: one `zsl!` via [`shader`].
+//! No runtime dispatch: both backends expose the same calls. Shaders: one `zsl_shader!` via [`shader`].
 
 use zengpu_hal::{BackendPreference, ShaderDesc};
 use zengpu_shader::ZslShader;

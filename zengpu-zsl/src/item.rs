@@ -1,0 +1,199 @@
+//! `zsl!`: a module for each entry point.
+
+use std::collections::HashSet;
+use std::fmt::Write;
+
+use proc_macro::{Delimiter, Group, Ident, Span, TokenStream, TokenTree};
+
+use zengpu_zslc::frontend::parser::{Item, Shader};
+use zengpu_zslc::ir::items::edge;
+use zengpu_zslc::ir::types::{FloatFormat, IntWidth, Signedness, Type, TypeId};
+use zengpu_zslc::ir::{Module, ParamKind};
+
+use crate::shader::Block;
+use crate::tokens;
+
+type Failure = (String, Span);
+
+pub fn expand(input: TokenStream) -> Result<TokenStream, Failure> {
+    let block = Block::parse(input)?;
+    let mut out = TokenStream::new();
+    for item in &block.items {
+        let at = block.source.span(item.at);
+        let failed = |msg: String| (msg, at);
+        let mut code = format!(
+            "pub const SHADER: ::zengpu_shader::ZslShader = {};",
+            block.literal(item, &block.params)?
+        );
+        if let Shader::Compute(module) = &item.shader {
+            code.push_str(&call(module).map_err(failed)?);
+            code.push_str(&items(&block, item, module)?);
+        }
+        out.extend(
+            tokens(&format!(
+                "#[allow(dead_code, missing_docs, unused_variables, clippy::all)] {} mod",
+                item.vis
+            ))
+            .map_err(failed)?,
+        );
+        out.extend([
+            TokenTree::Ident(ident(&item.name, at).map_err(failed)?),
+            TokenTree::Group(Group::new(Delimiter::Brace, tokens(&code).map_err(failed)?)),
+        ]);
+    }
+    Ok(out)
+}
+
+/// The kernel's `Args` and how they bind.
+fn call(module: &Module) -> Result<String, String> {
+    let mut fields = String::new();
+    // one list for each of the four kinds of binding
+    let [mut buffers, mut textures, mut images, mut scalars] = [const { Vec::new() }; 4];
+    let mut names = HashSet::new();
+    for param in &module.entry.params {
+        if !names.insert(&param.name) {
+            return Err(format!(
+                "ZSL: two params named `{}`; both would be fields of `Args`",
+                param.name
+            ));
+        }
+        let name = ident_text(&param.name)?;
+        let ty = match &param.kind {
+            ParamKind::Buffer { elem, .. } => {
+                buffers.push(format!("args.{name}.slot(device, \"{}\")?", param.name));
+                format!(
+                    "&'a ::zengpu_shader::Buffer<{}>",
+                    element(module, *elem).ok_or("ZSL: no Rust type for a buffer's elements")?
+                )
+            }
+            ParamKind::Scalar(ty) => {
+                scalars.push(format!("::core::convert::From::from(args.{name})"));
+                element(module, *ty)
+                    .ok_or("ZSL: no Rust type for a scalar")?
+                    .into()
+            }
+            ParamKind::Texture => {
+                textures.push(format!("args.{name}.index()"));
+                "::zengpu_shader::_zsl_priv::TextureHandle".into()
+            }
+            ParamKind::Image => {
+                images.push(format!("args.{name}.index()"));
+                "::zengpu_shader::_zsl_priv::TextureHandle".into()
+            }
+            _ => return Err("ZSL: `zsl!` cannot pass this kind of param".into()),
+        };
+        let _ = write!(fields, "pub {name}: {ty}, ");
+    }
+    let lifetime = if buffers.is_empty() { "" } else { "<'a>" };
+    let elided = if buffers.is_empty() { "" } else { "<'_>" };
+    Ok(format!(
+        "#[derive(Clone, Copy)] pub struct Args{lifetime} {{ {fields} }}
+        #[doc(hidden)] pub struct Def;
+        impl ::zengpu_shader::KernelDef for Def {{
+            type Args<'a> = Args{lifetime};
+            type Bound = ::zengpu_shader::_zsl_priv::Bound<{}, {}, {}, {}>;
+            const SHADER: ::zengpu_shader::ZslShader = SHADER;
+            #[inline]
+            fn bind(args: &Args{elided}, device: &::zengpu_shader::_zsl_priv::SharedDevice)
+                -> ::zengpu_shader::_zsl_priv::Result<Self::Bound>
+            {{
+                ::core::result::Result::Ok(::zengpu_shader::_zsl_priv::Bound {{
+                    buffers: [{}], textures: [{}], images: [{}], scalars: [{}],
+                }})
+            }}
+        }}
+        pub type Kernel = ::zengpu_shader::Kernel<Def>;
+        pub fn kernel(device: &impl ::zengpu_shader::DeviceRef)
+            -> ::zengpu_shader::_zsl_priv::Result<Kernel>
+        {{
+            Kernel::new(device)
+        }}",
+        buffers.len(),
+        textures.len(),
+        images.len(),
+        scalars.len(),
+        buffers.join(", "),
+        textures.join(", "),
+        images.join(", "),
+        scalars.join(", "),
+    ))
+}
+
+/// What lets a kernel whose threads work alone run over a number of items.
+fn items(block: &Block, item: &Item, module: &Module) -> Result<String, Failure> {
+    let Ok(edge) = edge(module) else {
+        return Ok(String::new());
+    };
+    let shader = if edge.entry.params.len() == module.entry.params.len() {
+        "::core::option::Option::None".into()
+    } else {
+        let edge = Item {
+            name: item.name.clone(),
+            vis: String::new(),
+            at: item.at,
+            shader: Shader::Compute(edge),
+        };
+        format!(
+            "::core::option::Option::Some({})",
+            block.literal(&edge, "")?
+        )
+    };
+    Ok(format!(
+        "impl ::zengpu_shader::ItemKernel for Def {{
+            const EDGE: ::core::option::Option<::zengpu_shader::ZslShader> = {shader};
+        }}"
+    ))
+}
+
+/// Rust type of a ZSL scalar or buffer element.
+fn element(module: &Module, ty: TypeId) -> Option<&'static str> {
+    use IntWidth::{W8, W32, W64};
+    use Signedness::{Signed, Unsigned};
+    Some(match module.types.get(ty) {
+        Type::Float { format } => match format {
+            FloatFormat::F32 => "f32",
+            FloatFormat::F64 => "f64",
+            FloatFormat::F16 => "::zengpu_shader::_zsl_priv::F16",
+            FloatFormat::Bf16 => "::zengpu_shader::_zsl_priv::Bf16",
+            _ => return None,
+        },
+        Type::Int { width, signedness } => match (width, signedness) {
+            (W8, Signed) => "i8",
+            (W8, Unsigned) => "u8",
+            (W32, Signed) => "i32",
+            (W32, Unsigned) => "u32",
+            (W64, Unsigned) => "u64",
+            _ => return None,
+        },
+        Type::Vector { lanes: 2, .. } => "[u32; 2]",
+        Type::Vector { lanes: 4, .. } => "[u32; 4]",
+        _ => return None,
+    })
+}
+
+const KEYWORDS: &[&str] = &[
+    "abstract", "as", "async", "await", "become", "box", "break", "const", "continue", "do", "dyn",
+    "else", "enum", "extern", "false", "final", "fn", "for", "gen", "if", "impl", "in", "let",
+    "loop", "macro", "match", "mod", "move", "mut", "override", "priv", "pub", "ref", "return",
+    "static", "struct", "trait", "true", "try", "type", "typeof", "unsafe", "unsized", "use",
+    "virtual", "where", "while", "yield",
+];
+
+/// `name` as Rust writes it: `r#type` for `type`.
+fn ident_text(name: &str) -> Result<String, String> {
+    if ["self", "Self", "super", "crate", "_"].contains(&name) {
+        return Err(format!("ZSL: `{name}` cannot be a name in Rust"));
+    }
+    Ok(if KEYWORDS.contains(&name) {
+        format!("r#{name}")
+    } else {
+        name.into()
+    })
+}
+
+fn ident(name: &str, at: Span) -> Result<Ident, String> {
+    Ok(match ident_text(name)?.strip_prefix("r#") {
+        Some(raw) => Ident::new_raw(raw, at),
+        None => Ident::new(name, at),
+    })
+}

@@ -5,18 +5,14 @@
 
 extern crate proc_macro;
 
-use proc_macro::TokenStream;
+use proc_macro::{Span, TokenStream};
 use std::env;
 use std::fs::read_to_string;
 use std::path::Path;
 
-use zengpu_zslc::frontend::parser::Shader;
-use zengpu_zslc::ir::arena::TypeArena;
-use zengpu_zslc::ir::layout::LayoutKind;
-use zengpu_zslc::ir::reflection::{ModuleReflection, reflect_compute, reflect_graphics};
-use zengpu_zslc::ir::types::TypeId;
-use zengpu_zslc::ir::{Backend, EntryKind};
-use zengpu_zslc::{backend, frontend};
+mod item;
+mod shader;
+mod source;
 
 /// Derives `to_scalars()` for a push struct: fields `u32`, `i32` or `f32` only, in declaration
 /// order. Result goes to `Bindings::scalars`. Import via `use zengpu_shader::ZslPushConst;`.
@@ -24,7 +20,7 @@ use zengpu_zslc::{backend, frontend};
 pub fn derive_zsl_push_const(input: TokenStream) -> TokenStream {
     match push_const_impl(input) {
         Ok(ts) => ts,
-        Err(msg) => compile_error_tokens(&msg),
+        Err(msg) => compile_error_tokens(&msg, Span::call_site()),
     }
 }
 
@@ -120,15 +116,35 @@ fn push_const_impl(input: TokenStream) -> Result<TokenStream, String> {
         .map_err(|_| "ZslPushConst: generated code failed to parse".to_string())
 }
 
-/// Compiles native ZSL source to a `ZslShader` that holds every backend form, built at
-/// compile time.
+/// Native ZSL as Rust items. Each kernel becomes a module of its name with `Args`, `kernel(&device)`
+/// and the raw `SHADER`; a vertex or fragment entry gets `SHADER`.
 ///
-/// The returned `zengpu_shader::ZslShader` carries SPIR-V (Vulkan), HIP C++ (ROCm), MSL
-/// (Metal) and CUDA C++ (NVIDIA), all compiled from the same ZSL source. Pick the form at
-/// runtime with `ZslShader::for_backend`.
+/// Kernels of one block share its constants, push blocks and functions. `pub kernel` makes the
+/// module public.
 ///
 /// ```ignore
-/// const SHADER: ZslShader = zengpu_shader::zsl!(
+/// zsl! {
+///     @workgroup_size(256)
+///     kernel scale(src: device buffer<f32>, dst: device mut buffer<f32>, k: f32, id: global_id) {
+///         dst[id.x] = src[id.x] * k
+///     }
+/// }
+///
+/// let scale = scale::kernel(&device)?;
+/// scale.run(src.len(), scale::Args { src: &src, dst: &dst, k: 0.5 })?;
+/// ```
+#[proc_macro]
+pub fn zsl(input: TokenStream) -> TokenStream {
+    item::expand(input).unwrap_or_else(|(msg, at)| compile_error_tokens(&msg, at))
+}
+
+/// One native ZSL entry point as a `ZslShader` value, for code on the raw HAL.
+///
+/// It holds SPIR-V (Vulkan), HIP C++ (ROCm), MSL (Metal) and CUDA C++ (NVIDIA), built at compile
+/// time from the one source. Pick the form at runtime with `ZslShader::for_backend`.
+///
+/// ```ignore
+/// const SHADER: ZslShader = zsl_shader!(
 ///     push Push { n: u32, scale: f32 }
 ///     @workgroup_size(64)
 ///     kernel scale(p: Push, src: device buffer<f32>, dst: device mut buffer<f32>, id: global_id) {
@@ -138,12 +154,15 @@ fn push_const_impl(input: TokenStream) -> Result<TokenStream, String> {
 /// );
 /// ```
 #[proc_macro]
-pub fn zsl(input: TokenStream) -> TokenStream {
-    let src = input.to_string();
-    match compile_zsl_all(&src) {
-        Ok(ts) => ts,
-        Err(msg) => compile_error_tokens(&msg),
-    }
+pub fn zsl_shader(input: TokenStream) -> TokenStream {
+    shader::expand(input).unwrap_or_else(|(msg, at)| compile_error_tokens(&msg, at))
+}
+
+/// Text of the generated code to tokens.
+fn tokens(code: &str) -> Result<TokenStream, String> {
+    with_shader_crate(code)
+        .parse()
+        .map_err(|_| "ZSL: generated code failed to parse".to_string())
 }
 
 /// Points generated code at the shader crate as the crate being compiled can name it.
@@ -198,346 +217,23 @@ fn shader_crate_path(manifest: &str, package: &str) -> &'static str {
     "::zengpu::shader"
 }
 
-type Outcome<T> = Result<T, String>;
-
-struct Lowered {
-    spv: Outcome<Vec<u32>>,
-    hip: Outcome<(String, String)>,
-    msl: Outcome<String>,
-    cuda: Outcome<(String, String)>,
-}
-
-impl Lowered {
-    fn outcomes(&self) -> [(Backend, Result<(), String>); 4] {
-        [
-            (
-                Backend::Spirv,
-                self.spv.as_ref().map(|_| ()).map_err(Clone::clone),
-            ),
-            (
-                Backend::Hip,
-                self.hip.as_ref().map(|_| ()).map_err(Clone::clone),
-            ),
-            (
-                Backend::Metal,
-                self.msl.as_ref().map(|_| ()).map_err(Clone::clone),
-            ),
-            (
-                Backend::Cuda,
-                self.cuda.as_ref().map(|_| ()).map_err(Clone::clone),
-            ),
-        ]
-    }
-}
-
-/// Returns an error if a backend named in `@backends` fails to lower, or if all of them do.
-fn gate_outcomes(
-    required: &[Backend],
-    outcomes: &[(Backend, Result<(), String>)],
-) -> Result<(), String> {
-    for (backend, outcome) in outcomes {
-        if let Err(msg) = outcome
-            && required.contains(backend)
-        {
-            return Err(format!(
-                "ZSL: @backends requires `{}`, which cannot lower this shader: {msg}",
-                backend.name()
-            ));
-        }
-    }
-    if outcomes.iter().all(|(_, o)| o.is_err()) {
-        let reasons: Vec<String> = outcomes
-            .iter()
-            .filter_map(|(b, o)| o.as_ref().err().map(|m| format!("{}: {m}", b.name())))
-            .collect();
-        return Err(format!(
-            "ZSL: no enabled backend can lower this shader ({})",
-            reasons.join("; ")
-        ));
-    }
-    Ok(())
-}
-
-fn not_compiled_in(backend: Backend) -> String {
-    format!(
-        "the `{0}` backend is not compiled in; enable zengpu-shader's `{0}` feature",
-        backend.name()
-    )
-}
-
-fn lower_all(shader: &Shader) -> Lowered {
-    let spv = if cfg!(feature = "spirv") {
-        match shader {
-            Shader::Compute(m) => backend::spirv::lower_compute(m),
-            Shader::Graphics(m) => backend::spirv::lower_graphics(m),
-        }
-        .map_err(|d| d.message)
-    } else {
-        Err(not_compiled_in(Backend::Spirv))
-    };
-
-    let hip = if cfg!(feature = "hip") {
-        match shader {
-            Shader::Compute(m) => backend::hip::lower_compute(m)
-                .map(|s| (s.source, s.entry))
-                .map_err(|d| d.message),
-            Shader::Graphics(_) => Err("the hip backend has no graphics lowering".into()),
-        }
-    } else {
-        Err(not_compiled_in(Backend::Hip))
-    };
-
-    let msl = if cfg!(feature = "metal") {
-        match shader {
-            Shader::Compute(m) => backend::msl::lower_compute(m)
-                .map(|s| s.source)
-                .map_err(|d| d.message),
-            Shader::Graphics(m) => backend::msl::lower_graphics(m)
-                .map(|s| s.source)
-                .map_err(|d| d.message),
-        }
-    } else {
-        Err(not_compiled_in(Backend::Metal))
-    };
-
-    let cuda = if cfg!(feature = "cuda") {
-        match shader {
-            Shader::Compute(m) => backend::cuda::lower_compute(m)
-                .map(|s| (s.source, s.entry))
-                .map_err(|d| d.message),
-            Shader::Graphics(_) => Err("the cuda backend has no graphics lowering".into()),
-        }
-    } else {
-        Err(not_compiled_in(Backend::Cuda))
-    };
-
-    Lowered {
-        spv,
-        hip,
-        msl,
-        cuda,
-    }
-}
-
-fn compile_zsl_all(src: &str) -> Result<TokenStream, String> {
-    use frontend::{lex::lex, params, parser::parse_zsl};
-    let shader = parse_zsl(src).map_err(|e| format!("ZSL parse error: {}", e.msg))?;
-
-    let reflection: ModuleReflection = match &shader {
-        Shader::Compute(m) => reflect_compute(m),
-        Shader::Graphics(m) => reflect_graphics(m),
-    };
-    let types: &TypeArena = match &shader {
-        Shader::Compute(m) => &m.types,
-        Shader::Graphics(m) => &m.types,
-    };
-    let required: &[Backend] = match &shader {
-        Shader::Compute(m) => &m.backends,
-        Shader::Graphics(m) => &m.backends,
-    };
-
-    let lowered = lower_all(&shader);
-    gate_outcomes(required, &lowered.outcomes())?;
-
-    let mut s = String::new();
-    s.push_str("::zengpu_shader::ZslShader { spv: ");
-    match &lowered.spv {
-        Ok(words) => {
-            s.push_str("Ok(");
-            s.push_str(&words_to_slice_str(words));
-            s.push(')');
-        }
-        Err(msg) => push_err(&mut s, msg),
-    }
-    let source = |o: &Outcome<(String, String)>| {
-        o.as_ref().map(|(src, _)| src.clone()).map_err(Clone::clone)
-    };
-    for (field, text) in [
-        ("hip", &source(&lowered.hip)),
-        ("msl", &lowered.msl),
-        ("cuda", &source(&lowered.cuda)),
-    ] {
-        s.push_str(", ");
-        s.push_str(field);
-        s.push_str(": ");
-        match text {
-            Ok(src) => {
-                s.push_str("Ok(");
-                push_str_lit(&mut s, src);
-                s.push(')');
-            }
-            Err(msg) => push_err(&mut s, msg),
-        }
-    }
-    for (field, outcome) in [("hip_entry", &lowered.hip), ("cuda_entry", &lowered.cuda)] {
-        s.push_str(", ");
-        s.push_str(field);
-        s.push_str(": ");
-        push_str_lit(&mut s, outcome.as_ref().map_or("", |(_, entry)| entry));
-    }
-    let block = match &shader {
-        Shader::Compute(m) => match m.entry.kind {
-            EntryKind::Compute { local_size, .. } => local_size,
-            _ => return Err("ZSL: entry point without a workgroup size".into()),
-        },
-        Shader::Graphics(_) => [0; 3],
-    };
-    s.push_str(&format!(", block: {block:?}, params: "));
-    let toks = lex(src).map_err(|e| format!("ZSL parse error: {}", e.msg))?;
-    match &shader {
-        Shader::Compute(_) if params::declared(&toks) => push_str_lit(&mut s, src),
-        _ => s.push_str("\"\""),
-    }
-    s.push_str(", reflection: ");
-    s.push_str(&reflection_to_slice_str(&reflection, types));
-    s.push_str(" }");
-
-    with_shader_crate(&s)
-        .parse()
-        .map_err(|_| "ZSL: generated ZslShader literal failed to parse".to_string())
-}
-
-fn push_err(s: &mut String, msg: &str) {
-    s.push_str("Err(");
-    push_str_lit(s, msg);
-    s.push(')');
-}
-
-fn words_to_slice_str(words: &[u32]) -> String {
-    let mut s = String::with_capacity(words.len() * 12 + 4);
-    s.push_str("&[");
-    for (i, w) in words.iter().enumerate() {
-        if i > 0 {
-            s.push(',');
-        }
-        s.push_str(&w.to_string());
-        s.push_str("u32");
-    }
-    s.push(']');
-    s
-}
-
-/// Variant name for `ty`, printed into generated source. See `reflection_to_slice_str`.
-fn scalar_kind_name(ty: TypeId, types: &TypeArena) -> &'static str {
-    use zengpu_zslc::ir::types::{FloatFormat, IntWidth, Signedness, Type};
-    match types.get(ty) {
-        Type::Float {
-            format: FloatFormat::F32,
-        } => "F32",
-        Type::Float {
-            format: FloatFormat::F64,
-        } => "F64",
-        Type::Float {
-            format: FloatFormat::F16,
-        } => "F16",
-        Type::Float {
-            format: FloatFormat::Bf16,
-        } => "Bf16",
-        Type::Int {
-            width: IntWidth::W32,
-            signedness: Signedness::Unsigned,
-        } => "U32",
-        Type::Int {
-            width: IntWidth::W32,
-            signedness: Signedness::Signed,
-        } => "I32",
-        Type::Int {
-            width: IntWidth::W64,
-            signedness: Signedness::Unsigned,
-        } => "U64",
-        Type::Matrix {
-            rows: 4,
-            columns: 4,
-            ..
-        } => "Mat4",
-        Type::Int {
-            width: IntWidth::W8,
-            signedness: Signedness::Signed,
-        } => "I8",
-        Type::Int {
-            width: IntWidth::W8,
-            signedness: Signedness::Unsigned,
-        } => "U8",
-        Type::Vector { lanes: 2, .. } => "Vec2",
-        Type::Vector { lanes: 4, .. } => "Vec4",
-        other => panic!("ZSL: reflection encountered an unsupported push-constant type {other:?}"),
-    }
-}
-
-fn reflection_to_slice_str(reflection: &ModuleReflection, types: &TypeArena) -> String {
-    let mut s = String::from("&[");
-    for (i, p) in reflection.params.iter().enumerate() {
-        if i > 0 {
-            s.push(',');
-        }
-        s.push_str("::zengpu_shader::ParamLayout { name: ");
-        push_str_lit(&mut s, &p.name);
-        s.push_str(", offset: ");
-        s.push_str(&p.layout.offset.to_string());
-        s.push_str(", size: ");
-        s.push_str(&p.layout.size.to_string());
-        s.push_str(", kind: ");
-        match (&p.layout.kind, p.binding) {
-            (LayoutKind::BufferIndex { elem }, Some(binding)) => {
-                s.push_str(&format!(
-                    "::zengpu_shader::ParamKind::BufferIndex {{ elem: ::zengpu_shader::ScalarKind::{}, binding: {} }}",
-                    scalar_kind_name(*elem, types),
-                    binding.binding,
-                ));
-            }
-            (LayoutKind::TextureIndex, Some(binding)) => {
-                s.push_str(&format!(
-                    "::zengpu_shader::ParamKind::TextureIndex {{ binding: {} }}",
-                    binding.binding,
-                ));
-            }
-            (LayoutKind::ImageIndex, Some(binding)) => {
-                s.push_str(&format!(
-                    "::zengpu_shader::ParamKind::ImageIndex {{ binding: {} }}",
-                    binding.binding,
-                ));
-            }
-            (LayoutKind::Scalar { ty }, None) => {
-                s.push_str(&format!(
-                    "::zengpu_shader::ParamKind::Scalar {{ kind: ::zengpu_shader::ScalarKind::{} }}",
-                    scalar_kind_name(*ty, types),
-                ));
-            }
-            _ => unreachable!(
-                "ZSL: reflection invariant broken: a BufferIndex layout must have a binding, a Scalar layout must not"
-            ),
-        }
-        s.push_str(" }");
-    }
-    s.push(']');
-    s
-}
-
-fn push_str_lit(s: &mut String, v: &str) {
-    s.push('"');
-    for c in v.chars() {
-        match c {
-            '"' => s.push_str("\\\""),
-            '\\' => s.push_str("\\\\"),
-            '\n' => s.push_str("\\n"),
-            '\r' => s.push_str("\\r"),
-            '\t' => s.push_str("\\t"),
-            c => s.push(c),
-        }
-    }
-    s.push('"');
-}
-
 #[allow(clippy::expect_used)]
-fn compile_error_tokens(msg: &str) -> TokenStream {
+fn compile_error_tokens(msg: &str, at: Span) -> TokenStream {
     let escaped = msg.replace('\\', "\\\\").replace('"', "\\\"");
-    format!("::core::compile_error!{{\"{escaped}\"}}")
+    let tokens: TokenStream = format!("::core::compile_error!{{\"{escaped}\"}}")
         .parse()
-        .expect("compile_error invocation must parse")
+        .expect("compile_error invocation must parse");
+    tokens
+        .into_iter()
+        .map(|mut token| {
+            token.set_span(at);
+            token
+        })
+        .collect()
 }
 
 #[cfg(test)]
-mod gate_tests {
+mod tests {
     use super::*;
 
     #[test]
@@ -570,48 +266,5 @@ mod gate_tests {
             direct
         );
         assert_eq!(shader_crate_path("", "zengpu-shader"), direct);
-    }
-
-    fn ok() -> Result<(), String> {
-        Ok(())
-    }
-
-    fn err(msg: &str) -> Result<(), String> {
-        Err(msg.to_string())
-    }
-
-    #[test]
-    fn one_lowering_backend_is_enough() {
-        let outcomes = [
-            (Backend::Spirv, err("frag_get")),
-            (Backend::Hip, ok()),
-            (Backend::Metal, err("frag_get")),
-            (Backend::Cuda, err("frag_get")),
-        ];
-        assert!(gate_outcomes(&[], &outcomes).is_ok());
-    }
-
-    #[test]
-    fn required_backend_failure_is_an_error() {
-        let outcomes = [
-            (Backend::Spirv, err("frag_get")),
-            (Backend::Hip, ok()),
-            (Backend::Metal, ok()),
-            (Backend::Cuda, ok()),
-        ];
-        let msg = gate_outcomes(&[Backend::Spirv], &outcomes).expect_err("required spirv");
-        assert!(msg.contains("`spirv`") && msg.contains("frag_get"), "{msg}");
-    }
-
-    #[test]
-    fn no_lowering_backend_is_an_error() {
-        let outcomes = [
-            (Backend::Spirv, err("a")),
-            (Backend::Hip, err("b")),
-            (Backend::Metal, err("c")),
-            (Backend::Cuda, err("d")),
-        ];
-        let msg = gate_outcomes(&[], &outcomes).expect_err("nothing lowers");
-        assert!(msg.contains("hip: b") && msg.contains("cuda: d"), "{msg}");
     }
 }

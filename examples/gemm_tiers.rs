@@ -12,11 +12,11 @@ use std::time::Instant;
 
 use zengpu::{
     AdapterRequest, BackendPreference, BufferDesc, BufferUsage, CheckedBindings, Instance,
-    MemoryUsage, PowerPreference, ZslShader, as_bytes, as_bytes_mut, zsl,
+    MemoryUsage, PowerPreference, ZslShader, as_bytes, as_bytes_mut, zsl_shader,
 };
 
 /// 16x16 threads, one output each: 16x16 per workgroup.
-const TILED: ZslShader = zsl!(
+const TILED: ZslShader = zsl_shader!(
     push P { m: u32, n: u32, k: u32 }
     @workgroup_size(16, 16)
     kernel tiled(a: device buffer<f32>, b: device buffer<f32>, c: device mut buffer<f32>, p: P) {
@@ -47,7 +47,7 @@ const TILED: ZslShader = zsl!(
 ///
 /// Each thread holds its 16 sums in registers and reads 4 a-values and 4 b-values per k, so the
 /// shared tiles are read once for sixteen multiply-adds instead of once for one.
-const REG: ZslShader = zsl!(
+const REG: ZslShader = zsl_shader!(
     push P { m: u32, n: u32, k: u32 }
     @workgroup_size(16, 16)
     kernel reg(a: device buffer<f32>, b: device buffer<f32>, c: device mut buffer<f32>, p: P) {
@@ -143,7 +143,7 @@ const REG: ZslShader = zsl!(
 ///
 /// Halving the weights halves what crosses memory and what the card must hold; the sums stay f32
 /// so the error does not grow with k.
-const REG_F16: ZslShader = zsl!(
+const REG_F16: ZslShader = zsl_shader!(
     push P { m: u32, n: u32, k: u32 }
     @workgroup_size(16, 16)
     kernel reg_f16(a: device buffer<f16>, b: device buffer<f16>, c: device mut buffer<f32>, p: P) {

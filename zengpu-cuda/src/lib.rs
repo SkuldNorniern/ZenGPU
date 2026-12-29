@@ -3201,9 +3201,9 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use zengpu_hal::{Bindings, BufferCopyOp};
-    use zengpu_shader::{ZslShader, zsl};
+    use zengpu_shader::{ZslShader, zsl_shader};
 
-    const TRIG_ZSL: ZslShader = zsl!(
+    const TRIG_ZSL: ZslShader = zsl_shader!(
         push P { len: u32 }
         @workgroup_size(64)
         kernel trig(src: device buffer<f32>, out: device mut buffer<f32>, p: P, id: global_id) {
@@ -3215,7 +3215,7 @@ mod tests {
         }
     );
 
-    const TYPED_BUFFER_ZSL: ZslShader = zsl!(
+    const TYPED_BUFFER_ZSL: ZslShader = zsl_shader!(
         push P { len: u32 }
         @workgroup_size(64)
         kernel typed(src_u: device buffer<u32>, src_i: device buffer<i32>, out_u: device mut buffer<u32>, out_i: device mut buffer<i32>, p: P, id: global_id) {
@@ -3227,7 +3227,7 @@ mod tests {
         }
     );
 
-    const COPY_ASYNC_ZSL: ZslShader = zsl!(
+    const COPY_ASYNC_ZSL: ZslShader = zsl_shader!(
         @workgroup_size(64)
         kernel copy_async_lanes(src: device buffer<u32x4>, out: device mut buffer<u32x4>) {
             shared tile: array<u32, 256>
@@ -3242,7 +3242,7 @@ mod tests {
     );
 
     /// A stored K x M: `frag_load_a_t` from the buffer and from shared, each times B.
-    const A_T_MMA_ZSL: ZslShader = zsl!(
+    const A_T_MMA_ZSL: ZslShader = zsl_shader!(
         @workgroup_size(32)
         kernel a_t_mma(at: device buffer<bf16>, b: device buffer<bf16>, out: device mut buffer<f32>) {
             shared sa: array<bf16, 256>
@@ -3262,7 +3262,7 @@ mod tests {
     );
 
     /// Eight groups write their parts; the last one in sums them all and resets the count.
-    const LAST_GROUP_ZSL: ZslShader = zsl!(
+    const LAST_GROUP_ZSL: ZslShader = zsl_shader!(
         @workgroup_size(64)
         kernel last_group(parts: device mut buffer<u32>, count: device mut buffer<u32>, out: device mut buffer<u32>) {
             let lane = local_id().x
@@ -3286,7 +3286,7 @@ mod tests {
     );
 
     /// 64 KiB of shared memory, past the 48 KiB static limit: each group reverses its slice.
-    const BIG_SHARED_ZSL: ZslShader = zsl!(
+    const BIG_SHARED_ZSL: ZslShader = zsl_shader!(
         @workgroup_size(256)
         kernel big_shared(out: device mut buffer<u32>) {
             shared tile: array<u32, 16384>
@@ -3303,7 +3303,7 @@ mod tests {
         }
     );
 
-    const FINITE_ZSL: ZslShader = zsl!(
+    const FINITE_ZSL: ZslShader = zsl_shader!(
         push P { len: u32 }
         @workgroup_size(64)
         kernel classify(src: device buffer<f32>, out: device mut buffer<u32>, p: P, id: global_id) {
@@ -5733,5 +5733,97 @@ extern "C" __global__ void slow_copy(const float* in, float* out, unsigned int n
         assert!(got == expected);
         write.wait(Duration::from_secs(5)).unwrap();
         device.destroy_buffer(buf);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod kernel_calls {
+    use std::sync::Arc;
+
+    use zengpu_hal::{AdapterRequest, DeviceRequest, GpuDevice, GpuInstance};
+    use zengpu_shader::{Batch, Buffer, zsl};
+
+    zsl! {
+        @workgroup_size(256)
+        kernel ramp(out: device mut buffer<f32>, k: f32, from: i32, id: global_id) {
+            out[id.x] = f32(i32(id.x) + from) * k
+        }
+
+        @workgroup_size(8, 8)
+        kernel grid(out: device mut buffer<u32>, width: u32, id: global_id) {
+            out[id.y * width + id.x] = id.x + id.y * 100
+        }
+
+        @workgroup_size(16)
+        kernel sums(x: device buffer<f32>, out: device mut buffer<f32>, id: global_id) {
+            shared part: array<f32, 16>
+            part[local_id().x] = x[id.x]
+            barrier()
+            if local_id().x == 0 {
+                let sum = 0.0
+                for i in 0..16 { sum = sum + part[i] }
+                out[group_id().x] = sum
+            }
+        }
+    }
+
+    #[test]
+    fn kernels_run_by_items_groups_and_batch() {
+        let Some(adapter) = crate::CudaInstance::new().request_adapter(AdapterRequest::default())
+        else {
+            return;
+        };
+        let device: Arc<dyn GpuDevice> = adapter.open(DeviceRequest::default()).unwrap().into();
+        let ramp = ramp::kernel(&device).unwrap();
+        for n in [0, 1, 256, 1000] {
+            let out = Buffer::from_slice(&device, &[-1.0f32; 1100]).unwrap();
+            let args = ramp::Args {
+                out: &out,
+                k: 0.5,
+                from: -3,
+            };
+            ramp.run(n, args).unwrap();
+            let want: Vec<f32> = (0..1100)
+                .map(|i| if i < n { (i as f32 - 3.0) * 0.5 } else { -1.0 })
+                .collect();
+            assert_eq!(out.read().unwrap(), want, "{n} items");
+        }
+
+        let grid = grid::kernel(&device).unwrap();
+        let out = Buffer::from_slice(&device, &[7u32; 12 * 9]).unwrap();
+        grid.run(
+            [10, 7],
+            grid::Args {
+                out: &out,
+                width: 12,
+            },
+        )
+        .unwrap();
+        let want: Vec<u32> = (0..9u32)
+            .flat_map(|y| (0..12u32).map(move |x| if x < 10 && y < 7 { x + y * 100 } else { 7 }))
+            .collect();
+        assert_eq!(out.read().unwrap(), want);
+
+        let x = Buffer::new(&device, 48).unwrap();
+        let out = Buffer::new(&device, 3).unwrap();
+        let sums = sums::kernel(&device).unwrap();
+        let mut batch = Batch::new(&device);
+        batch
+            .run(
+                &ramp,
+                48,
+                ramp::Args {
+                    out: &x,
+                    k: 1.0,
+                    from: 0,
+                },
+            )
+            .unwrap();
+        batch
+            .run_groups(&sums, 3, sums::Args { x: &x, out: &out })
+            .unwrap();
+        batch.submit().unwrap();
+        assert_eq!(out.read().unwrap(), [120.0, 376.0, 632.0]);
     }
 }

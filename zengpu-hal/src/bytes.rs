@@ -5,6 +5,8 @@
 use core::mem::size_of_val;
 use core::slice::{from_raw_parts, from_raw_parts_mut};
 
+use crate::half::{Bf16, F16};
+
 /// A type that is only its bytes: no padding, and every bit pattern is a valid value.
 ///
 /// Implement it for your own `#[repr(C)]` structs to upload them with [`as_bytes`].
@@ -26,6 +28,11 @@ macro_rules! pod {
 }
 
 pod! { u8 i8 u16 i16 u32 i32 u64 i64 f32 f64 }
+
+// SAFETY: a `u16`, and any bits are a float.
+unsafe impl Pod for F16 {}
+// SAFETY: as `F16`.
+unsafe impl Pod for Bf16 {}
 
 // SAFETY: an array is its elements with nothing in between.
 unsafe impl<T: Pod, const N: usize> Pod for [T; N] {}

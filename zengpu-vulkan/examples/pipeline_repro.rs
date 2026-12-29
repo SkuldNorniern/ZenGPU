@@ -14,10 +14,10 @@ use zengpu_hal::{
     GraphicsPipelineDesc, PrimitiveTopology, ShaderDesc, StepMode, VertexAttribute, VertexFormat,
     VertexLayout,
 };
-use zengpu_shader::{ZslShader, zsl};
+use zengpu_shader::{ZslShader, zsl_shader};
 use zengpu_vulkan::{DepthTarget, OffscreenTarget, VulkanInstance};
 
-const VS: ZslShader = zsl!(
+const VS: ZslShader = zsl_shader!(
     push P { model: mat4x4<f32>, view_proj: mat4x4<f32> }
     vertex vs(
         @location(0) pos: f32x3,
@@ -29,7 +29,7 @@ const VS: ZslShader = zsl!(
     }
 );
 
-const FS: ZslShader = zsl!(
+const FS: ZslShader = zsl_shader!(
     fragment fs(@location(0) v_col: f32x3) -> f32x4 {
         v_col.extend(1.0)
     }

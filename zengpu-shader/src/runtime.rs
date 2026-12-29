@@ -1,5 +1,5 @@
 //! ZSL compiled at runtime. Kernels whose shape comes from the device (tile sizes, element types,
-//! row counts) are `zsl!` kernels with parameters, or ZSL text where the structure itself changes.
+//! row counts) are kernels with parameters, or ZSL text where the structure itself changes.
 //! Either is lowered only for the backend that runs it.
 
 use zengpu_hal::{
@@ -9,7 +9,7 @@ use zengpu_hal::{
 use zengpu_zslc::backend::{cuda, hip, msl, spirv};
 use zengpu_zslc::frontend::diagnostic::Diagnostic;
 use zengpu_zslc::frontend::params::Value;
-use zengpu_zslc::frontend::parser::parse_compute_with;
+use zengpu_zslc::frontend::parser::{Shader, parse_compute, parse_items};
 use zengpu_zslc::ir::{EntryKind, Module};
 
 use crate::ZslShader;
@@ -41,11 +41,12 @@ impl From<DType> for ZslValue {
     }
 }
 
-/// A `zsl!` kernel with parameters changed, from [`ZslShader::with`]. Nothing compiles until
+/// A kernel with parameters changed, from [`ZslShader::with`]. Nothing compiles until
 /// [`Self::create`] or [`Self::compute_pipeline`], and each call compiles again: keep the
 /// pipeline.
 #[derive(Debug, Clone)]
 pub struct ZslVariant<'a> {
+    name: &'static str,
     source: &'static str,
     values: Vec<(&'a str, ZslValue)>,
 }
@@ -55,6 +56,7 @@ impl ZslShader {
     /// is an error when the variant compiles.
     pub fn with<'a>(&self, name: &'a str, value: impl Into<ZslValue>) -> ZslVariant<'a> {
         ZslVariant {
+            name: self.name,
             source: self.params,
             values: vec![(name, value.into())],
         }
@@ -89,7 +91,15 @@ impl<'a> ZslVariant<'a> {
             .iter()
             .map(|&(name, value)| Ok((name, lower(value)?)))
             .collect::<HalResult<Vec<_>>>()?;
-        parse(self.source, &values)
+        parse_items(self.source, &values)
+            .map_err(|e| failed(self.source, &e.msg, e.at))?
+            .into_iter()
+            .find(|item| item.name == self.name)
+            .and_then(|item| match item.shader {
+                Shader::Compute(module) => Some(module),
+                Shader::Graphics(_) => None,
+            })
+            .ok_or_else(|| GpuError::ShaderCompile(format!("zsl: no kernel `{}`", self.name)))
     }
 }
 
@@ -120,14 +130,14 @@ fn lower(value: ZslValue) -> HalResult<Value> {
 /// Lowers the compute kernel in `src` for `device` and creates the shader. Returns it with its
 /// entry point. Parse and lowering failures are [`GpuError::ShaderCompile`].
 pub fn create_zsl(device: &dyn GpuDevice, src: &str) -> HalResult<(ShaderHandle, String)> {
-    create(device, src, &parse(src, &[])?)
+    create(device, src, &parse(src)?)
 }
 
 /// The compute kernel in `src` as a pipeline ready to dispatch on `device`, with its own entry
 /// point and workgroup size. Destroy it with [`GpuDevice::destroy_pipeline`]; no shader is left
 /// behind.
 pub fn create_zsl_pipeline(device: &dyn GpuDevice, src: &str) -> HalResult<PipelineHandle> {
-    pipeline(device, src, &parse(src, &[])?)
+    pipeline(device, src, &parse(src)?)
 }
 
 fn pipeline(device: &dyn GpuDevice, src: &str, module: &Module) -> HalResult<PipelineHandle> {
@@ -144,8 +154,8 @@ fn pipeline(device: &dyn GpuDevice, src: &str, module: &Module) -> HalResult<Pip
     pipeline
 }
 
-fn parse(src: &str, set: &[(&str, Value)]) -> HalResult<Module> {
-    parse_compute_with(src, set).map_err(|e| failed(src, &e.msg, e.at))
+fn parse(src: &str) -> HalResult<Module> {
+    parse_compute(src).map_err(|e| failed(src, &e.msg, e.at))
 }
 
 /// `msg` with the line and column of byte `at`, and that line of the source.

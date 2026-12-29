@@ -42,9 +42,6 @@ impl<'a> Parser<'a> {
         };
 
         let (body, ret) = self.parse_gfx_body(&mut ctx, expected)?;
-        if self.pos != self.toks.len() {
-            return self.err("unexpected trailing tokens after entry point");
-        }
 
         let inputs: Vec<GfxInput> = inputs
             .into_iter()
@@ -88,7 +85,7 @@ impl<'a> Parser<'a> {
                 ret,
                 outputs,
             },
-            types: mem::replace(&mut self.types, TypeArena::new()),
+            types: self.types.clone(),
             backends: Vec::new(),
         })
     }

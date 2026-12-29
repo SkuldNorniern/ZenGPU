@@ -378,10 +378,10 @@ mod cpu_vs_vulkan_tests {
         AdapterRequest, ComputePipelineDesc, DeviceRequest, GpuDevice, GpuInstance, Scalar,
         ShaderDesc,
     };
-    use zengpu_shader::{ZslShader, zsl};
+    use zengpu_shader::{ZslShader, zsl_shader};
     use zengpu_vulkan::VulkanInstance;
 
-    const VEC_ADD_SHADER: ZslShader = zsl!(
+    const VEC_ADD_SHADER: ZslShader = zsl_shader!(
         push P { len: u32 }
         @workgroup_size(256)
         kernel add(a: device buffer<f32>, b: device buffer<f32>, out: device mut buffer<f32>, p: P, id: global_id) {
@@ -489,7 +489,7 @@ mod cpu_vs_vulkan_tests {
     const MIX64_C2_HI: u32 = 2496678331;
     const MIX64_C2_LO: u32 = 321982955;
 
-    const MIX64_SHADER: ZslShader = zsl!(
+    const MIX64_SHADER: ZslShader = zsl_shader!(
         push P { n: u32 }
 
         fn mulhi_u32(u: u32, v: u32, out result: u32) {
@@ -1126,10 +1126,10 @@ mod half_buffer_tests {
         AdapterRequest, Bindings, BufferDesc, BufferUsage, ComputePipelineDesc, DeviceRequest,
         GpuInstance, MemoryUsage, Scalar,
     };
-    use zengpu_shader::{ZslShader, zsl};
+    use zengpu_shader::{ZslShader, zsl_shader};
     use zengpu_vulkan::VulkanInstance;
 
-    const HALF_IO_ZSL: ZslShader = zsl!(
+    const HALF_IO_ZSL: ZslShader = zsl_shader!(
         push P { n: u32 }
         @workgroup_size(64)
         kernel half_io(xh: device buffer<f16>, xb: device buffer<bf16>, yh: device mut buffer<f16>, yb: device mut buffer<bf16>, sum: device mut buffer<f32>, xf: device buffer<f32>, zh: device mut buffer<f16>, zb: device mut buffer<bf16>, p: P, id: global_id) {
@@ -1339,10 +1339,10 @@ mod atomic_bitcast_tests {
         AdapterRequest, Bindings, BufferDesc, BufferUsage, ComputePipelineDesc, DeviceRequest,
         GpuDevice, GpuInstance, MemoryUsage, Scalar,
     };
-    use zengpu_shader::{ZslShader, zsl};
+    use zengpu_shader::{ZslShader, zsl_shader};
     use zengpu_vulkan::VulkanInstance;
 
-    const MINMAX_ZSL: ZslShader = zsl!(
+    const MINMAX_ZSL: ZslShader = zsl_shader!(
         push P { n: u32 }
         @workgroup_size(64)
         kernel minmax(vals: device buffer<u32>, svals: device buffer<i32>, out: device mut buffer<u32>, sout: device mut buffer<i32>, p: P, id: global_id) {
@@ -1356,7 +1356,7 @@ mod atomic_bitcast_tests {
         }
     );
 
-    const BITCAST_ZSL: ZslShader = zsl!(
+    const BITCAST_ZSL: ZslShader = zsl_shader!(
         push P { n: u32 }
         @workgroup_size(64)
         kernel bitcast_roundtrip(xs: device buffer<f32>, bits: device mut buffer<u32>, back: device mut buffer<f32>, p: P, id: global_id) {
@@ -1612,12 +1612,12 @@ mod f64_tests {
         Features, GpuDevice, GpuError, GpuInstance, MemoryUsage, Scalar,
     };
     use zengpu_hip::HipInstance;
-    use zengpu_shader::{ZslShader, zsl};
+    use zengpu_shader::{ZslShader, zsl_shader};
     use zengpu_vulkan::VulkanInstance;
 
     const OPS: usize = 18;
 
-    const F64_OPS_ZSL: ZslShader = zsl!(
+    const F64_OPS_ZSL: ZslShader = zsl_shader!(
         push P { n: u32 }
         @workgroup_size(64)
         kernel f64_ops(a: device buffer<f64>, b: device buffer<f64>, xf: device buffer<f32>, out: device mut buffer<f64>, oi: device mut buffer<i32>, ou: device mut buffer<u32>, of: device mut buffer<f32>, p: P, id: global_id) {
@@ -1651,7 +1651,7 @@ mod f64_tests {
         }
     );
 
-    const F64_SHARED_ZSL: ZslShader = zsl!(
+    const F64_SHARED_ZSL: ZslShader = zsl_shader!(
         @workgroup_size(64)
         kernel f64_shared(a: device buffer<f64>, out: device mut buffer<f64>, id: global_id) {
             shared tile: array<f64, 64>
@@ -1891,6 +1891,270 @@ mod f64_tests {
         assert!(
             matches!(err, GpuError::UnsupportedFeatures(f) if f == Features::FLOAT64),
             "{err:?}"
+        );
+    }
+}
+
+/// `zsl!` kernels called by name on every backend that has a device.
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod kernel_calls {
+    use std::sync::Arc;
+
+    use zengpu_hal::{
+        AdapterRequest, Bindings, BufferDesc, BufferUsage, DeviceRequest, DispatchOp, F16,
+        GpuDevice, GpuError, GpuInstance, MemoryUsage, Op, Queue,
+    };
+    use zengpu_shader::{Batch, Buffer, zsl};
+
+    zsl! {
+        const TILE: u32 = 8
+
+        push Shift { by: f32 }
+
+        /// `out[i] = i * k + by`
+        @workgroup_size(256)
+        kernel ramp(out: device mut buffer<f32>, k: f32, p: Shift, id: global_id) {
+            out[id.x] = f32(id.x) * k + p.by
+        }
+
+        fn squared(out v: f32) { v = v * v }
+
+        @workgroup_size(64)
+        kernel square(x: device mut buffer<f32>, id: global_id) {
+            let v = x[id.x]
+            squared(v)
+            x[id.x] = v
+        }
+
+        @workgroup_size(TILE, TILE)
+        kernel grid(out: device mut buffer<u32>, width: u32, from: i32, id: global_id) {
+            out[id.y * width + id.x] = u32(i32(id.x) + from) + id.y * 100
+        }
+
+        kernel narrow(half: device buffer<f16>, byte: device buffer<u8>, out: device mut buffer<f32>, id: global_id) {
+            out[id.x] = half[id.x] + f32(byte[id.x])
+        }
+
+        /// Each group's sum, through shared memory.
+        @workgroup_size(16)
+        kernel sums(x: device buffer<f32>, out: device mut buffer<f32>, id: global_id) {
+            shared part: array<f32, 16>
+            part[local_id().x] = x[id.x]
+            barrier()
+            if local_id().x == 0 {
+                let sum = 0.0
+                for i in 0..16 { sum = sum + part[i] }
+                out[group_id().x] = sum
+            }
+        }
+
+        @workgroup_size(64)
+        kernel slow(x: device mut buffer<f32>, id: global_id) {
+            let v = x[id.x]
+            for i in 0..200000 { v = v * 0.5 + 1.0 }
+            x[id.x] = v
+        }
+    }
+
+    fn open(instance: &dyn GpuInstance) -> Option<Arc<dyn GpuDevice>> {
+        let adapter = instance.request_adapter(AdapterRequest::default())?;
+        adapter.open(DeviceRequest::default()).ok().map(Arc::from)
+    }
+
+    fn vulkan() -> Option<Arc<dyn GpuDevice>> {
+        open(&zengpu_vulkan::VulkanInstance::new().ok()?)
+    }
+
+    fn check(device: Arc<dyn GpuDevice>) {
+        let device = &device;
+        items_run_once_each_and_nothing_past_them(device);
+        whole_groups_share_memory(device);
+        a_batch_runs_in_order(device);
+        host_access_follows_the_kernels(device);
+    }
+
+    fn items_run_once_each_and_nothing_past_them(device: &Arc<dyn GpuDevice>) {
+        let ramp = ramp::kernel(device).unwrap();
+        for n in [0, 1, 256, 1000] {
+            let out = Buffer::from_slice(device, &[-1.0f32; 1100]).unwrap();
+            let args = ramp::Args {
+                out: &out,
+                k: 0.5,
+                by: 3.0,
+            };
+            ramp.run(n, args).unwrap();
+            let want: Vec<f32> = (0..1100)
+                .map(|i| if i < n { i as f32 * 0.5 + 3.0 } else { -1.0 })
+                .collect();
+            assert_eq!(out.read().unwrap(), want, "{n} items");
+        }
+
+        let grid = grid::kernel(device).unwrap();
+        let out = Buffer::from_slice(device, &[7u32; 12 * 9]).unwrap();
+        grid.run(
+            [10, 7],
+            grid::Args {
+                out: &out,
+                width: 12,
+                from: 5,
+            },
+        )
+        .unwrap();
+        let want: Vec<u32> = (0..9u32)
+            .flat_map(|y| {
+                (0..12u32).map(move |x| if x < 10 && y < 7 { x + 5 + y * 100 } else { 7 })
+            })
+            .collect();
+        assert_eq!(out.read().unwrap(), want);
+
+        let narrow = narrow::kernel(device).unwrap();
+        let half = Buffer::from_slice(device, &[1.5, -2.0, 0.25].map(F16::from)).unwrap();
+        let byte = Buffer::from_slice(device, &[1u8, 200, 3]).unwrap();
+        let out = Buffer::new(device, 3).unwrap();
+        narrow
+            .run(
+                3,
+                narrow::Args {
+                    half: &half,
+                    byte: &byte,
+                    out: &out,
+                },
+            )
+            .unwrap();
+        assert_eq!(out.read().unwrap(), [2.5, 198.0, 3.25]);
+        assert_eq!(byte.read().unwrap(), [1, 200, 3]);
+    }
+
+    fn whole_groups_share_memory(device: &Arc<dyn GpuDevice>) {
+        let x: Vec<f32> = (0..48).map(|i| i as f32).collect();
+        let x = Buffer::from_slice(device, &x).unwrap();
+        let out = Buffer::new(device, 3).unwrap();
+        let sums = sums::kernel(device).unwrap();
+        sums.run_groups(3, sums::Args { x: &x, out: &out }).unwrap();
+        assert_eq!(out.read().unwrap(), [120.0, 376.0, 632.0]);
+    }
+
+    fn a_batch_runs_in_order(device: &Arc<dyn GpuDevice>) {
+        let (ramp, square) = (
+            ramp::kernel(device).unwrap(),
+            square::kernel(device).unwrap(),
+        );
+        let (x, copy) = (
+            Buffer::new(device, 100).unwrap(),
+            Buffer::new(device, 100).unwrap(),
+        );
+        let mut batch = Batch::new(device);
+        batch
+            .run(
+                &ramp,
+                100,
+                ramp::Args {
+                    out: &x,
+                    k: 1.0,
+                    by: 1.0,
+                },
+            )
+            .unwrap();
+        batch.run(&square, 100, square::Args { x: &x }).unwrap();
+        batch.copy(&x, &copy).unwrap();
+        batch.run(&square, 100, square::Args { x: &x }).unwrap();
+        batch.submit().unwrap();
+        let power = |p: i32| -> Vec<f32> { (1..=100).map(|i| (i as f32).powi(p)).collect() };
+        assert_eq!(copy.read().unwrap(), power(2));
+        assert_eq!(x.read().unwrap(), power(4));
+    }
+
+    /// Reads see what running kernels write, and writes do not disturb them, in memory of each
+    /// kind.
+    fn host_access_follows_the_kernels(device: &Arc<dyn GpuDevice>) {
+        let slow = slow::kernel(device).unwrap();
+        for memory in [
+            MemoryUsage::GpuOnly,
+            MemoryUsage::CpuToGpu,
+            MemoryUsage::Readback,
+        ] {
+            let raw = device
+                .create_buffer(BufferDesc {
+                    size: 4096 * 4,
+                    usage: BufferUsage::STORAGE
+                        | BufferUsage::READBACK
+                        | BufferUsage::TRANSFER_DST
+                        | BufferUsage::TRANSFER_SRC,
+                    memory,
+                })
+                .unwrap();
+            device
+                .write_buffer(raw, 0, super::as_bytes_f32(&[0.0; 4096]))
+                .unwrap();
+            let start = |queue| {
+                let op = Op::Dispatch(DispatchOp {
+                    pipeline: slow.pipeline(),
+                    bindings: Bindings {
+                        buffers: &[raw.index()],
+                        ..Default::default()
+                    },
+                    grid: [64, 1, 1],
+                });
+                device.submit(queue, &[op], &[]).unwrap()
+            };
+            for queue in [Queue::Main, Queue::Compute] {
+                start(queue);
+                let seen = super::from_bytes_f32(&device.read_buffer(raw, 0, 4096 * 4).unwrap());
+                assert_eq!(seen, [2.0; 4096], "{memory:?} {queue:?}");
+                // the kernel is done with its input before this lands
+                start(queue);
+                device
+                    .write_buffer(raw, 0, super::as_bytes_f32(&[-1.0; 4096]))
+                    .unwrap();
+                let seen = super::from_bytes_f32(&device.read_buffer(raw, 0, 4096 * 4).unwrap());
+                assert_eq!(seen, [-1.0; 4096], "{memory:?} {queue:?}");
+            }
+            device.destroy_buffer(raw);
+        }
+    }
+
+    #[test]
+    fn vulkan_kernel_calls() {
+        let Some(device) = vulkan() else { return };
+        check(device);
+    }
+
+    #[test]
+    fn hip_kernel_calls() {
+        let Some(device) = zengpu_hip::HipInstance::new()
+            .ok()
+            .and_then(|hip| open(&hip))
+        else {
+            return;
+        };
+        check(device);
+    }
+
+    #[test]
+    fn metal_kernel_calls() {
+        let Some(device) = open(&zengpu_metal::MetalInstance::new()) else {
+            return;
+        };
+        check(device);
+    }
+
+    #[test]
+    fn a_buffer_of_another_device_is_refused() {
+        let (Some(here), Some(there)) = (vulkan(), vulkan()) else {
+            return;
+        };
+        let square = square::kernel(&here).unwrap();
+        let x = Buffer::<f32>::new(&there, 4).unwrap();
+        let refused = square.run(4, square::Args { x: &x });
+        assert!(
+            matches!(refused, Err(GpuError::InvalidUsage(_))),
+            "{refused:?}"
+        );
+        assert!(
+            Batch::new(&there)
+                .run(&square, 4, square::Args { x: &x })
+                .is_err()
         );
     }
 }

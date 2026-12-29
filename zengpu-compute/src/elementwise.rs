@@ -5,12 +5,12 @@
 use zengpu_hal::{
     ComputePipelineDesc, DType, GpuDevice, GpuError, PipelineHandle, Result, Scalar, ShaderHandle,
 };
-use zengpu_shader::{ZslShader, zsl};
+use zengpu_shader::{ZslShader, zsl_shader};
 
 use crate::{BufferPool, DeviceArray, OpList};
 
 /// `out[i] = a[i] + b[i]` (matches `ZenGPU/examples/vec_add.rs`).
-const ADD_ZSL: ZslShader = zsl!(
+const ADD_ZSL: ZslShader = zsl_shader!(
     push P { len: u32 }
     @workgroup_size(256)
     kernel add(a: device buffer<f32>, b: device buffer<f32>, out: device mut buffer<f32>, p: P, id: global_id) {
@@ -21,7 +21,7 @@ const ADD_ZSL: ZslShader = zsl!(
     }
 );
 
-const RELU_ZSL: ZslShader = zsl!(
+const RELU_ZSL: ZslShader = zsl_shader!(
     push P { len: u32 }
     @workgroup_size(256)
     kernel relu(inp: device buffer<f32>, out: device mut buffer<f32>, p: P, id: global_id) {

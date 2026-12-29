@@ -5,6 +5,7 @@ pub mod arena;
 pub mod binding;
 pub mod capability;
 pub mod escape;
+pub mod items;
 pub mod layout;
 pub mod node;
 pub mod reflection;

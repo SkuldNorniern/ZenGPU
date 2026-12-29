@@ -13,29 +13,32 @@ zengpu = "0.2.0"
 ```
 
 ```rust,ignore
-use zengpu::{ZslShader, zsl};
+use zengpu::{AdapterRequest, Buffer, Instance, zsl};
 
-const SCALE: ZslShader = zsl!(
-    push Push { n: u32, scale: f32 }
-    @workgroup_size(64)
-    kernel scale(p: Push, src: device buffer<f32>, dst: device mut buffer<f32>, id: global_id) {
-        let i = id.x
-        if i < p.n {
-            dst[i] = src[i] * p.scale
-        }
+zsl! {
+    @workgroup_size(256)
+    kernel scale(src: device buffer<f32>, dst: device mut buffer<f32>, k: f32, id: global_id) {
+        dst[id.x] = src[id.x] * k
     }
-);
+}
+
+let device = Instance::builder()
+    .vulkan()
+    .build()
+    .request_adapter(AdapterRequest::default())
+    .ok_or("no GPU")?
+    .open_default()?;
+
+let src = Buffer::from_slice(&device, &input)?;
+let dst = Buffer::new(&device, input.len())?;
+let scale = scale::kernel(&device)?;
+scale.run(input.len(), scale::Args { src: &src, dst: &dst, k: 2.0 })?;
+let output = dst.read()?;
 ```
 
-One `zsl!` gives SPIR-V, HIP, CUDA and MSL, and the device picks one:
-
-```rust,ignore
-let pipeline = SCALE.compute_pipeline(&device)?;
-device.write_buffer(src, 0, as_bytes(&input))?;
-let bindings = CheckedBindings::new().buffer(src).buffer(dst).scalar(n).scalar(2.0f32);
-device.dispatch(pipeline, bindings.check(&device)?, [n.div_ceil(64), 1, 1])?;
-device.read_buffer_into(dst, 0, as_bytes_mut(&mut output))?;
-```
+One `zsl!` block holds as many kernels as you like and compiles to SPIR-V, HIP, CUDA and MSL. `Batch`
+puts many calls in one submit. `zengpu::hal` is the raw layer below, with `zsl_shader!` for one
+shader as a value.
 
 `zengpu::native` is the platform's graphics backend.
 
