@@ -44,6 +44,9 @@
 //! [`Device::raw`] gives the raw device, and each easy type its `handle()`, so the two mix.
 //! [`shader`] has raw shaders and the ZSL language.
 //!
+//! [`SharedRing`] passes frames to another process. For other shapes than a ring, raw devices share
+//! single textures and timelines.
+//!
 //! # Backends
 //!
 //! [`Device::open`] takes the first GPU it finds, [`Device::open_on`] one of a backend you name,

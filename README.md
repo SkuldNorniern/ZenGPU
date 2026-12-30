@@ -37,6 +37,7 @@ through the same device, so it follows the same choice.
 
 - **`Buffer`, `Texture`, `Image`** free themselves, and wait for the GPU by themselves.
 - **`Batch`** puts many kernel calls in one submit.
+- **`SharedRing`** draws frames in one process and shows them in another.
 - **`zengpu::hal`** is the raw layer below: handles, op lists, queues. `device.raw()` leads there.
 - **`zengpu::native`** draws, with the platform's own backend.
 
