@@ -161,8 +161,8 @@ use std::fmt::{Display, Formatter, Result as FmtResult};
 use std::slice;
 
 use zengpu_hal::{
-    BackendPreference, ComputePipelineDesc, GpuDevice, GpuError, MathMode, PipelineHandle,
-    Result as HalResult, ShaderDesc, ShaderHandle,
+    BackendPreference, BufferAccess, ComputePipelineDesc, GpuDevice, GpuError, MathMode,
+    PipelineHandle, Result as HalResult, ShaderDesc, ShaderHandle,
 };
 
 #[cfg(test)]
@@ -264,6 +264,8 @@ pub struct ZslShader {
     /// Push-constant layout and binding metadata. Compute: buffer params, then scalars. Graphics:
     /// scalars, then buffer params.
     pub reflection: &'static [ParamLayout],
+    /// What it does with each `buffer` param, in declaration order.
+    pub buffers: &'static [BufferAccess],
 }
 
 impl ZslShader {
@@ -272,17 +274,18 @@ impl ZslShader {
         &self,
         backend: BackendPreference,
     ) -> HalResult<(ShaderDesc<'_>, &'static str)> {
-        match backend {
-            BackendPreference::OpenGl => Err(GpuError::Unsupported(
-                "OpenGL shader lowering is not implemented".into(),
-            )),
-            BackendPreference::Hip => Ok((ShaderDesc::hip(self.hip_src()?), self.hip_entry)),
-            BackendPreference::Metal => Ok((ShaderDesc::msl(self.msl_src()?), "zsl_main")),
-            BackendPreference::Cuda => {
-                Ok((ShaderDesc::cuda_src(self.cuda_src()?), self.cuda_entry))
+        let (desc, entry) = match backend {
+            BackendPreference::OpenGl => {
+                return Err(GpuError::Unsupported(
+                    "OpenGL shader lowering is not implemented".into(),
+                ));
             }
-            _ => Ok((self.spirv_desc()?, "main")),
-        }
+            BackendPreference::Hip => (ShaderDesc::hip(self.hip_src()?), self.hip_entry),
+            BackendPreference::Metal => (ShaderDesc::msl(self.msl_src()?), "zsl_main"),
+            BackendPreference::Cuda => (ShaderDesc::cuda_src(self.cuda_src()?), self.cuda_entry),
+            _ => (self.spirv_desc()?, "main"),
+        };
+        Ok((desc.with_buffers(self.buffers), entry))
     }
 
     /// `Err` if there is no artifact, or its feature is off.
@@ -324,7 +327,7 @@ impl ZslShader {
     pub fn spirv_desc(&self) -> HalResult<ShaderDesc<'_>> {
         let words = self.spirv_words()?;
         let bytes = unsafe { slice::from_raw_parts(words.as_ptr() as *const u8, words.len() * 4) };
-        Ok(ShaderDesc::spirv(bytes))
+        Ok(ShaderDesc::spirv(bytes).with_buffers(self.buffers))
     }
 
     pub fn spirv_words(&self) -> HalResult<&'static [u32]> {
@@ -480,7 +483,7 @@ pub mod _zsl_priv {
     pub use super::checks::{Checked, CheckedPlace};
     pub use super::device::SharedDevice;
     pub use super::kernel::{Bind, Bound};
-    pub use zengpu_hal::{Bf16, F16, Pod, Result, Scalar};
+    pub use zengpu_hal::{Bf16, BufferAccess, F16, Pod, Result, Scalar};
 }
 
 #[cfg(test)]

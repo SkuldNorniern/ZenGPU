@@ -21,9 +21,11 @@
 use std::error::Error;
 use std::fmt::{Display, Formatter, Result as FmtResult};
 
+use zengpu_hal::BufferAccess;
 use zengpu_zslc::backend::{cuda, hip, msl, spirv};
 use zengpu_zslc::frontend::diagnostic::Diagnostic;
 use zengpu_zslc::frontend::parser::parse_compute;
+use zengpu_zslc::ir::Mutability;
 
 mod compiled;
 mod ir;
@@ -120,6 +122,7 @@ pub fn compile_with(
                 aliases: Vec::new(),
                 workspace,
                 reduce: None,
+                access: r.access,
                 spirv: r.spirv,
                 hip: r.hip,
                 cuda: r.cuda,
@@ -144,6 +147,7 @@ pub fn compile_with(
         aliases,
         workspace,
         reduce,
+        access: main.access,
         spirv: main.spirv,
         hip: main.hip,
         cuda: main.cuda,
@@ -152,6 +156,7 @@ pub fn compile_with(
 }
 
 struct Lowered {
+    access: Vec<BufferAccess>,
     spirv: Result<Vec<u32>, TileError>,
     hip: Result<BackendSource, TileError>,
     cuda: Result<BackendSource, TileError>,
@@ -166,7 +171,16 @@ fn lower_backends(zsl: &str) -> Result<Lowered, TileError> {
             e.msg, e.at
         ))
     })?;
+    let access = module
+        .buffer_access()
+        .into_iter()
+        .map(|access| match access {
+            Mutability::Read => BufferAccess::Read,
+            Mutability::ReadWrite => BufferAccess::ReadWrite,
+        })
+        .collect();
     Ok(Lowered {
+        access,
         spirv: backend("spirv", spirv::lower_compute(&module).map(|w| w.to_vec())),
         hip: backend(
             "hip",

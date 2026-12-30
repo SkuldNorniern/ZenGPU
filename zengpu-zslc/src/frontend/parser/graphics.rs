@@ -75,6 +75,13 @@ impl<'a> Parser<'a> {
                 inputs,
                 scalar_params,
                 buf_elems: buf_params.iter().map(|b| ctx.buffers[b].1).collect(),
+                buf_access: buf_params
+                    .iter()
+                    .map(|b| match ctx.buffers[b].0 {
+                        true => Mutability::ReadWrite,
+                        false => Mutability::Read,
+                    })
+                    .collect(),
                 buf_params,
                 textures: ctx.textures.clone(),
                 compare_textures: ctx.compares.get(),

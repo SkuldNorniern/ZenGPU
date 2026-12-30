@@ -1,8 +1,9 @@
 use std::time::Duration;
 
 use zengpu_hal::{
-    BackendPreference, Bindings, BufferHandle, ComputePipelineDesc, ComputePipelineHints,
-    DispatchOp, GpuDevice, Op, PipelineHandle, PipelineStats, Queue, ShaderDesc, ShaderHandle,
+    BackendPreference, Bindings, BufferAccess, BufferHandle, ComputePipelineDesc,
+    ComputePipelineHints, DispatchOp, GpuDevice, Op, PipelineHandle, PipelineStats, Queue,
+    ShaderDesc, ShaderHandle,
 };
 
 use crate::TileError;
@@ -43,6 +44,8 @@ pub struct CompiledTile {
     /// Lanes per subgroup the code needs, when it uses the matrix unit.
     pub(crate) subgroup: Option<u32>,
     pub(crate) notes: Vec<String>,
+    /// Of every buffer param: tensors, aliases, then the workspace.
+    pub(crate) access: Vec<BufferAccess>,
     pub(crate) spirv: Result<Vec<u32>, TileError>,
     pub(crate) hip: Result<BackendSource, TileError>,
     pub(crate) cuda: Result<BackendSource, TileError>,
@@ -102,32 +105,24 @@ impl CompiledTile {
     }
 
     pub fn load(&self, device: &dyn GpuDevice) -> Result<TileProgram, TileError> {
+        let create = |desc: ShaderDesc<'_>| device.create_shader(desc.with_buffers(&self.access));
         let (shader, entry) = match device.backend() {
             BackendPreference::Hip => {
                 let src = self.hip()?;
-                (
-                    gpu(device.create_shader(ShaderDesc::hip(&src.text)))?,
-                    src.entry.as_str(),
-                )
+                (gpu(create(ShaderDesc::hip(&src.text)))?, src.entry.as_str())
             }
             BackendPreference::Vulkan => {
                 let bytes: Vec<u8> = self.spirv()?.iter().flat_map(|w| w.to_le_bytes()).collect();
-                (
-                    gpu(device.create_shader(ShaderDesc::spirv(&bytes)))?,
-                    "main",
-                )
+                (gpu(create(ShaderDesc::spirv(&bytes)))?, "main")
             }
             BackendPreference::Metal => {
                 let src = self.msl()?;
-                (
-                    gpu(device.create_shader(ShaderDesc::msl(&src.text)))?,
-                    src.entry.as_str(),
-                )
+                (gpu(create(ShaderDesc::msl(&src.text)))?, src.entry.as_str())
             }
             BackendPreference::Cuda => {
                 let src = self.cuda()?;
                 (
-                    gpu(device.create_shader(ShaderDesc::cuda_src(&src.text)))?,
+                    gpu(create(ShaderDesc::cuda_src(&src.text)))?,
                     src.entry.as_str(),
                 )
             }

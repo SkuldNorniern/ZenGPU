@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use crate::ir::binding::{self, BindingInfo};
 use crate::ir::layout::{self, LayoutInfo};
-use crate::ir::{EntryKind, GraphicsModule, Module};
+use crate::ir::{EntryKind, GraphicsModule, Module, Mutability};
 
 /// push-constant layout, plus the bindless SSBO table for buffer params.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,11 +25,14 @@ pub struct ModuleReflection {
     /// Hints that SPIR-V cannot express (`@waves_per_eu`, `@min_blocks`, `@cu_mode`), which SPIR-V
     /// drops. Empty if there are none.
     pub spirv_ignored_hints: Vec<&'static str>,
+    /// Writability of each buffer param, in declaration order.
+    pub buffers: Vec<Mutability>,
 }
 
 fn merge(
     layouts: Vec<(String, LayoutInfo)>,
     bindings: Vec<(String, BindingInfo)>,
+    buffers: Vec<Mutability>,
 ) -> ModuleReflection {
     let mut bindings: HashMap<String, BindingInfo> = bindings.into_iter().collect();
     let params = layouts
@@ -46,6 +49,7 @@ fn merge(
     ModuleReflection {
         params,
         spirv_ignored_hints: Vec::new(),
+        buffers,
     }
 }
 
@@ -53,6 +57,7 @@ pub fn reflect_compute(module: &Module) -> ModuleReflection {
     let mut reflection = merge(
         layout::compute_layout(module),
         binding::compute_bindings(module),
+        module.buffer_access(),
     );
     let EntryKind::Compute { occupancy, .. } = module.entry.kind;
     if occupancy.waves_per_eu.is_some() {
@@ -71,6 +76,7 @@ pub fn reflect_graphics(module: &GraphicsModule) -> ModuleReflection {
     merge(
         layout::graphics_layout(module),
         binding::graphics_bindings(module),
+        module.entry.buf_access.clone(),
     )
 }
 
@@ -106,5 +112,9 @@ mod tests {
         assert!(reflection.params[1].binding.is_some());
         assert!(reflection.params[2].binding.is_none());
         assert!(reflection.params[3].binding.is_none());
+        assert_eq!(
+            reflection.buffers,
+            [Mutability::Read, Mutability::ReadWrite]
+        );
     }
 }

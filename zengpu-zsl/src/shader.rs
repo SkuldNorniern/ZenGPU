@@ -10,7 +10,7 @@ use zengpu_zslc::ir::arena::TypeArena;
 use zengpu_zslc::ir::layout::LayoutKind;
 use zengpu_zslc::ir::reflection::{ModuleReflection, reflect_compute, reflect_graphics};
 use zengpu_zslc::ir::types::TypeId;
-use zengpu_zslc::ir::{Backend, EntryKind};
+use zengpu_zslc::ir::{Backend, EntryKind, Mutability};
 
 use crate::source::Source;
 use crate::tokens;
@@ -279,6 +279,14 @@ fn literal(item: &Item, params: &str) -> Result<String, String> {
     push_str_lit(&mut s, params);
     s.push_str(", reflection: ");
     s.push_str(&reflection_to_slice_str(&reflection, types));
+    s.push_str(", buffers: &[");
+    for access in &reflection.buffers {
+        s.push_str(match access {
+            Mutability::Read => "::zengpu_shader::_zsl_priv::BufferAccess::Read,",
+            Mutability::ReadWrite => "::zengpu_shader::_zsl_priv::BufferAccess::ReadWrite,",
+        });
+    }
+    s.push(']');
     s.push_str(" }");
 
     Ok(s)

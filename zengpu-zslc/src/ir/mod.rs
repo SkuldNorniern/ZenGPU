@@ -38,7 +38,6 @@ pub enum ParamKind {
     /// checked in `ir::build`.
     Buffer {
         elem: TypeId,
-        #[allow(dead_code)]
         mutability: Mutability,
     },
     Scalar(TypeId),
@@ -141,6 +140,19 @@ pub struct Module {
     pub backends: Vec<Backend>,
 }
 
+impl Module {
+    /// Writability of each buffer param, in declaration order.
+    pub fn buffer_access(&self) -> Vec<Mutability> {
+        let params = self.entry.params.iter();
+        params
+            .filter_map(|p| match p.kind {
+                ParamKind::Buffer { mutability, .. } => Some(mutability),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct GfxInput {
     pub name: String,
@@ -196,6 +208,8 @@ pub struct GraphicsEntry {
     pub buf_params: Vec<String>,
     /// Each buffer param's element type, in `buf_params`' order.
     pub buf_elems: Vec<TypeId>,
+    /// Each buffer param's writability, in `buf_params`' order.
+    pub buf_access: Vec<Mutability>,
     /// Name of the bindless texture table, sampled as `name[slot].sample(uv)`.
     pub textures: Option<String>,
     /// The body calls `sample_compare`, so the texture table holds depth images.

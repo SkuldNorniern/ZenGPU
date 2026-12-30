@@ -99,10 +99,22 @@ pub enum MathMode {
     Precise,
 }
 
+/// What a shader does with a buffer it is bound to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BufferAccess {
+    Read,
+    /// Writes it, or may.
+    ReadWrite,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct ShaderDesc<'a> {
     pub source: ShaderSource<'a>,
     pub math: MathMode,
+    /// One per `buffer` param, in the order of [`crate::Bindings::buffers`]. Work that only reads
+    /// the same buffers may then run side by side. `None`, or a buffer past the end, counts as
+    /// written. ZSL shaders fill it in.
+    pub buffers: Option<&'a [BufferAccess]>,
 }
 
 impl<'a> ShaderDesc<'a> {
@@ -110,30 +122,44 @@ impl<'a> ShaderDesc<'a> {
         Self {
             source: ShaderSource::Spirv(bytes),
             math: MathMode::Fast,
+            buffers: None,
         }
     }
     pub fn ptx(bytes: &'a [u8]) -> Self {
         Self {
             source: ShaderSource::Ptx(bytes),
             math: MathMode::Fast,
+            buffers: None,
         }
     }
     pub fn msl(source: &'a str) -> Self {
         Self {
             source: ShaderSource::Msl(source.as_bytes()),
             math: MathMode::Fast,
+            buffers: None,
         }
     }
     pub fn hip(source: &'a str) -> Self {
         Self {
             source: ShaderSource::Hip(source.as_bytes()),
             math: MathMode::Fast,
+            buffers: None,
         }
     }
     pub fn cuda_src(source: &'a str) -> Self {
         Self {
             source: ShaderSource::CudaSrc(source.as_bytes()),
             math: MathMode::Fast,
+            buffers: None,
+        }
+    }
+
+    /// This shader with what it does to each of its buffers. A buffer called
+    /// [`BufferAccess::Read`] that the shader writes is a data race.
+    pub fn with_buffers(self, buffers: &'a [BufferAccess]) -> Self {
+        Self {
+            buffers: Some(buffers),
+            ..self
         }
     }
 

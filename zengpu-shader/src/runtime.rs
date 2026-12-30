@@ -3,14 +3,14 @@
 //! Either is lowered only for the backend that runs it.
 
 use zengpu_hal::{
-    BackendPreference, ComputePipelineDesc, DType, GpuDevice, GpuError, PipelineHandle,
-    Result as HalResult, ShaderDesc, ShaderHandle,
+    BackendPreference, BufferAccess, ComputePipelineDesc, DType, GpuDevice, GpuError,
+    PipelineHandle, Result as HalResult, ShaderDesc, ShaderHandle,
 };
 use zengpu_zslc::backend::{cuda, hip, msl, spirv};
 use zengpu_zslc::frontend::diagnostic::Diagnostic;
 use zengpu_zslc::frontend::params::Value;
 use zengpu_zslc::frontend::parser::{Shader, parse_compute, parse_items};
-use zengpu_zslc::ir::{EntryKind, Module};
+use zengpu_zslc::ir::{EntryKind, Module, Mutability};
 
 use crate::ZslShader;
 
@@ -172,35 +172,35 @@ fn failed(src: &str, msg: &str, at: Option<usize>) -> GpuError {
 
 fn create(device: &dyn GpuDevice, src: &str, module: &Module) -> HalResult<(ShaderHandle, String)> {
     let lowering = |d: Diagnostic| failed(src, &d.message, d.span);
+    let buffers: Vec<_> = module
+        .buffer_access()
+        .into_iter()
+        .map(|access| match access {
+            Mutability::Read => BufferAccess::Read,
+            Mutability::ReadWrite => BufferAccess::ReadWrite,
+        })
+        .collect();
+    let create = |desc: ShaderDesc<'_>| device.create_shader(desc.with_buffers(&buffers));
     match device.backend() {
         BackendPreference::OpenGl => Err(GpuError::Unsupported(
             "OpenGL shader lowering is not implemented".into(),
         )),
         BackendPreference::Hip => {
             let s = hip::lower_compute(module).map_err(lowering)?;
-            Ok((device.create_shader(ShaderDesc::hip(&s.source))?, s.entry))
+            Ok((create(ShaderDesc::hip(&s.source))?, s.entry))
         }
         BackendPreference::Cuda => {
             let s = cuda::lower_compute(module).map_err(lowering)?;
-            Ok((
-                device.create_shader(ShaderDesc::cuda_src(&s.source))?,
-                s.entry,
-            ))
+            Ok((create(ShaderDesc::cuda_src(&s.source))?, s.entry))
         }
         BackendPreference::Metal => {
             let s = msl::lower_compute(module).map_err(lowering)?;
-            Ok((
-                device.create_shader(ShaderDesc::msl(&s.source))?,
-                s.entry.to_string(),
-            ))
+            Ok((create(ShaderDesc::msl(&s.source))?, s.entry.to_string()))
         }
         _ => {
             let words = spirv::lower_compute(module).map_err(lowering)?;
             let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-            Ok((
-                device.create_shader(ShaderDesc::spirv(&bytes))?,
-                "main".to_string(),
-            ))
+            Ok((create(ShaderDesc::spirv(&bytes))?, "main".to_string()))
         }
     }
 }
