@@ -243,14 +243,13 @@ impl Surface for MetalSurface {
     fn present(&self, frame: Self::Frame, list: Self::CommandList) -> Result<()> {
         // a failed list skipped draws, so its drawable holds undefined pixels: the layer keeps its
         // last good contents and the error is returned
-        let (cmd, recorded, used) = list.finish();
-        if recorded.is_none() {
-            cmd.present_drawable(&frame.drawable);
+        let list = list.finish();
+        if list.error.is_none() {
+            list.cmd.present_drawable(&frame.drawable);
         }
-        self.inner.track(&cmd, used)?;
-        self.inner.commit(&cmd);
+        self.inner.commit_list(&list)?;
         drop(frame);
-        recorded.map_or(Ok(()), Err)
+        list.error.map_or(Ok(()), Err)
     }
 }
 
@@ -332,6 +331,10 @@ impl GraphicsDevice for MetalDevice {
             .get(pool)
             .ok_or_else(|| GpuError::Backend("metal: stale query pool handle".into()))?;
         Ok(timestamps::read(pool))
+    }
+
+    fn compute_in_command_lists(&self) -> bool {
+        true
     }
 
     fn supports_dual_source_blending(&self) -> bool {

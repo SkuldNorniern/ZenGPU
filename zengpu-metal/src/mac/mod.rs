@@ -1,6 +1,7 @@
 //! The Metal backend proper, on macOS and iOS.
 
 mod command;
+mod compute;
 mod convert;
 mod count;
 mod device;

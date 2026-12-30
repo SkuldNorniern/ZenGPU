@@ -2,7 +2,6 @@
 
 use std::any::Any;
 use std::collections::HashMap;
-use std::ffi::c_void;
 use std::mem::{discriminant, take};
 use std::ptr::copy_nonoverlapping;
 use std::str::from_utf8;
@@ -13,25 +12,27 @@ use std::time::{Duration, Instant};
 use block::ConcreteBlock;
 use metal::{
     BlitCommandEncoderRef, Buffer, CommandBuffer, CommandBufferRef, CommandQueue,
-    ComputeCommandEncoderRef, ComputePipelineState, CounterSampleBuffer, DepthStencilState, Device,
-    Library, MTLBlitOption, MTLCommandBufferStatus, MTLGPUFamily, MTLOrigin, MTLPrimitiveType,
-    MTLResourceOptions, MTLSize, MTLStorageMode, MTLTextureType, MTLTextureUsage, NSRange,
-    RenderPipelineState, SamplerDescriptor, SamplerState, Texture, TextureDescriptor,
+    ComputePipelineState, CounterSampleBuffer, DepthStencilState, Device, Library, MTLBlitOption,
+    MTLCommandBufferStatus, MTLGPUFamily, MTLOrigin, MTLPrimitiveType, MTLResourceOptions, MTLSize,
+    MTLStorageMode, MTLTextureType, MTLTextureUsage, NSRange, RenderPipelineState,
+    SamplerDescriptor, SamplerState, Texture, TextureDescriptor,
 };
 use objc::rc::autoreleasepool;
 use objc::runtime::{BOOL, NO, Object};
 use objc::{msg_send, sel, sel_impl};
 use zengpu_hal::{
     BackendPreference, BufferCopyOp, BufferDesc, BufferHandle, BufferUsage, ComputeCaps,
-    ComputePipelineDesc, DType, DeviceLimits, DispatchOp, Features, Format, FormatCaps, GpuDevice,
-    GpuError, HalCapabilities, Handle, IndirectDispatchOp, MathMode, MemoryBudget, MmaShape, Op,
-    Pending, PipelineHandle, Point, QueryPoolHandle, Queue, ReadbackStats, Reduction, Result,
-    SamplerDesc, SamplerHandle, Scalar, ShaderDesc, ShaderHandle, ShaderSource, SlotMap,
-    TargetHandle, TexDim, TextureDesc, TextureHandle, TextureRead, TextureReadback, TextureRegion,
-    TextureUsage, TextureWrite, Timeline, Timelines, TransferCaps, UsageError, VideoCodec,
-    VideoDecodeCaps, VideoDecoderHandle, VideoInfo, VideoPlanes, marker,
+    ComputePipelineDesc, DType, DeviceLimits, Features, Format, FormatCaps, GpuDevice, GpuError,
+    HalCapabilities, Handle, MathMode, MemoryBudget, MmaShape, Op, Pending, PipelineHandle, Point,
+    QueryPoolHandle, Queue, ReadbackStats, Reduction, Result, SamplerDesc, SamplerHandle, Scalar,
+    ShaderDesc, ShaderHandle, ShaderSource, SlotMap, TargetHandle, TexDim, TextureDesc,
+    TextureHandle, TextureRead, TextureReadback, TextureRegion, TextureUsage, TextureWrite,
+    Timeline, Timelines, TransferCaps, UsageError, VideoCodec, VideoDecodeCaps, VideoDecoderHandle,
+    VideoInfo, VideoPlanes, marker,
 };
 
+use super::command::FinishedList;
+use super::compute::ResolvedDispatch;
 use super::convert;
 use super::readback::ReadPool;
 use super::table::{TABLE_CAPACITY, TextureTable};
@@ -61,7 +62,7 @@ pub(crate) struct LevelSlot {
 
 impl MetalTexture {
     /// One level of one layer, which a kernel takes as a plain 2D texture.
-    fn level_view(&self, layer: u32, level: u32) -> Texture {
+    pub(super) fn level_view(&self, layer: u32, level: u32) -> Texture {
         self.tex.new_texture_view_from_slice(
             convert::pixel_format(self.desc.format),
             MTLTextureType::D2,
@@ -72,7 +73,7 @@ impl MetalTexture {
 }
 
 /// Image slots for single-level views, past the texture-index range.
-const LEVEL_VIEW_BASE: u32 = 1 << 30;
+pub(super) const LEVEL_VIEW_BASE: u32 = 1 << 30;
 const LEVEL_VIEW_CAPACITY: u32 = 1024;
 
 #[derive(Default)]
@@ -102,7 +103,7 @@ impl LevelViews {
         }
     }
 
-    fn get(&self, slot: u32) -> Option<Texture> {
+    pub(super) fn get(&self, slot: u32) -> Option<Texture> {
         self.views.get(&slot).cloned()
     }
 }
@@ -154,7 +155,8 @@ pub(crate) struct Inner {
     pub(crate) depth_table: Mutex<Option<TextureTable>>,
     pub(crate) level_views: Mutex<LevelViews>,
     /// Last committed buffer. Earlier ones finish first, so waiting on it waits for the device.
-    pub(crate) last_submit: Mutex<Option<CommandBuffer>>,
+    /// The buffers of the last submit, for `wait_idle`.
+    pub(crate) last_submit: Mutex<Vec<CommandBuffer>>,
     pub(crate) lost: AtomicBool,
     /// Signalled as each command buffer completes.
     pub(crate) completions: Arc<Completions>,
@@ -241,16 +243,35 @@ impl Inner {
     }
 
     pub(crate) fn commit(&self, cmd: &CommandBufferRef) {
+        self.commit_after(&[], cmd);
+    }
+
+    /// Commits `parts`, then `cmd`. They count as one submit, done when `cmd` is.
+    fn commit_after(&self, parts: &[CommandBuffer], cmd: &CommandBufferRef) {
         self.committed.fetch_add(1, Ordering::AcqRel);
         let completions = Arc::clone(&self.completions);
         let handler = ConcreteBlock::new(move |_: &CommandBufferRef| completions.ring()).copy();
         cmd.add_completed_handler(&handler);
-        if let Ok(mut last) = self.last_submit.lock() {
-            cmd.commit();
-            *last = Some(cmd.to_owned());
-        } else {
-            cmd.commit();
+        let last = self.last_submit.lock();
+        for part in parts {
+            part.commit();
         }
+        cmd.commit();
+        if let Ok(mut last) = last {
+            last.clear();
+            last.extend_from_slice(parts);
+            last.push(cmd.to_owned());
+        }
+    }
+
+    /// Commits a finished list. Its buffers are busy until every part is done.
+    pub(crate) fn commit_list(&self, list: &FinishedList) -> Result<()> {
+        // tracked first: no window where a buffer reads free
+        for cmd in list.parts.iter().chain([&list.cmd]) {
+            self.track(cmd, list.used.clone())?;
+        }
+        self.commit_after(&list.parts, &list.cmd);
+        Ok(())
     }
 
     /// Marks `slots` busy until `cmd` completes. Finished entries are dropped first.
@@ -373,12 +394,8 @@ impl Inner {
     }
 
     pub(crate) fn wait_idle(&self) -> Result<()> {
-        let last = lock(&self.last_submit)?.take();
-        if let Some(cmd) = last {
-            cmd.wait_until_completed();
-            self.check(&cmd)?;
-        }
-        Ok(())
+        let last = take(&mut *lock(&self.last_submit)?);
+        last.iter().try_for_each(|cmd| self.wait_for(cmd))
     }
 
     fn texture_storage(&self, desc: &TextureDesc) -> MTLStorageMode {
@@ -554,7 +571,7 @@ impl MetalDevice {
                 table: Mutex::new(table),
                 depth_table: Mutex::new(depth_table),
                 level_views: Mutex::new(LevelViews::default()),
-                last_submit: Mutex::new(None),
+                last_submit: Mutex::default(),
                 lost: AtomicBool::new(false),
                 completions: Arc::default(),
                 committed: AtomicU64::new(0),
@@ -588,11 +605,9 @@ impl MetalDevice {
     /// A command the list could not record is returned as the error, after what was recorded
     /// before it is committed.
     pub fn submit_list(&self, list: super::command::MetalCommandList) -> Result<u64> {
-        let (cmd, recorded, used) = list.finish();
-        // tracked first: no window where the buffer reads free
-        self.inner.track(&cmd, used)?;
-        self.inner.commit(&cmd);
-        recorded.map_or(Ok(0), Err)
+        let list = list.finish();
+        self.inner.commit_list(&list)?;
+        list.error.map_or(Ok(0), Err)
     }
 
     /// Waits for the whole queue for now, never less than asked.
@@ -602,9 +617,12 @@ impl MetalDevice {
 
     /// Errors as [`Self::submit_list`].
     pub fn submit_and_wait(&self, list: super::command::MetalCommandList) -> Result<()> {
-        let (cmd, recorded, _) = list.finish();
-        self.inner.commit_and_wait(&cmd)?;
-        recorded.map_or(Ok(()), Err)
+        let list = list.finish();
+        self.inner.commit_list(&list)?;
+        for cmd in list.parts.iter().chain([&list.cmd]) {
+            self.inner.wait_for(cmd)?;
+        }
+        list.error.map_or(Ok(()), Err)
     }
 
     /// Puts `texture` at its own slot in the bindless table. Returns `None` for a stale handle or a
@@ -944,163 +962,6 @@ impl MetalDevice {
         self.stage_into(&tex, &layout, region, data)
     }
 
-    /// Dispatches a compute pipeline.
-    ///
-    /// Buffers in `bindings.buffers` bind to `[[buffer(0..n)]]`, and scalars pack into `Push` at
-    /// `[[buffer(n)]]`. Textures in `bindings.textures` (table slots) bind to `[[texture(0..t)]]`,
-    /// samplers to `[[sampler(0..t)]]`, and storage images follow. `grid` is the threadgroup count.
-    /// The pipeline's `block` is threads per threadgroup.
-    fn resolve_dispatch(&self, op: &DispatchOp<'_>) -> Result<ResolvedDispatch> {
-        let (state, block) = match lock(&self.inner.pipelines)?.get(op.pipeline) {
-            Some(MetalPipeline::Compute { state, block }) => (state.clone(), *block),
-            Some(MetalPipeline::Render(_)) => {
-                return Err(GpuError::Dispatch(
-                    "metal: dispatch needs a compute pipeline".into(),
-                ));
-            }
-            None => return Err(GpuError::Backend("metal: invalid pipeline handle".into())),
-        };
-        let threads = u64::from(block[0]) * u64::from(block[1]) * u64::from(block[2]);
-        if threads == 0 || threads > state.max_total_threads_per_threadgroup() {
-            return Err(GpuError::Dispatch(format!(
-                "metal: workgroup of {threads} threads; this pipeline allows {}",
-                state.max_total_threads_per_threadgroup()
-            )));
-        }
-        let b = &op.bindings;
-        let buffer_slots = b.buffers.len() + usize::from(!b.scalars.is_empty());
-        let texture_slots = b.textures.len() + b.images.len();
-        if buffer_slots > MAX_BUFFER_SLOTS
-            || b.textures.len() > MAX_SAMPLER_SLOTS
-            || texture_slots > MAX_TEXTURE_SLOTS
-        {
-            return Err(GpuError::Dispatch(format!(
-                "metal: {} buffers{}, {} sampled textures and {} images exceed the argument \
-                 table ({MAX_BUFFER_SLOTS} buffer, {MAX_SAMPLER_SLOTS} sampler and \
-                 {MAX_TEXTURE_SLOTS} texture slots)",
-                b.buffers.len(),
-                if b.scalars.is_empty() {
-                    ""
-                } else {
-                    " plus push data"
-                },
-                b.textures.len(),
-                b.images.len(),
-            )));
-        }
-        if b.scalars.len() * 4 > MAX_PUSH_BYTES {
-            return Err(GpuError::Dispatch(format!(
-                "metal: {} scalars exceed the {MAX_PUSH_BYTES}-byte push block",
-                b.scalars.len()
-            )));
-        }
-        let buffers: Vec<Buffer> = {
-            let table = lock(&self.inner.buffers)?;
-            op.bindings
-                .buffers
-                .iter()
-                .map(|&slot| {
-                    table
-                        .get_by_slot_index(slot)
-                        .map(|b| b.buf.clone())
-                        .ok_or_else(|| {
-                            GpuError::Backend("metal: invalid buffer slot in bindings".into())
-                        })
-                })
-                .collect::<Result<_>>()?
-        };
-        let sampled: Vec<(Texture, SamplerState)> = {
-            let table = lock(&self.inner.table)?;
-            op.bindings
-                .textures
-                .iter()
-                .map(|&slot| {
-                    table.get(slot).ok_or_else(|| {
-                        GpuError::Backend("metal: texture slot in bindings is not bound".into())
-                    })
-                })
-                .collect::<Result<_>>()?
-        };
-        let images: Vec<Texture> = {
-            let textures = lock(&self.inner.textures)?;
-            let views = lock(&self.inner.level_views)?;
-            op.bindings
-                .images
-                .iter()
-                .map(|&slot| {
-                    if slot >= LEVEL_VIEW_BASE {
-                        return views.get(slot).ok_or_else(|| {
-                            GpuError::Backend("metal: invalid image slot in bindings".into())
-                        });
-                    }
-                    match textures.get_by_slot_index(slot) {
-                        Some(t) if t.desc.usage.contains(TextureUsage::STORAGE) => {
-                            Ok(if t.desc.array_layers > 1 {
-                                t.level_view(0, 0)
-                            } else {
-                                t.tex.clone()
-                            })
-                        }
-                        Some(_) => Err(GpuError::InvalidUsage(UsageError::MissingUsage {
-                            resource: "bound image",
-                            needed: "STORAGE",
-                        })),
-                        None => Err(GpuError::Backend(
-                            "metal: invalid image slot in bindings".into(),
-                        )),
-                    }
-                })
-                .collect::<Result<_>>()?
-        };
-        Ok(ResolvedDispatch {
-            state,
-            block,
-            grid: op.grid,
-            buffers,
-            sampled,
-            images,
-            push: pack_scalars(op.bindings.scalars),
-            indirect: None,
-        })
-    }
-
-    /// A dispatch whose group counts are three `u32` at `op.offset` in `op.args`.
-    fn resolve_indirect(&self, op: &IndirectDispatchOp<'_>) -> Result<ResolvedDispatch> {
-        let args = {
-            let buffers = lock(&self.inner.buffers)?;
-            let args = buffers
-                .get(op.args)
-                .ok_or_else(|| GpuError::Backend("metal: invalid indirect buffer handle".into()))?;
-            if !args.usage.contains(BufferUsage::INDIRECT) {
-                return Err(GpuError::InvalidUsage(UsageError::MissingUsage {
-                    resource: "indirect dispatch arguments",
-                    needed: "INDIRECT",
-                }));
-            }
-            let fits = op.offset.is_multiple_of(4)
-                && op
-                    .offset
-                    .checked_add(12)
-                    .is_some_and(|end| end <= args.size);
-            if !fits {
-                return Err(GpuError::InvalidUsage(UsageError::BindingMismatch(
-                    format!(
-                        "indirect dispatch arguments at {} do not fit {} bytes, 4 aligned",
-                        op.offset, args.size
-                    ),
-                )));
-            }
-            args.buf.clone()
-        };
-        let mut resolved = self.resolve_dispatch(&DispatchOp {
-            pipeline: op.pipeline,
-            bindings: op.bindings,
-            grid: [1, 1, 1],
-        })?;
-        resolved.indirect = Some((args, op.offset));
-        Ok(resolved)
-    }
-
     fn resolve_copy(&self, copy: &BufferCopyOp) -> Result<ResolvedCopy> {
         let buffers = lock(&self.inner.buffers)?;
         let (Some(src), Some(dst)) = (buffers.get(copy.src), buffers.get(copy.dst)) else {
@@ -1125,9 +986,9 @@ impl MetalDevice {
         let resolved = ops
             .iter()
             .map(|op| match op {
-                Op::Dispatch(d) => self.resolve_dispatch(d).map(Resolved::Dispatch),
+                Op::Dispatch(d) => self.inner.resolve_dispatch(d).map(Resolved::Dispatch),
                 Op::Copy(c) => self.resolve_copy(c).map(Resolved::Copy),
-                Op::DispatchIndirect(d) => self.resolve_indirect(d).map(Resolved::Dispatch),
+                Op::DispatchIndirect(d) => self.inner.resolve_indirect(d).map(Resolved::Dispatch),
                 Op::Timestamp { pool, index } => self
                     .resolve_timestamp(*pool, *index)
                     .map(Resolved::Timestamp),
@@ -1212,59 +1073,6 @@ impl MetalDevice {
 const MAX_TEXTURE_2D: u32 = 16384;
 const MAX_TEXTURE_3D: u32 = 2048;
 const MAX_TEXTURE_LAYERS: u32 = 2048;
-
-/// Compute argument table sizes on every Metal GPU family ZenGPU runs on.
-const MAX_BUFFER_SLOTS: usize = 31;
-const MAX_SAMPLER_SLOTS: usize = 16;
-const MAX_TEXTURE_SLOTS: usize = 128;
-/// `setBytes` limit.
-const MAX_PUSH_BYTES: usize = 4096;
-
-struct ResolvedDispatch {
-    state: ComputePipelineState,
-    block: [u32; 3],
-    grid: [u32; 3],
-    buffers: Vec<Buffer>,
-    sampled: Vec<(Texture, SamplerState)>,
-    images: Vec<Texture>,
-    push: Vec<u8>,
-    /// The group counts the GPU wrote, and where, in place of `grid`.
-    indirect: Option<(Buffer, u64)>,
-}
-
-impl ResolvedDispatch {
-    fn encode(&self, enc: &ComputeCommandEncoderRef) {
-        // Metal rejects an empty grid; it runs nothing anyway.
-        if self.indirect.is_none() && self.grid.contains(&0) {
-            return;
-        }
-        enc.set_compute_pipeline_state(&self.state);
-        for (i, b) in self.buffers.iter().enumerate() {
-            enc.set_buffer(i as u64, Some(b), 0);
-        }
-        for (i, (tex, smp)) in self.sampled.iter().enumerate() {
-            enc.set_texture(i as u64, Some(tex));
-            enc.set_sampler_state(i as u64, Some(smp));
-        }
-        for (i, tex) in self.images.iter().enumerate() {
-            enc.set_texture((self.sampled.len() + i) as u64, Some(tex));
-        }
-        if !self.push.is_empty() {
-            enc.set_bytes(
-                self.buffers.len() as u64,
-                self.push.len() as u64,
-                self.push.as_ptr() as *const c_void,
-            );
-        }
-        let [bx, by, bz] = self.block.map(u64::from);
-        if let Some((args, offset)) = &self.indirect {
-            enc.dispatch_thread_groups_indirect(args, *offset, MTLSize::new(bx, by, bz));
-            return;
-        }
-        let [gx, gy, gz] = self.grid.map(u64::from);
-        enc.dispatch_thread_groups(MTLSize::new(gx, gy, gz), MTLSize::new(bx, by, bz));
-    }
-}
 
 struct ResolvedCopy {
     src: Buffer,
@@ -2118,9 +1926,10 @@ mod tests {
         let other = device.create_buffer(desc(BufferUsage::INDEX)).unwrap();
         let mut list = device.create_command_list().unwrap();
         list.set_index_buffer(indices, 0, IndexFormat::U16);
-        let (cmd, recorded, used) = list.finish();
-        assert!(recorded.is_none());
-        device.inner.track(&cmd, used).unwrap();
+        let list = list.finish();
+        assert!(list.error.is_none());
+        let cmd = list.cmd;
+        device.inner.track(&cmd, list.used).unwrap();
         // not committed yet, so it cannot be done
         assert!(device.buffer_busy(indices));
         assert!(!device.buffer_busy(other));

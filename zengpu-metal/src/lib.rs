@@ -2693,55 +2693,214 @@ mod graphics_tests {
         dev.destroy_texture(tex);
     }
 
-    /// Metal records no compute between passes, so the submit says so.
+    fn kernel(dev: &MetalDevice, zsl: &ZslShader) -> zengpu_hal::PipelineHandle {
+        let shader = dev
+            .create_shader(ShaderDesc::msl(zsl.msl.unwrap()))
+            .expect("compute shader");
+        let made = dev.create_compute_pipeline(zengpu_hal::ComputePipelineDesc {
+            shader,
+            entry: "zsl_main",
+            block: [1, 1, 1],
+        });
+        dev.destroy_shader(shader);
+        made.expect("compute pipeline")
+    }
+
+    fn only(buffers: &[u32]) -> Bindings<'_> {
+        Bindings {
+            buffers,
+            ..Default::default()
+        }
+    }
+
+    /// Metal twin of zengpu-vulkan's test: a kernel reads the depth a pass drew, the next one
+    /// writes group counts and the last runs with them.
     #[test]
-    fn compute_in_a_list_fails_the_submit() {
-        const NOOP: ZslShader = zsl_shader!(
+    fn list_kernels_read_a_pass_and_size_each_other() {
+        const READ_DEPTH: ZslShader = zsl_shader!(
             @workgroup_size(1)
-            kernel noop(id: global_id) {
+            kernel read_depth(src: texture, out: device mut buffer<f32>, id: global_id) {
+                out[0] = src.load(0, 0).r
+            }
+        );
+        const WRITE_ARGS: ZslShader = zsl_shader!(
+            @workgroup_size(1)
+            kernel write_args(args: device mut buffer<u32>, id: global_id) {
+                args[0] = 3
+                args[1] = 2
+                args[2] = 1
+            }
+        );
+        const COUNT: ZslShader = zsl_shader!(
+            @workgroup_size(1)
+            kernel count(n: device mut buffer<u32>, id: global_id) {
+                atomic_add(n, 0, 1)
             }
         );
         let Some(dev) = open() else { return };
-        assert!(
-            !dev.compute_in_command_lists(),
-            "metal should not record compute in command lists"
-        );
-        let shader = dev
-            .create_shader(ShaderDesc::msl(NOOP.msl.unwrap()))
-            .expect("compute shader");
-        let cp = dev
-            .create_compute_pipeline(zengpu_hal::ComputePipelineDesc {
-                shader,
-                entry: "zsl_main",
-                block: [1, 1, 1],
-            })
-            .expect("compute pipeline");
-        dev.destroy_shader(shader);
-        let indirect = dev
-            .create_buffer(BufferDesc {
-                size: 12,
-                usage: BufferUsage::INDIRECT | BufferUsage::TRANSFER_DST,
-                memory: MemoryUsage::Upload,
-            })
-            .expect("indirect buffer");
-        let none = Bindings {
-            buffers: &[],
-            textures: &[],
-            images: &[],
-            scalars: &[],
+        assert!(dev.compute_in_command_lists());
+        let read = kernel(&dev, &READ_DEPTH);
+        let write = kernel(&dev, &WRITE_ARGS);
+        let count = kernel(&dev, &COUNT);
+        let usage = TextureUsage::SAMPLED | TextureUsage::RENDER_TARGET;
+        let depth = texture(&dev, Format::Depth32Float, 2, 1, usage);
+        let target = dev.register_depth_texture(depth).expect("depth target");
+        let sampler = dev.create_sampler(SamplerDesc::default()).expect("sampler");
+        let slot = dev.bind_texture(depth, sampler).expect("slot");
+        let readable = BufferUsage::STORAGE | BufferUsage::READBACK;
+        let out = buffer(&dev, &[0; 4], readable);
+        let counter = buffer(&dev, &[0; 4], readable);
+        let args = buffer(&dev, &[0; 12], BufferUsage::STORAGE | BufferUsage::INDIRECT);
+
+        let mut list = dev.create_command_list().expect("list");
+        list.begin_render_pass(&RenderPassDesc {
+            color: &[],
+            depth: Some(DepthAttachment {
+                target,
+                load: LoadOp::clear_depth(0.375),
+                store: true,
+            }),
+        });
+        list.end_render_pass();
+        let bindings = Bindings {
+            buffers: &[out.index()],
+            textures: &[slot],
+            ..Default::default()
         };
-        let mut direct = dev.create_command_list().expect("list");
-        direct.dispatch(cp, none, [1, 1, 1]);
-        let mut from_args = dev.create_command_list().expect("list");
-        from_args.dispatch_indirect(cp, none, indirect, 0);
-        for list in [direct, from_args] {
-            assert!(matches!(
-                dev.submit_and_wait(list),
-                Err(zengpu_hal::GpuError::Unsupported(_))
-            ));
+        list.dispatch(read, bindings, [1, 1, 1]);
+        list.dispatch(write, only(&[args.index()]), [1, 1, 1]);
+        list.dispatch_indirect(count, only(&[counter.index()]), args, 0);
+        dev.submit_and_wait(list).expect("submit");
+        assert_eq!(dev.read_buffer(out, 0, 4).unwrap(), 0.375f32.to_le_bytes());
+        assert_eq!(dev.read_buffer(counter, 0, 4).unwrap(), 6u32.to_le_bytes());
+    }
+
+    /// The draws and their count come from kernels in the same list, twice, so each pass must take
+    /// the count its own kernel wrote.
+    #[test]
+    fn count_draws_see_a_kernel_of_their_list() {
+        const WRITE_DRAWS: ZslShader = zsl_shader!(
+            push P { count: u32 }
+            @workgroup_size(1)
+            kernel write_draws(args: device mut buffer<u32>, n: device mut buffer<u32>, p: P, id: global_id) {
+                args[0] = 6
+                args[1] = 1
+                args[2] = 0
+                args[3] = 0
+                n[0] = p.count
+            }
+        );
+        const QUAD_VS: ZslShader = zsl_shader!(
+            vertex vs(vi: vertex_index) -> f32x4 {
+                let corner = f32x2(f32((26 >> vi) & 1), f32((52 >> vi) & 1))
+                f32x4(corner * 2.0 - 1.0, 0.0, 1.0)
+            }
+        );
+        let Some(dev) = open() else { return };
+        let write = kernel(&dev, &WRITE_DRAWS);
+        let draw = pipeline(&dev, &QUAD_VS, &RED_FS, &[], None, None);
+        let usage = BufferUsage::STORAGE | BufferUsage::INDIRECT;
+        let args = buffer(&dev, &[0; 16], usage);
+        let counts = buffer(&dev, &[0; 4], usage);
+        let targets = [color_target(&dev, 2, 2), color_target(&dev, 2, 2)];
+        let mut list = dev.create_command_list().expect("list");
+        for ((_, target), count) in targets.into_iter().zip([1, 0]) {
+            let bindings = Bindings {
+                buffers: &[args.index(), counts.index()],
+                scalars: &[Scalar::U32(count)],
+                ..Default::default()
+            };
+            list.dispatch(write, bindings, [1, 1, 1]);
+            let mut color = [ColorAttachment {
+                target,
+                load: LoadOp::DontCare,
+                store: true,
+                sample_after: false,
+            }];
+            let clear = LoadOp::clear_rgb(0.0, 0.0, 0.0);
+            list.begin_render_pass(&pass(target, clear, None, &mut color));
+            list.set_pipeline(draw);
+            list.set_viewport_scissor(viewport(2, 2));
+            list.draw_indirect_count(args, 0, counts, 0, 1, 0);
+            list.end_render_pass();
         }
-        dev.destroy_buffer(indirect);
-        dev.destroy_pipeline(cp);
+        dev.submit_and_wait(list).expect("submit");
+        assert_eq!(pixels(&dev, targets[0].0, 2, 2), [RED; 4]);
+        assert_eq!(pixels(&dev, targets[1].0, 2, 2), [BLACK; 4]);
+    }
+
+    #[test]
+    fn a_sample_bias_moves_the_mip_level() {
+        const QUAD_VS: ZslShader = zsl_shader!(
+            vertex vs(vi: vertex_index) -> (f32x4, f32x2) {
+                let corner = f32x2(f32((26 >> vi) & 1), f32((52 >> vi) & 1))
+                (f32x4(corner * 2.0 - 1.0, 0.0, 1.0), corner)
+            }
+        );
+        const BIAS_FS: ZslShader = zsl_shader!(
+            push P { slot: u32, bias: f32 }
+            fragment fs(@location(0) uv: f32x2, tex: textures, p: P) -> f32x4 {
+                tex[p.slot].sample_bias(uv, p.bias)
+            }
+        );
+        let Some(dev) = open() else { return };
+        let src = dev
+            .create_texture(TextureDesc {
+                width: 4,
+                height: 4,
+                depth: 1,
+                format: Format::Rgba8Unorm,
+                usage: TextureUsage::SAMPLED | TextureUsage::TRANSFER_DST,
+                samples: 1,
+                dimension: TexDim::D2,
+                mip_levels: 2,
+                array_layers: 1,
+            })
+            .expect("texture");
+        for (mip_level, texel) in [(0, RED), (1, BLACK)] {
+            let side = 4 >> mip_level;
+            let write = zengpu_hal::TextureWrite {
+                texture: src,
+                region: zengpu_hal::TextureRegion {
+                    mip_level,
+                    ..zengpu_hal::TextureRegion::rect(0, 0, side, side)
+                },
+                data: &texel.repeat((side * side) as usize),
+                bytes_per_row: side * 4,
+            };
+            dev.write_textures(&[write]).expect("write");
+        }
+        let sampler = dev
+            .create_sampler(SamplerDesc {
+                mip_filter: zengpu_hal::FilterMode::Nearest,
+                ..SamplerDesc::default()
+            })
+            .expect("sampler");
+        let slot = dev.bind_texture(src, sampler).expect("slot");
+        let (out, target) = color_target(&dev, 4, 4);
+        let draw = pipeline(&dev, &QUAD_VS, &BIAS_FS, &[], None, None);
+        for (bias, want) in [(0.0, RED), (1.0, BLACK)] {
+            let mut list = dev.create_command_list().expect("list");
+            let mut color = [ColorAttachment {
+                target,
+                load: LoadOp::DontCare,
+                store: true,
+                sample_after: false,
+            }];
+            let clear = LoadOp::clear_rgb(0.0, 1.0, 0.0);
+            list.begin_render_pass(&pass(target, clear, None, &mut color));
+            list.set_pipeline(draw);
+            list.set_viewport_scissor(viewport(4, 4));
+            list.bind(Bindings {
+                textures: &[slot],
+                scalars: &[Scalar::U32(slot), Scalar::F32(bias)],
+                ..Default::default()
+            });
+            list.draw(0..6, 0..1);
+            list.end_render_pass();
+            dev.submit_and_wait(list).expect("submit");
+            assert_eq!(pixels(&dev, out, 4, 4), [want; 16], "bias {bias}");
+        }
     }
 
     /// One level view per mip above 0 of a `STORAGE` texture. Destroying the textures gives the

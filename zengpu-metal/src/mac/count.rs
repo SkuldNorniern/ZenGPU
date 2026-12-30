@@ -2,8 +2,9 @@
 //! the draw arguments into a scratch buffer first and zeroes the instance count of every draw at
 //! or past the count; the pass then issues `max_draws` plain indirect draws from the scratch.
 //!
-//! The kernel runs in a command buffer committed just before the list's own, so the count is read
-//! when the list starts on the GPU. A draw earlier in the same list writing the count is not seen.
+//! The kernel runs in a command buffer committed just before the one with the draw. Dispatches
+//! earlier in the list are seen, as a pass after one starts a new command buffer. A draw earlier
+//! in the list writing the count is not.
 
 use std::sync::OnceLock;
 

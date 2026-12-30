@@ -7,18 +7,19 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use metal::{
-    Buffer, CommandBuffer, MTLClearColor, MTLIndexType, MTLLoadAction, MTLPrimitiveType,
-    MTLResourceUsage, MTLScissorRect, MTLStoreAction, MTLViewport, RenderCommandEncoder,
-    RenderCommandEncoderRef, RenderPassDescriptor, ResourceRef, Texture,
+    Buffer, CommandBuffer, ComputeCommandEncoder, MTLClearColor, MTLIndexType, MTLLoadAction,
+    MTLPrimitiveType, MTLResourceUsage, MTLScissorRect, MTLStoreAction, MTLViewport,
+    RenderCommandEncoder, RenderCommandEncoderRef, RenderPassDescriptor, ResourceRef, Texture,
 };
 use objc::rc::autoreleasepool;
 use objc::{msg_send, sel, sel_impl};
 use zengpu_hal::{
-    Bindings, BufferHandle, BufferUsage, CheckedBindings, GpuError, IndexFormat, LoadOp,
-    PipelineHandle, QueryPoolHandle, RenderCommands, RenderPassDesc, Scalar, TargetHandle,
-    TextureHandle, TextureUsage, UsageError, ViewportScissor,
+    Bindings, BufferHandle, BufferUsage, CheckedBindings, DispatchOp, GpuError, IndexFormat,
+    IndirectDispatchOp, LoadOp, PipelineHandle, QueryPoolHandle, RenderCommands, RenderPassDesc,
+    Scalar, TargetHandle, TextureHandle, TextureUsage, UsageError, ViewportScissor,
 };
 
+use super::compute::ResolvedDispatch;
 use super::convert;
 use super::count::{self, Clamp, DRAW_WORDS, INDEXED_WORDS};
 use super::device::{Inner, MetalPipeline, RenderPipeline, lock, stale};
@@ -46,8 +47,16 @@ pub struct MetalCommandList {
     index: Option<(Buffer, u64, IndexFormat)>,
     /// The current pass's attachment size, which scissors must stay inside.
     extent: (u32, u32),
-    /// Work the GPU must do before this list: count driven draws clamping their arguments.
+    /// Work the GPU must do before `cmd`: count driven draws clamping their arguments.
     pre: Option<CommandBuffer>,
+    /// Finished parts of the list, before `pre`. See [`Self::split_after_compute`].
+    parts: Vec<CommandBuffer>,
+    /// Open while dispatches follow each other.
+    compute: Option<ComputeCommandEncoder>,
+    /// `cmd` holds a dispatch.
+    computed: bool,
+    /// Debug groups open outside passes. Each command buffer has to close its own.
+    groups: Vec<String>,
     /// Timestamps written inside the open pass, taken when it ends.
     pass_samples: Vec<(QueryPoolHandle, u32)>,
     /// The first command that could not be recorded.
@@ -71,6 +80,17 @@ fn require(held: bool, resource: &'static str, needed: &'static str) -> Result<(
     }
 }
 
+/// A list ready to commit.
+pub(crate) struct FinishedList {
+    /// To commit before `cmd`, in order.
+    pub(crate) parts: Vec<CommandBuffer>,
+    pub(crate) cmd: CommandBuffer,
+    /// What the submit returns after the list runs.
+    pub(crate) error: Option<GpuError>,
+    /// Buffer slots the list references.
+    pub(crate) used: Vec<u32>,
+}
+
 // SAFETY: used only through `&mut self`, so one thread encodes at a time.
 unsafe impl Send for MetalCommandList {}
 
@@ -85,6 +105,10 @@ impl MetalCommandList {
             index: None,
             extent: (0, 0),
             pre: None,
+            parts: Vec::new(),
+            compute: None,
+            computed: false,
+            groups: Vec::new(),
             pass_samples: Vec::new(),
             error: None,
             checked_buffers: HashSet::new(),
@@ -150,9 +174,8 @@ impl MetalCommandList {
         Ok(())
     }
 
-    /// The buffer to commit, and the error the submit returns after it runs. Handles from
-    /// `bind_checked` must still be live.
-    pub(crate) fn finish(mut self) -> (CommandBuffer, Option<GpuError>, Vec<u32>) {
+    /// Closes the list. Handles from `bind_checked` must still be live.
+    pub(crate) fn finish(mut self) -> FinishedList {
         if self.error.is_none()
             && let Err(error) = self.recheck()
         {
@@ -162,10 +185,9 @@ impl MetalCommandList {
             self.misplaced("render pass still open at submit");
         }
         self.end_encoder();
-        // committed first, so the queue runs it before the list
-        if let Some(pre) = self.pre.take() {
-            self.inner.commit(&pre);
-        }
+        self.end_compute();
+        let mut parts = take(&mut self.parts);
+        parts.extend(self.pre.take());
         let cmd = match self.cmd.take() {
             Some(cmd) => cmd,
             None => self.inner.command_buffer(),
@@ -173,7 +195,60 @@ impl MetalCommandList {
         let mut used = take(&mut self.used);
         used.sort_unstable();
         used.dedup();
-        (cmd, self.error.take(), used)
+        FinishedList {
+            parts,
+            cmd,
+            error: self.error.take(),
+            used,
+        }
+    }
+
+    fn end_compute(&mut self) {
+        if let Some(enc) = self.compute.take() {
+            enc.end_encoding();
+        }
+    }
+
+    /// Goes on in a new command buffer if this one has a dispatch. A count driven draw clamps its
+    /// arguments ahead of the buffer it is in, and must see what the dispatch wrote.
+    fn split_after_compute(&mut self) {
+        if !take(&mut self.computed) {
+            return;
+        }
+        self.parts.extend(self.pre.take());
+        let next = self.inner.command_buffer();
+        if let Some(cmd) = &self.cmd {
+            self.groups.iter().for_each(|_| cmd.pop_debug_group());
+        }
+        self.groups.iter().for_each(|g| next.push_debug_group(g));
+        self.parts.extend(self.cmd.replace(next));
+    }
+
+    fn encode_dispatch(
+        &mut self,
+        bindings: Bindings<'_>,
+        args: Option<BufferHandle>,
+        resolve: impl FnOnce(&Inner) -> Result<ResolvedDispatch, GpuError>,
+    ) {
+        if self.error.is_some() {
+            return;
+        }
+        if self.encoder.is_some() {
+            self.misplaced("dispatch inside a render pass");
+            return;
+        }
+        let dispatch = match resolve(&self.inner) {
+            Ok(dispatch) => dispatch,
+            Err(error) => return self.fail(error),
+        };
+        self.used.extend_from_slice(bindings.buffers);
+        self.used.extend(args.map(|args| args.index()));
+        let Some(cmd) = self.cmd.as_ref() else { return };
+        let enc = self.compute.get_or_insert_with(|| {
+            autoreleasepool(|| cmd.new_compute_command_encoder().to_owned())
+        });
+        dispatch.encode(enc);
+        self.computed = true;
     }
 
     /// Keeps the first error and lets go of what is bound, so nothing draws with stale state.
@@ -352,6 +427,7 @@ impl MetalCommandList {
 
     /// Takes timestamp `index` of `pool` here, between encoders, and marks this list its writer.
     fn sample(&mut self, pool: QueryPoolHandle, index: u32) {
+        self.end_compute();
         let Some(cmd) = self.cmd.as_ref() else {
             return;
         };
@@ -389,6 +465,7 @@ impl MetalCommandList {
 impl Drop for MetalCommandList {
     fn drop(&mut self) {
         self.end_encoder();
+        self.end_compute();
     }
 }
 
@@ -410,17 +487,26 @@ fn store_action(store: bool) -> MTLStoreAction {
 
 impl RenderCommands for MetalCommandList {
     fn push_debug_group(&mut self, label: &str) {
+        self.end_compute();
         match (&self.encoder, &self.cmd) {
             (Some(enc), _) => enc.push_debug_group(label),
-            (None, Some(cmd)) => cmd.push_debug_group(label),
+            (None, Some(cmd)) => {
+                cmd.push_debug_group(label);
+                self.groups.push(label.into());
+            }
             (None, None) => {}
         }
     }
 
     fn pop_debug_group(&mut self) {
+        self.end_compute();
         match (&self.encoder, &self.cmd) {
             (Some(enc), _) => enc.pop_debug_group(),
-            (None, Some(cmd)) => cmd.pop_debug_group(),
+            (None, Some(cmd)) => {
+                if self.groups.pop().is_some() {
+                    cmd.pop_debug_group();
+                }
+            }
             (None, None) => {}
         }
     }
@@ -475,6 +561,8 @@ impl RenderCommands for MetalCommandList {
             self.misplaced("begin_render_pass inside a render pass");
             return;
         }
+        self.end_compute();
+        self.split_after_compute();
         let rpd = RenderPassDescriptor::new();
         let mut extent = None;
         for (i, att) in desc.color.iter().enumerate() {
@@ -919,17 +1007,32 @@ impl RenderCommands for MetalCommandList {
         self.end_encoder();
     }
 
-    fn dispatch(&mut self, _: PipelineHandle, _: Bindings<'_>, _: [u32; 3]) {
-        self.fail(no_compute());
+    fn dispatch(&mut self, pipeline: PipelineHandle, bindings: Bindings<'_>, grid: [u32; 3]) {
+        self.encode_dispatch(bindings, None, |inner| {
+            inner.resolve_dispatch(&DispatchOp {
+                pipeline,
+                bindings,
+                grid,
+            })
+        });
     }
 
-    fn dispatch_indirect(&mut self, _: PipelineHandle, _: Bindings<'_>, _: BufferHandle, _: u64) {
-        self.fail(no_compute());
+    fn dispatch_indirect(
+        &mut self,
+        pipeline: PipelineHandle,
+        bindings: Bindings<'_>,
+        args: BufferHandle,
+        offset: u64,
+    ) {
+        self.encode_dispatch(bindings, Some(args), |inner| {
+            inner.resolve_indirect(&IndirectDispatchOp {
+                pipeline,
+                bindings,
+                args,
+                offset,
+            })
+        });
     }
-}
-
-fn no_compute() -> GpuError {
-    GpuError::Unsupported("metal: compute in a command list".into())
 }
 
 fn index_type(format: IndexFormat) -> MTLIndexType {
