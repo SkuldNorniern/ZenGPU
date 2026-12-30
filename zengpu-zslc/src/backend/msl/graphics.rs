@@ -13,6 +13,9 @@ use crate::ir::escape;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
+use crate::backend::msl::compute::{
+    atomic_load, atomic_stmt, atomic_store, collect_atomic_buffers,
+};
 use crate::backend::msl::{ENTRY, MslShader};
 use crate::frontend::diagnostic::{Diagnostic, DiagnosticCode};
 use crate::ir::node::{BuiltinFn, IrBinOp, IrExpr, IrStmt};
@@ -71,11 +74,14 @@ pub fn lower_graphics(module: &GraphicsModule) -> Result<MslShader, Diagnostic> 
             super::compute::msl_buffer_elem(module.types.get(*elem))?,
         );
     }
+    let mut atomics = HashSet::new();
+    collect_atomic_buffers(&e.body, &mut atomics);
     let ctx = Ctx {
         locals,
         buffers,
         arrays,
         builtins,
+        atomics,
         is_fragment: e.is_fragment,
     };
     let stage_in = e
@@ -146,12 +152,10 @@ pub fn lower_graphics(module: &GraphicsModule) -> Result<MslShader, Diagnostic> 
             ),
         ));
     }
-    let mut atomic = HashSet::new();
-    super::compute::collect_atomic_buffers(&e.body, &mut atomic);
     let mut buffer_args = Vec::new();
     for (slot, name) in (GRAPHICS_BUFFER_INDEX..).zip(&e.buf_params) {
         let elem = ctx.buffers[name.as_str()];
-        let elem = if atomic.contains(name.as_str()) {
+        let elem = if ctx.atomics.contains(name.as_str()) {
             match elem {
                 "uint" => "atomic_uint",
                 "int" => "atomic_int",
@@ -337,7 +341,18 @@ struct Ctx<'a> {
     buffers: HashMap<&'a str, &'static str>,
     arrays: HashMap<&'a str, (&'static str, u32)>,
     builtins: HashSet<&'a str>,
+    /// Buffers the shader uses atomics on.
+    atomics: HashSet<&'a str>,
     is_fragment: bool,
+}
+
+impl Ctx<'_> {
+    /// The element type of a buffer the shader uses atomics on.
+    fn atomic_elem(&self, buf: &str) -> Option<&'static str> {
+        self.atomics
+            .contains(buf)
+            .then(|| self.buffers.get(buf).copied())?
+    }
 }
 
 fn indent(s: &mut String, depth: usize) {
@@ -365,13 +380,13 @@ fn emit_stmt(s: &mut String, ctx: &Ctx<'_>, stmt: &IrStmt, depth: usize) -> Resu
         }
         IrStmt::AssignBuffer { buf, index, value } => {
             indent(s, depth);
-            let _ = writeln!(
-                s,
-                "{}[{}] = {};",
-                buf,
-                emit_expr(ctx, index)?,
-                emit_expr(ctx, value)?
-            );
+            let index = emit_expr(ctx, index)?;
+            let value = emit_expr(ctx, value)?;
+            let line = match ctx.atomic_elem(buf) {
+                Some(cty) => atomic_store(buf, cty, &index, &value),
+                None => format!("{buf}[{index}] = {value};"),
+            };
+            let _ = writeln!(s, "{line}");
         }
         IrStmt::If { cond, then, else_ } => {
             indent(s, depth);
@@ -436,16 +451,7 @@ fn emit_stmt(s: &mut String, ctx: &Ctx<'_>, stmt: &IrStmt, depth: usize) -> Resu
             let val = emit_expr(ctx, value)?;
             let cmp = compare.as_ref().map(|c| emit_expr(ctx, c)).transpose()?;
             indent(s, depth);
-            super::compute::atomic_stmt(
-                s,
-                *op,
-                buf,
-                cty,
-                &idx,
-                &val,
-                cmp.as_deref(),
-                old.as_deref(),
-            )?;
+            atomic_stmt(s, *op, buf, cty, &idx, &val, cmp.as_deref(), old.as_deref())?;
         }
         IrStmt::ImageStore { .. } => {
             return Err(Diagnostic::new(
@@ -483,7 +489,13 @@ fn emit_expr(ctx: &Ctx<'_>, expr: &IrExpr) -> Result<String, Diagnostic> {
         IrExpr::Input(n) if ctx.builtins.contains(n.as_str()) => n.clone(),
         IrExpr::Input(n) => format!("in.{n}"),
         IrExpr::ScalarParam(n) => format!("pc.{n}"),
-        IrExpr::BufferLoad { buf, index } => format!("{buf}[{}]", emit_expr(ctx, index)?),
+        IrExpr::BufferLoad { buf, index } => {
+            let index = emit_expr(ctx, index)?;
+            match ctx.atomic_elem(buf) {
+                Some(cty) => atomic_load(buf, cty, &index),
+                None => format!("{buf}[{index}]"),
+            }
+        }
         IrExpr::FieldAccess { base, component } => {
             format!("({}).{}", emit_expr(ctx, base)?, component_char(*component))
         }
@@ -768,6 +780,22 @@ mod tests {
         );
         assert!(m.source.contains("(33u & 31)"), "{}", m.source);
         assert!(m.source.contains("& 31)"), "{}", m.source);
+    }
+
+    #[test]
+    fn atomic_buffers_take_plain_reads_and_writes() {
+        let m = graphics(
+            r#"
+            fragment fs(hits: device mut buffer<u32>, coord: frag_coord) -> f32x4 {
+                atomic_add(hits, 0u, 1u)
+                hits[1] = hits[2]
+                f32x4(1.0, 0.0, 0.0, 1.0)
+            }
+        "#,
+        );
+        assert!(m.source.contains("atomic_store_explicit(&hits["));
+        assert!(m.source.contains("atomic_load_explicit(&hits["));
+        let _ = metal_compiles(&m.source);
     }
 
     #[test]

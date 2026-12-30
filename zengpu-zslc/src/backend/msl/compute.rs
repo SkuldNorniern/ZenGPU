@@ -361,6 +361,7 @@ inline uint zsl_byte_perm(uint a, uint b, uint sel) {
         shared_elems,
         bf16_buffers,
         f16_buffers,
+        atomic_buffers,
         block_size,
         has_images: !images.is_empty(),
     };
@@ -428,9 +429,19 @@ struct Ctx<'a> {
     shared_elems: HashMap<&'a str, &'static str>,
     bf16_buffers: HashSet<&'a str>,
     f16_buffers: HashSet<&'a str>,
+    atomic_buffers: HashSet<&'a str>,
     block_size: u32,
     /// Kernel writes images: barriers must order texture memory too.
     has_images: bool,
+}
+
+impl Ctx<'_> {
+    /// The element type of a buffer the kernel uses atomics on.
+    fn atomic_elem(&self, buf: &str) -> Option<&'static str> {
+        self.atomic_buffers
+            .contains(buf)
+            .then(|| self.buffer_elems.get(buf).copied())?
+    }
 }
 
 pub(super) fn collect_atomic_buffers<'a>(stmts: &'a [IrStmt], buffers: &mut HashSet<&'a str>) {
@@ -449,6 +460,22 @@ pub(super) fn collect_atomic_buffers<'a>(stmts: &'a [IrStmt], buffers: &mut Hash
             IrStmt::For { body, .. } => collect_atomic_buffers(body, buffers),
             _ => {}
         }
+    }
+}
+
+/// A plain read of `buf[idx]`, whose elements are atomic. Metal has no 64-bit atomic load.
+pub(super) fn atomic_load(buf: &str, cty: &str, idx: &str) -> String {
+    match cty {
+        "ulong" => format!("((device ulong*){buf})[{idx}]"),
+        _ => format!("atomic_load_explicit(&{buf}[{idx}], memory_order_relaxed)"),
+    }
+}
+
+/// A plain write of `buf[idx]`, whose elements are atomic.
+pub(super) fn atomic_store(buf: &str, cty: &str, idx: &str, val: &str) -> String {
+    match cty {
+        "ulong" => format!("((device ulong*){buf})[{idx}] = {val};"),
+        _ => format!("atomic_store_explicit(&{buf}[{idx}], {cty}({val}), memory_order_relaxed);"),
     }
 }
 
@@ -597,6 +624,10 @@ fn emit_stmt(s: &mut String, ctx: &Ctx<'_>, stmt: &IrStmt, depth: usize) -> Resu
             indent(s, depth);
             let idx = emit_expr(ctx, index)?;
             let val = emit_expr(ctx, value)?;
+            if let Some(cty) = ctx.atomic_elem(buf) {
+                let _ = writeln!(s, "{}", atomic_store(buf, cty, &idx, &val));
+                return Ok(());
+            }
             let val = if ctx.bf16_buffers.contains(buf.as_str()) {
                 format!("f32_to_bf16({val})")
             } else if ctx.f16_buffers.contains(buf.as_str()) {
@@ -792,7 +823,11 @@ fn emit_expr(ctx: &Ctx<'_>, expr: &IrExpr) -> Result<String, Diagnostic> {
         IrExpr::Local(n) => n.clone(),
         IrExpr::ScalarParam(n) => format!("pc.{n}"),
         IrExpr::BufferLoad { buf, index } => {
-            let inner = format!("{buf}[{}]", emit_expr(ctx, index)?);
+            let index = emit_expr(ctx, index)?;
+            if let Some(cty) = ctx.atomic_elem(buf) {
+                return Ok(atomic_load(buf, cty, &index));
+            }
+            let inner = format!("{buf}[{index}]");
             if ctx.bf16_buffers.contains(buf.as_str()) {
                 format!("bf16_to_f32({inner})")
             } else if ctx.f16_buffers.contains(buf.as_str()) {
@@ -1743,6 +1778,27 @@ mod tests {
                 .contains("uint3 __zsl_gid [[thread_position_in_grid]]")
         );
         assert!(m.source.contains("y[i] = (y[i] + (pc.alpha * x[i]))"));
+    }
+
+    #[test]
+    fn atomic_buffers_take_plain_reads_and_writes() {
+        let m = msl(r#"
+            @workgroup_size(64)
+            kernel mixed(n: device mut buffer<u32>, wide: device mut buffer<u64>, id: global_id) {
+                atomic_add(n, 0u, 1u)
+                atomic_max(wide, 0u, 1u64)
+                n[1] = n[id.x] + 1u
+                wide[1] = wide[id.x]
+            }
+        "#);
+        for line in [
+            "atomic_store_explicit(&n[1u], uint((atomic_load_explicit(&n[__zsl_gid.x], \
+             memory_order_relaxed) + 1u)), memory_order_relaxed);",
+            "((device ulong*)wide)[1u] = ((device ulong*)wide)[__zsl_gid.x];",
+        ] {
+            assert!(m.source.contains(line), "{}", m.source);
+        }
+        let _ = metal_compiles(&m.source);
     }
 
     /// Kernel names that match the stage inputs must not shadow them.
