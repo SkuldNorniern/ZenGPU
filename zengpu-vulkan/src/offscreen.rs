@@ -278,11 +278,12 @@ mod zsl_parity_tests {
             .expect("buffer");
         let slots = [shade.index()];
         let set = |value: f32| {
+            let scalars = [Scalar::F32(value)];
             let op = Op::Dispatch(DispatchOp {
                 pipeline: fill,
                 bindings: Bindings {
                     buffers: &slots,
-                    scalars: &[Scalar::F32(value)],
+                    scalars: &scalars,
                     ..Default::default()
                 },
                 grid: [1, 1, 1],
