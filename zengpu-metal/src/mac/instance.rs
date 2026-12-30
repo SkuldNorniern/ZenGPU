@@ -125,11 +125,12 @@ impl MetalAdapter {
     }
 
     pub fn open_metal(&self, req: DeviceRequest) -> Result<MetalDevice> {
-        let video = (req.required | req.optional).contains(Features::VIDEO_DECODE);
-        let device = MetalDevice::new(self.device.clone(), video)?;
+        let device = MetalDevice::new(self.device.clone(), req.required | req.optional)?;
         let missing = req.required.difference(device.capabilities().features);
-        if missing.contains(Features::VIDEO_DECODE) {
-            return Err(GpuError::UnsupportedFeatures(Features::VIDEO_DECODE));
+        for feature in [Features::VIDEO_DECODE, Features::SHARED_IMAGES] {
+            if missing.contains(feature) {
+                return Err(GpuError::UnsupportedFeatures(feature));
+            }
         }
         Ok(device)
     }

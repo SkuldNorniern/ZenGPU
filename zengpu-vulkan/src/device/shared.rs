@@ -245,13 +245,7 @@ impl VulkanDevice {
 
     pub(super) fn create_shared_texture_impl(&self, desc: TextureDesc) -> Result<TextureHandle> {
         let sharing = self.sharing()?;
-        let flat = desc.dimension == TexDim::D2
-            && [desc.depth, desc.samples, desc.mip_levels, desc.array_layers] == [1; 4];
-        if !flat {
-            return Err(misuse(
-                "a shared texture is 2D with one sample, one level and one layer",
-            ));
-        }
+        desc.check_shared()?;
         self.make_texture(desc, Origin::Shared(sharing))
     }
 
@@ -273,6 +267,7 @@ impl VulkanDevice {
     pub(super) fn import_texture_impl(&self, shared: SharedTexture) -> Result<TextureHandle> {
         let sharing = self.sharing()?;
         sharing.gpu.check(shared.info.gpu())?;
+        shared.info.desc().check_shared()?;
         self.make_texture(shared.info.desc(), Origin::Theirs(sharing, shared))
     }
 

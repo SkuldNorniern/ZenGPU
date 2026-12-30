@@ -59,6 +59,18 @@ impl Default for TextureDesc {
 }
 
 impl TextureDesc {
+    /// Whether `GpuDevice::create_shared_texture` takes it, format and usage aside. Checked at
+    /// creation on every backend.
+    pub fn check_shared(&self) -> Result<()> {
+        let one = [self.depth, self.samples, self.mip_levels, self.array_layers] == [1; 4];
+        if self.dimension != TexDim::D2 || !one {
+            return Err(GpuError::InvalidUsage(UsageError::BindingMismatch(
+                "a shared texture is 2D with one sample, one level and one layer".into(),
+            )));
+        }
+        Ok(())
+    }
+
     /// Packed depth/stencil textures cannot be copied. Checked at creation on every backend.
     pub fn check_transfer(&self) -> Result<()> {
         let copy = TextureUsage::TRANSFER_SRC | TextureUsage::TRANSFER_DST;

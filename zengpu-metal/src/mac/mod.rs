@@ -8,6 +8,7 @@ mod device;
 mod instance;
 mod pipeline;
 mod readback;
+mod shared;
 mod submission;
 mod surface;
 mod table;

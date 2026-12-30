@@ -23,14 +23,16 @@ use zengpu_hal::{
     ComputePipelineDesc, DType, DeviceLimits, Features, Format, FormatCaps, GpuDevice, GpuError,
     HalCapabilities, Handle, MathMode, MemoryBudget, MmaShape, Op, PipelineHandle, Point,
     QueryPoolHandle, Queue, ReadbackStats, Reduction, Result, SamplerDesc, SamplerHandle, Scalar,
-    ShaderDesc, ShaderHandle, ShaderSource, SlotMap, TexDim, TextureDesc, TextureHandle,
-    TextureRead, TextureReadback, TextureRegion, TextureUsage, TextureWrite, TransferCaps,
-    UsageError, VideoCodec, VideoDecodeCaps, VideoDecoderHandle, VideoInfo, VideoPlanes, marker,
+    ShaderDesc, ShaderHandle, ShaderSource, SharedTexture, SharedTimeline, SharedTimelineHandle,
+    SlotMap, TexDim, TextureDesc, TextureHandle, TextureRead, TextureReadback, TextureRegion,
+    TextureUsage, TextureWrite, TransferCaps, UsageError, VideoCodec, VideoDecodeCaps,
+    VideoDecoderHandle, VideoInfo, VideoPlanes, marker,
 };
 
 use super::compute::ResolvedDispatch;
 use super::convert;
 use super::readback::ReadPool;
+use super::shared::{self, Crossing, SharedLine};
 use super::submission::Submissions;
 use super::table::{TABLE_CAPACITY, TextureTable};
 use super::timestamps::{self, MetalQueryPool};
@@ -47,6 +49,8 @@ pub(crate) struct MetalTexture {
     pub(crate) tex: Texture,
     pub(crate) desc: TextureDesc,
     pub(crate) level_slots: Vec<LevelSlot>,
+    /// Another device can use it too.
+    pub(super) crossing: Option<Crossing>,
 }
 
 /// The slot of a view from `storage_layer_level`.
@@ -159,6 +163,9 @@ pub(crate) struct Inner {
     pub(crate) read_pool: Arc<ReadPool>,
     /// `None` unless the device was asked for one, and has it.
     pub(crate) video: Option<VideoUnit>,
+    /// The device was asked for [`Features::SHARED_IMAGES`], and has them.
+    pub(super) sharing: bool,
+    pub(super) shared_lines: Mutex<SlotMap<marker::SharedTimeline, SharedLine>>,
 }
 
 /// A destroyed texture. Its slot index stays taken, and the texture alive, while a command list
@@ -345,8 +352,8 @@ impl MetalDevice {
             TextureTable::with_tier(&self.inner.device, true).expect("tier 1 table");
     }
 
-    /// `video` asks for the video unit.
-    pub(crate) fn new(device: Device, video: bool) -> Result<Self> {
+    /// `asked` turns on what costs something: the video unit and shared images.
+    pub(crate) fn new(device: Device, asked: Features) -> Result<Self> {
         if legacy_metal() {
             return Err(GpuError::Unsupported(
                 "metal: the legacy Metal of a patched macOS aborts on argument buffers".into(),
@@ -355,7 +362,11 @@ impl MetalDevice {
         let queue = device.new_command_queue();
         let table = TextureTable::new(&device)?;
         let depth_table = TextureTable::depth(&device)?;
-        let video = video.then(|| VideoUnit::open(&device)).flatten();
+        let video = asked
+            .contains(Features::VIDEO_DECODE)
+            .then(|| VideoUnit::open(&device))
+            .flatten();
+        let sharing = asked.contains(Features::SHARED_IMAGES) && shared::supported(&device);
         Ok(Self {
             inner: Arc::new(Inner {
                 device,
@@ -377,6 +388,8 @@ impl MetalDevice {
                 tick_ns: OnceLock::new(),
                 read_pool: Arc::default(),
                 video,
+                sharing,
+                shared_lines: Mutex::default(),
             }),
         })
     }
@@ -511,6 +524,50 @@ impl MetalDevice {
             }
         }
         Ok(())
+    }
+
+    /// What Metal makes a texture of `desc` from.
+    pub(super) fn texture_descriptor(&self, desc: &TextureDesc) -> Result<TextureDescriptor> {
+        desc.check_transfer()?;
+        if desc.width == 0 || desc.height == 0 {
+            return Err(GpuError::Backend("metal: zero-sized texture".into()));
+        }
+        self.check_texture(desc)?;
+        let td = TextureDescriptor::new();
+        let layers = desc.array_layers.max(1);
+        let (ty, depth, array) = match desc.dimension {
+            TexDim::D2 if desc.samples > 1 => (MTLTextureType::D2Multisample, 1, 1),
+            TexDim::D2 if layers > 1 => (MTLTextureType::D2Array, 1, layers),
+            TexDim::D2 => (MTLTextureType::D2, 1, 1),
+            TexDim::D3 => (MTLTextureType::D3, desc.depth.max(1), 1),
+            TexDim::Cube => (MTLTextureType::Cube, 1, 1),
+        };
+        td.set_texture_type(ty);
+        td.set_pixel_format(convert::pixel_format(desc.format));
+        td.set_width(u64::from(desc.width));
+        td.set_height(u64::from(desc.height));
+        td.set_depth(u64::from(depth));
+        td.set_array_length(u64::from(array));
+        td.set_mipmap_level_count(u64::from(desc.mip_levels.max(1)));
+        td.set_sample_count(u64::from(desc.samples.max(1)));
+        let mut usage = MTLTextureUsage::empty();
+        if desc.usage.contains(TextureUsage::SAMPLED) {
+            usage |= MTLTextureUsage::ShaderRead;
+        }
+        if desc.usage.contains(TextureUsage::STORAGE) {
+            usage |= MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite;
+        }
+        if desc.usage.contains(TextureUsage::RENDER_TARGET)
+            || desc.usage.contains(TextureUsage::DEPTH_STENCIL)
+        {
+            usage |= MTLTextureUsage::RenderTarget;
+        }
+        if usage.is_empty() {
+            usage = MTLTextureUsage::ShaderRead;
+        }
+        td.set_usage(usage);
+        td.set_storage_mode(self.inner.texture_storage(desc));
+        Ok(td)
     }
 
     fn in_bounds(offset: u64, len: u64, size: u64) -> Result<()> {
@@ -816,6 +873,9 @@ impl GpuDevice for MetalDevice {
         if self.inner.video.is_some() {
             caps.features |= Features::VIDEO_DECODE;
         }
+        if self.inner.sharing {
+            caps.features |= Features::SHARED_IMAGES;
+        }
         // atomic_ulong min and max need Apple8 (A15, M2) or later
         if self.inner.device.supports_family(MTLGPUFamily::Apple8) {
             caps.features |= Features::ATOMIC_U64;
@@ -1004,52 +1064,69 @@ impl GpuDevice for MetalDevice {
         }
     }
 
+    fn create_shared_texture(&self, desc: TextureDesc) -> Result<TextureHandle> {
+        self.create_shared_texture_impl(desc)
+    }
+
+    fn export_texture(&self, texture: TextureHandle) -> Result<SharedTexture> {
+        self.export_texture_impl(texture)
+    }
+
+    fn import_texture(&self, shared: SharedTexture) -> Result<TextureHandle> {
+        self.import_texture_impl(shared)
+    }
+
+    fn create_shared_timeline(&self) -> Result<SharedTimelineHandle> {
+        self.create_shared_timeline_impl()
+    }
+
+    fn export_timeline(&self, timeline: SharedTimelineHandle) -> Result<SharedTimeline> {
+        self.export_timeline_impl(timeline)
+    }
+
+    fn import_timeline(&self, shared: SharedTimeline) -> Result<SharedTimelineHandle> {
+        self.import_timeline_impl(shared)
+    }
+
+    /// Command buffers in flight keep the event.
+    fn destroy_shared_timeline(&self, timeline: SharedTimelineHandle) {
+        if let Ok(mut lines) = self.inner.shared_lines.lock() {
+            lines.remove(timeline);
+        }
+    }
+
+    fn shared_timeline_value(&self, timeline: SharedTimelineHandle) -> Result<u64> {
+        self.shared_timeline_value_impl(timeline)
+    }
+
+    fn release_shared(
+        &self,
+        texture: TextureHandle,
+        timeline: SharedTimelineHandle,
+        value: u64,
+        waits: &[Point],
+    ) -> Result<Point> {
+        self.hand_over(texture, timeline, value, waits, true)
+    }
+
+    fn acquire_shared(
+        &self,
+        texture: TextureHandle,
+        timeline: SharedTimelineHandle,
+        value: u64,
+    ) -> Result<Point> {
+        self.hand_over(texture, timeline, value, &[], false)
+    }
+
     fn create_texture(&self, desc: TextureDesc) -> Result<TextureHandle> {
-        desc.check_transfer()?;
-        if desc.width == 0 || desc.height == 0 {
-            return Err(GpuError::Backend("metal: zero-sized texture".into()));
-        }
-        self.check_texture(&desc)?;
-        let td = TextureDescriptor::new();
-        let layers = desc.array_layers.max(1);
-        let (ty, depth, array) = match desc.dimension {
-            TexDim::D2 if desc.samples > 1 => (MTLTextureType::D2Multisample, 1, 1),
-            TexDim::D2 if layers > 1 => (MTLTextureType::D2Array, 1, layers),
-            TexDim::D2 => (MTLTextureType::D2, 1, 1),
-            TexDim::D3 => (MTLTextureType::D3, desc.depth.max(1), 1),
-            TexDim::Cube => (MTLTextureType::Cube, 1, 1),
-        };
-        td.set_texture_type(ty);
-        td.set_pixel_format(convert::pixel_format(desc.format));
-        td.set_width(u64::from(desc.width));
-        td.set_height(u64::from(desc.height));
-        td.set_depth(u64::from(depth));
-        td.set_array_length(u64::from(array));
-        td.set_mipmap_level_count(u64::from(desc.mip_levels.max(1)));
-        td.set_sample_count(u64::from(desc.samples.max(1)));
-        let mut usage = MTLTextureUsage::empty();
-        if desc.usage.contains(TextureUsage::SAMPLED) {
-            usage |= MTLTextureUsage::ShaderRead;
-        }
-        if desc.usage.contains(TextureUsage::STORAGE) {
-            usage |= MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite;
-        }
-        if desc.usage.contains(TextureUsage::RENDER_TARGET)
-            || desc.usage.contains(TextureUsage::DEPTH_STENCIL)
-        {
-            usage |= MTLTextureUsage::RenderTarget;
-        }
-        if usage.is_empty() {
-            usage = MTLTextureUsage::ShaderRead;
-        }
-        td.set_usage(usage);
-        td.set_storage_mode(self.inner.texture_storage(&desc));
+        let td = self.texture_descriptor(&desc)?;
         let tex = self.inner.device.new_texture(&td);
         self.inner.reap_textures();
         Ok(lock(&self.inner.textures)?.insert(MetalTexture {
             tex,
             desc,
             level_slots: Vec::new(),
+            crossing: None,
         }))
     }
 
@@ -1552,6 +1629,9 @@ mod tests {
         let Some(device) = Device::system_default() else {
             return;
         };
-        assert_eq!(MetalDevice::new(device, false).is_err(), legacy_metal());
+        assert_eq!(
+            MetalDevice::new(device, Features::empty()).is_err(),
+            legacy_metal()
+        );
     }
 }
