@@ -1747,6 +1747,7 @@ version = "0.1.0"
 name = "zengpu"
 version = "0.2.0"
 dependencies = [
+ "libloading",
  "log",
  "raw-window-handle",
  "winit",

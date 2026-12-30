@@ -113,6 +113,10 @@ winit = "0.30"
 raw-window-handle = "0.6"
 zen-window-handle.workspace = true
 
+# The cube example reaches the XCB connection under winit's Xlib display
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+libloading = "0.8"
+
 # Gate examples on the features they actually need so `cargo test` skips them
 # when those features are not enabled
 [[example]]

@@ -5,8 +5,14 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use core::array::from_fn;
+#[cfg(target_os = "linux")]
+use std::ffi::c_void;
+#[cfg(target_os = "linux")]
+use std::mem::ManuallyDrop;
 use std::mem::size_of;
 use std::time::Instant;
+#[cfg(target_os = "linux")]
+use std::{num::NonZeroU32, ptr::NonNull};
 
 use winit::application::ApplicationHandler;
 use winit::event::WindowEvent;
@@ -23,6 +29,19 @@ use zengpu::hal::{
 use zengpu::native::{NativeDepthTarget, NativeDevice, NativeInstance, NativeSurface, shader};
 use zengpu::shader::{ZslShader, zsl_shader};
 
+/// The XCB connection under an Xlib display, which winit uses on X11.
+#[cfg(target_os = "linux")]
+fn xcb_connection(display: NonNull<c_void>) -> Option<NonNull<c_void>> {
+    type GetConnection = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
+    // SAFETY: the signature is the one in X11/Xlib-xcb.h, and winit keeps `display` open. The
+    // library stays loaded, since the connection outlives this call.
+    unsafe {
+        let lib = ManuallyDrop::new(libloading::Library::new("libX11-xcb.so.1").ok()?);
+        let get = lib.get::<GetConnection>(b"XGetXCBConnection\0").ok()?;
+        NonNull::new(get(display.as_ptr()))
+    }
+}
+
 /// Converts a winit window to `zen-window-handle` types. Libraries depend only on that crate.
 fn zen_handles<W>(win: &W) -> WindowHandles
 where
@@ -38,6 +57,13 @@ where
             hinstance: h.hinstance,
         }),
         R::Xcb(h) => z::WindowHandle::Xcb(z::XcbWindowHandle { window: h.window }),
+        #[cfg(target_os = "linux")]
+        R::Xlib(h) => z::WindowHandle::Xcb(z::XcbWindowHandle {
+            window: u32::try_from(h.window)
+                .ok()
+                .and_then(NonZeroU32::new)
+                .expect("X11 window id"),
+        }),
         R::Wayland(h) => z::WindowHandle::Wayland(z::WaylandWindowHandle { surface: h.surface }),
         other => panic!("unsupported window handle: {other:?}"),
     };
@@ -46,6 +72,10 @@ where
         D::Windows(_) => z::DisplayHandle::Windows,
         D::Xcb(h) => z::DisplayHandle::Xcb(z::XcbDisplayHandle {
             connection: h.connection,
+        }),
+        #[cfg(target_os = "linux")]
+        D::Xlib(h) => z::DisplayHandle::Xcb(z::XcbDisplayHandle {
+            connection: h.display.and_then(xcb_connection),
         }),
         D::Wayland(h) => z::DisplayHandle::Wayland(z::WaylandDisplayHandle { display: h.display }),
         other => panic!("unsupported display handle: {other:?}"),
