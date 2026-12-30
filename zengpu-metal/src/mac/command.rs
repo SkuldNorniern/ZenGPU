@@ -67,6 +67,9 @@ pub struct MetalCommandList {
     checked_textures: HashSet<TextureHandle>,
     /// Buffer slots the list references, for the busy check once it is in flight.
     used: Vec<u32>,
+    /// Its number in [`Retired`](super::device::Retired), and where its work is done.
+    number: u64,
+    point: Option<Point>,
 }
 
 /// One attachment of a pass.
@@ -117,6 +120,8 @@ unsafe impl Send for MetalCommandList {}
 impl MetalCommandList {
     pub(crate) fn new(inner: Arc<Inner>) -> Self {
         let cmd = inner.command_buffer();
+        // a poisoned lock frees nothing any more
+        let number = inner.retired.lock().map_or(0, |mut r| r.open_list());
         Self {
             inner,
             cmd: Some(cmd),
@@ -134,6 +139,8 @@ impl MetalCommandList {
             checked_buffers: HashSet::new(),
             checked_textures: HashSet::new(),
             used: Vec::new(),
+            number,
+            point: None,
         }
     }
 
@@ -233,6 +240,7 @@ impl MetalCommandList {
         used.sort_unstable();
         used.dedup();
         let (point, _) = self.inner.submissions.start(cmds, used, waits)?;
+        self.point = Some(point);
         self.error.take().map_or(Ok(point), Err)
     }
 
@@ -559,6 +567,9 @@ impl Drop for MetalCommandList {
     fn drop(&mut self) {
         self.end_encoder();
         self.end_compute();
+        if let Ok(mut retired) = self.inner.retired.lock() {
+            retired.close_list(self.number, self.point);
+        }
     }
 }
 

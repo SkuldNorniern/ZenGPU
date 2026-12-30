@@ -1,7 +1,7 @@
 //! `GpuDevice` for Metal: resources, transfers, compute.
 
 use std::any::Any;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::mem::{discriminant, take};
 use std::ptr::copy_nonoverlapping;
 use std::str::from_utf8;
@@ -149,7 +149,7 @@ pub(crate) struct Inner {
     /// All work given to `queue`.
     pub(crate) submissions: Submissions,
     /// Destroyed textures whose slots may still be read by work in flight.
-    pub(crate) retired: Mutex<Vec<RetiredTexture>>,
+    pub(crate) retired: Mutex<Retired>,
     /// The kernel count driven draws clamp their arguments with, built on first use.
     pub(crate) count_clamp: OnceLock<Option<ComputePipelineState>>,
     pub(crate) query_pools: Mutex<SlotMap<marker::QueryPool, MetalQueryPool>>,
@@ -161,13 +161,49 @@ pub(crate) struct Inner {
     pub(crate) video: Option<VideoUnit>,
 }
 
-/// A destroyed texture. Its slot index stays taken, and the texture alive, until the point `after`
-/// is reached: a command list recorded before the destroy may sample the slot, and it is submitted
-/// as the next work or later.
-pub(crate) struct RetiredTexture {
+/// A destroyed texture. Its slot index stays taken, and the texture alive, while a command list
+/// that was open at the destroy may sample the slot, and until the point `after` is reached.
+struct RetiredTexture {
     index: u32,
     _tex: Texture,
+    /// The newest list opened before the destroy.
+    lists: u64,
     after: u64,
+}
+
+/// Destroyed textures and the command lists being recorded, numbered as they open.
+#[derive(Default)]
+pub(crate) struct Retired {
+    textures: Vec<RetiredTexture>,
+    open: BTreeSet<u64>,
+    opened: u64,
+}
+
+impl Retired {
+    pub(super) fn open_list(&mut self) -> u64 {
+        self.opened += 1;
+        self.open.insert(self.opened);
+        self.opened
+    }
+
+    /// `point`: where its work is done, if it was submitted.
+    pub(super) fn close_list(&mut self, list: u64, point: Option<Point>) {
+        self.open.remove(&list);
+        let Some(point) = point else { return };
+        for texture in self.textures.iter_mut().filter(|t| list <= t.lists) {
+            texture.after = texture.after.max(point.value());
+        }
+    }
+
+    /// Takes out the textures nothing can sample any more, and returns their slots.
+    fn free(&mut self, done: u64) -> Vec<u32> {
+        let oldest = self.open.first().copied().unwrap_or(u64::MAX);
+        let free = |t: &mut RetiredTexture| t.lists < oldest && t.after <= done;
+        self.textures
+            .extract_if(.., free)
+            .map(|t| t.index)
+            .collect()
+    }
 }
 
 // SAFETY: Metal objects are thread-safe. Rust-side tables sit behind a Mutex.
@@ -207,10 +243,14 @@ impl Inner {
             depth.unbind(handle.index(), &removed.tex);
         }
         if let Ok(mut retired) = self.retired.lock() {
-            retired.push(RetiredTexture {
+            let lists = retired.opened;
+            // under the lock: a list submitted before is counted in, and one after is still open
+            let after = self.submissions.next() - 1;
+            retired.textures.push(RetiredTexture {
                 index: handle.index(),
                 _tex: removed.tex.clone(),
-                after: self.submissions.next(),
+                lists,
+                after,
             });
         }
         self.reap_textures();
@@ -220,19 +260,8 @@ impl Inner {
     /// Frees the slots of retired textures that no work in flight can read.
     pub(crate) fn reap_textures(&self) {
         let done = self.submissions.done();
-        let freed: Vec<u32> = {
-            let Ok(mut retired) = self.retired.lock() else {
-                return;
-            };
-            let mut freed = Vec::new();
-            retired.retain(|r| {
-                let free = r.after <= done;
-                if free {
-                    freed.push(r.index);
-                }
-                !free
-            });
-            freed
+        let Ok(freed) = self.retired.lock().map(|mut retired| retired.free(done)) else {
+            return;
         };
         for index in freed {
             if let Ok(mut table) = self.table.lock() {
@@ -342,7 +371,7 @@ impl MetalDevice {
                 depth_table: Mutex::new(depth_table),
                 level_views: Mutex::new(LevelViews::default()),
                 submissions: Submissions::new(),
-                retired: Mutex::new(Vec::new()),
+                retired: Mutex::default(),
                 count_clamp: OnceLock::new(),
                 query_pools: Mutex::new(SlotMap::default()),
                 tick_ns: OnceLock::new(),

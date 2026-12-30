@@ -2392,6 +2392,19 @@ mod graphics_tests {
     }
 
     #[test]
+    fn an_open_list_keeps_the_slot_of_a_destroyed_texture() {
+        let Some(dev) = open() else { return };
+        let gone = color_target(&dev, 2, 2);
+        let list = dev.create_command_list().expect("list");
+        dev.destroy_texture(gone);
+        let other = dev.create_command_list().expect("list");
+        dev.run_list(other).expect("submit");
+        assert_ne!(color_target(&dev, 2, 2).index(), gone.index());
+        dev.run_list(list).expect("submit");
+        assert_eq!(color_target(&dev, 2, 2).index(), gone.index());
+    }
+
+    #[test]
     fn a_target_that_can_not_be_drawn_into_fails_the_list() {
         let Some(dev) = open() else { return };
         let both = TextureUsage::RENDER_TARGET | TextureUsage::SAMPLED;
