@@ -1,5 +1,6 @@
 use std::mem::take;
 
+use super::memory::Need;
 use super::*;
 
 impl VulkanDevice {
@@ -141,35 +142,24 @@ impl VulkanDevice {
                 .create_image(&image_info, None)
                 .map_err(|e| GpuError::Backend(format!("vkCreateImage: {e}")))?
         };
-        let mut dedicated = vk::MemoryDedicatedRequirements::default();
-        let mut requirements = vk::MemoryRequirements2::default().push_next(&mut dedicated);
-        unsafe {
-            self.inner.device.get_image_memory_requirements2(
-                &vk::ImageMemoryRequirementsInfo2::default().image(image),
-                &mut requirements,
-            );
-        }
-        let mem_reqs = requirements.memory_requirements;
-        let Some(type_index) = self.find_memory_type(
-            mem_reqs.memory_type_bits,
-            vk::MemoryPropertyFlags::DEVICE_LOCAL,
-        ) else {
+        let need = Need::image(&self.inner.device, image);
+        let allocation = self
+            .find_memory_type(
+                need.memory.memory_type_bits,
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            )
+            .and_then(|kind| {
+                let mut pool = self.image_memory.lock().unwrap();
+                pool.allocate(
+                    &self.inner.device,
+                    &self.inner.memory_properties,
+                    kind,
+                    need,
+                )
+            });
+        let Some(allocation) = allocation else {
             unsafe { self.inner.device.destroy_image(image, None) };
             return Err(GpuError::OutOfMemory(MemoryUsage::GpuOnly));
-        };
-        let allocation = match self.image_memory.lock().unwrap().allocate(
-            &self.inner.device,
-            image,
-            mem_reqs,
-            type_index,
-            dedicated.requires_dedicated_allocation == vk::TRUE
-                || dedicated.prefers_dedicated_allocation == vk::TRUE,
-        ) {
-            Ok(allocation) => allocation,
-            Err(error) => {
-                unsafe { self.inner.device.destroy_image(image, None) };
-                return Err(error);
-            }
         };
         if let Err(e) = unsafe {
             self.inner

@@ -1,3 +1,4 @@
+use super::memory::Need;
 use super::*;
 use std::ptr::NonNull;
 use zengpu_hal::{
@@ -193,12 +194,13 @@ impl GpuDevice for VulkanDevice {
     }
 
     fn trim_memory(&self) -> u64 {
-        let images = self
-            .image_memory
-            .lock()
-            .map_or(0, |mut memory| memory.trim(0));
         let reads = self.read_pool.trim(self.inner.serials.completed());
-        self.trim_staging_memory() + self.trim_buffer_staging() + images + reads
+        let staging = self.trim_staging_memory() + self.trim_buffer_staging();
+        // after staging, whose buffers may have been the last in a block. Buffer blocks are not
+        // counted: that staging already was.
+        let [images, _] = [&self.image_memory, &self.buffer_memory]
+            .map(|pool| pool.lock().map_or(0, |mut pool| pool.trim(0)));
+        images + reads + staging
     }
 
     fn create_buffer(&self, desc: BufferDesc) -> Result<BufferHandle> {
@@ -229,68 +231,40 @@ impl GpuDevice for VulkanDevice {
                 .map_err(|e| GpuError::Backend(format!("vkCreateBuffer: {e}")))?
         };
 
-        let mem_reqs = unsafe { self.inner.device.get_buffer_memory_requirements(buffer) };
-
+        let need = Need::buffer(&self.inner.device, buffer);
         let allocated = self
-            .memory_type_candidates(mem_reqs.memory_type_bits, desc.memory, mem_reqs.size)
+            .memory_type_candidates(need.memory.memory_type_bits, desc.memory, need.memory.size)
             .into_iter()
-            .find_map(|type_index| {
-                let alloc_info = vk::MemoryAllocateInfo {
-                    allocation_size: mem_reqs.size,
-                    memory_type_index: type_index,
-                    ..Default::default()
-                };
-                unsafe { self.inner.device.allocate_memory(&alloc_info, None) }
-                    .ok()
-                    .map(|memory| (type_index, memory))
+            .find_map(|kind| {
+                let mut pool = self.buffer_memory.lock().unwrap();
+                pool.allocate(
+                    &self.inner.device,
+                    &self.inner.memory_properties,
+                    kind,
+                    need,
+                )
+                .map(|allocation| (kind, allocation))
             });
-        let Some((type_index, memory)) = allocated else {
+        let Some((type_index, allocation)) = allocated else {
             unsafe { self.inner.device.destroy_buffer(buffer, None) };
             return Err(GpuError::OutOfMemory(desc.memory));
         };
-
-        if let Err(e) = unsafe { self.inner.device.bind_buffer_memory(buffer, memory, 0) } {
-            unsafe {
-                self.inner.device.destroy_buffer(buffer, None);
-                self.inner.device.free_memory(memory, None);
-            }
+        if let Err(e) = unsafe {
+            self.inner
+                .device
+                .bind_buffer_memory(buffer, allocation.memory(), allocation.offset())
+        } {
+            unsafe { self.inner.device.destroy_buffer(buffer, None) };
             return Err(GpuError::Backend(format!("vkBindBufferMemory: {e}")));
         }
-
-        let actual_flags = self.memory_type_flags(type_index);
-        let is_host_visible = actual_flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE);
-
-        let mapped = if is_host_visible {
-            match unsafe {
-                self.inner
-                    .device
-                    .map_memory(memory, 0, alloc_size, vk::MemoryMapFlags::empty())
-            } {
-                Ok(ptr) => ptr as *mut u8,
-                Err(e) => {
-                    unsafe {
-                        self.inner.device.destroy_buffer(buffer, None);
-                        self.inner.device.free_memory(memory, None);
-                    }
-                    return Err(GpuError::Backend(format!("vkMapMemory: {e}")));
-                }
-            }
-        } else {
-            null_mut()
-        };
+        let mapped = allocation.mapped();
 
         let vk_buf = buffer;
         let mut buffers = self.buffers.lock().unwrap();
         if desc.usage.contains(BufferUsage::STORAGE)
             && buffers.next_index() >= self.bindless.buffer_capacity
         {
-            unsafe {
-                if !mapped.is_null() {
-                    self.inner.device.unmap_memory(memory);
-                }
-                self.inner.device.destroy_buffer(buffer, None);
-                self.inner.device.free_memory(memory, None);
-            }
+            unsafe { self.inner.device.destroy_buffer(buffer, None) };
             return Err(GpuError::InvalidUsage(UsageError::BindingMismatch(
                 format!(
                     "storage buffer slot exceeds bindless capacity {}",
@@ -300,12 +274,14 @@ impl GpuDevice for VulkanDevice {
         }
         let handle = buffers.insert(VulkanBuffer {
             buffer: vk_buf,
-            memory,
+            _allocation: allocation,
             size: desc.size,
             usage: desc.usage,
             mapped,
             cached: desc.memory == MemoryUsage::Host
-                && actual_flags.contains(vk::MemoryPropertyFlags::HOST_CACHED),
+                && self
+                    .memory_type_flags(type_index)
+                    .contains(vk::MemoryPropertyFlags::HOST_CACHED),
         });
         drop(buffers);
         if desc.usage.contains(BufferUsage::STORAGE) {
@@ -467,13 +443,7 @@ impl GpuDevice for VulkanDevice {
             }
         } else if let Some(buf) = buffers.remove(buffer) {
             self.stand_in.replace_buffer(buffer.index(), &buf);
-            unsafe {
-                if !buf.mapped.is_null() {
-                    self.inner.device.unmap_memory(buf.memory);
-                }
-                self.inner.device.destroy_buffer(buf.buffer, None);
-                self.inner.device.free_memory(buf.memory, None);
-            }
+            unsafe { buf.destroy(&self.inner.device) };
         }
     }
 

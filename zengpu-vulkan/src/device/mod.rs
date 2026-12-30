@@ -34,8 +34,8 @@ mod bindless;
 pub(crate) mod format;
 mod graphics;
 mod hal_impl;
-mod image_memory;
 mod loss;
+mod memory;
 mod open;
 mod readback;
 mod resources;
@@ -278,7 +278,7 @@ impl Drop for VulkanDeviceInner {
 
 pub(crate) struct VulkanBuffer {
     pub buffer: vk::Buffer,
-    pub memory: vk::DeviceMemory,
+    pub _allocation: memory::Allocation,
     pub size: u64,
     pub usage: BufferUsage,
     pub mapped: *mut u8,
@@ -289,10 +289,19 @@ pub(crate) struct VulkanBuffer {
 unsafe impl Send for VulkanBuffer {}
 unsafe impl Sync for VulkanBuffer {}
 
+impl VulkanBuffer {
+    /// # Safety
+    /// The gpu is done with the buffer.
+    unsafe fn destroy(self, device: &Device) {
+        // before `_allocation` drops and its span is free again
+        unsafe { device.destroy_buffer(self.buffer, None) };
+    }
+}
+
 pub(crate) struct VulkanTexture {
     pub image: vk::Image,
     pub view: vk::ImageView,
-    pub _allocation: image_memory::ImageAllocation,
+    pub _allocation: memory::Allocation,
     pub format: vk::Format,
     pub extent: vk::Extent2D,
     pub depth: u32,
@@ -415,7 +424,8 @@ pub struct VulkanDevice {
     queued: Mutex<transfer::QueuedWrites>,
     /// Held while one thread submits them.
     flushing: Mutex<()>,
-    image_memory: Mutex<image_memory::ImageMemory>,
+    image_memory: Mutex<memory::Pool>,
+    buffer_memory: Mutex<memory::Pool>,
     transfer_slots: Mutex<Option<dispatch::TransferSlots>>,
     /// Raw synchronous waits can fail without proving the GPU finished. Retain
     /// their fence/command buffer and block host access until a retry completes.
@@ -584,8 +594,10 @@ impl Drop for VulkanDevice {
             deferred,
         );
         let _ = self.recover_raw_waits();
-        if let Ok(memory) = self.image_memory.get_mut() {
-            memory.release_all();
+        for pool in [&mut self.image_memory, &mut self.buffer_memory] {
+            if let Ok(pool) = pool.get_mut() {
+                pool.release_all();
+            }
         }
         if let Some(slots) = self.transfer_slots.get_mut().ok().and_then(Option::take) {
             slots.destroy(&self.inner.device);
@@ -635,13 +647,7 @@ impl Drop for VulkanDevice {
         }
         let mut buffers = self.buffers.lock().unwrap();
         for buf in buffers.drain() {
-            unsafe {
-                if !buf.mapped.is_null() {
-                    self.inner.device.unmap_memory(buf.memory);
-                }
-                self.inner.device.destroy_buffer(buf.buffer, None);
-                self.inner.device.free_memory(buf.memory, None);
-            }
+            unsafe { buf.destroy(&self.inner.device) };
         }
         let mut textures = self.textures.lock().unwrap();
         for tex in textures.drain() {
@@ -4371,6 +4377,83 @@ mod tests {
         assert_eq!(device.image_memory.lock().unwrap().block_count(), blocks);
         for texture in second {
             device.destroy_texture(texture);
+        }
+    }
+
+    #[test]
+    fn buffers_of_one_block_keep_their_bytes_apart() {
+        use std::collections::HashSet;
+        let Some(dev) = try_device() else { return };
+        let device = vulkan(&dev);
+        for memory in [
+            MemoryUsage::GpuOnly,
+            MemoryUsage::Upload,
+            MemoryUsage::CpuToGpu,
+            MemoryUsage::Readback,
+        ] {
+            let make = |i: usize| {
+                let bytes = vec![i as u8; 37 * i + 1];
+                let desc = BufferDesc {
+                    size: bytes.len() as u64,
+                    usage: BufferUsage::STORAGE | BufferUsage::READBACK,
+                    memory,
+                };
+                let buffer = device.create_buffer(desc).unwrap();
+                device.write_buffer(buffer, 0, &bytes).unwrap();
+                (buffer, bytes)
+            };
+            let mut live: Vec<_> = (0..64).map(make).collect();
+            // holes, then new buffers that land in them
+            for i in (0..64).step_by(3) {
+                device.destroy_buffer(live[i].0);
+                live[i] = make(64 + i);
+            }
+            let blocks: HashSet<_> = {
+                let table = device.buffers.lock().unwrap();
+                live.iter()
+                    .map(|&(b, _)| table.get(b).unwrap()._allocation.memory())
+                    .collect()
+            };
+            assert!(blocks.len() < live.len(), "{memory:?} shares no memory");
+            for (buffer, bytes) in live {
+                let read = device.read_buffer(buffer, 0, bytes.len() as u64).unwrap();
+                assert!(read == bytes, "{memory:?}, {} bytes", bytes.len());
+                device.destroy_buffer(buffer);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "manual buffer allocation benchmark"]
+    fn buffer_allocation_timing() {
+        use std::time::Instant;
+        let Some(dev) = try_device() else { return };
+        let device = vulkan(&dev);
+        for _ in 0..3 {
+            for dedicated in [true, false] {
+                device.buffer_memory.lock().unwrap().force_dedicated = dedicated;
+                let mut times: Vec<_> = (0..4000)
+                    .map(|_| {
+                        let start = Instant::now();
+                        let buffer = device
+                            .create_buffer(BufferDesc {
+                                size: 158 << 10,
+                                usage: BufferUsage::STORAGE,
+                                memory: MemoryUsage::Upload,
+                            })
+                            .unwrap();
+                        device.destroy_buffer(buffer);
+                        start.elapsed()
+                    })
+                    .collect();
+                times.sort();
+                eprintln!(
+                    "dedicated={dedicated}: p50 {:?}, p99 {:?}, max {:?}",
+                    times[times.len() / 2],
+                    times[times.len() * 99 / 100],
+                    times[times.len() - 1]
+                );
+            }
         }
     }
 

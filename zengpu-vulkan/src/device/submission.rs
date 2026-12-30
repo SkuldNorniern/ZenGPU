@@ -297,13 +297,7 @@ pub(super) fn destroy_deferred_vulkan(
         match resource {
             DeferredVulkanResource::Buffer(index, buffer) => {
                 stand_in.replace_buffer(index, &buffer);
-                unsafe {
-                    if !buffer.mapped.is_null() {
-                        inner.device.unmap_memory(buffer.memory);
-                    }
-                    inner.device.destroy_buffer(buffer.buffer, None);
-                    inner.device.free_memory(buffer.memory, None);
-                }
+                unsafe { buffer.destroy(&inner.device) };
                 buffers.lock().unwrap().release_retired(index);
             }
             DeferredVulkanResource::Texture(index, texture) => {
