@@ -27,6 +27,7 @@ mod owned;
 mod point;
 mod readback;
 mod request;
+mod shared;
 mod surface;
 mod timing;
 mod transfer;
@@ -54,6 +55,9 @@ pub use request::{
     AdapterRequest, DeviceLimits, DeviceRequest, FormatCaps, HalCapabilities, MemoryBudget,
     ReadbackStats, TransferCaps, UploadStats,
 };
+#[cfg(target_vendor = "apple")]
+pub use shared::XpcObject;
+pub use shared::{GpuId, OsHandle, SharedTexture, SharedTextureInfo, SharedTimeline};
 pub use surface::WindowHandles;
 pub use timing::{BatchTimes, TimedBatch, TimingDetail};
 pub use transfer::{GpuHostBuffer, HostBuffer, HostTransfer};
@@ -70,8 +74,8 @@ pub use desc::{
 };
 pub use error::{GpuError, Result, SurfaceError, UsageError};
 pub use handle::{
-    BufferHandle, Handle, PipelineHandle, QueryPoolHandle, SamplerHandle, ShaderHandle, SlotMap,
-    TargetHandle, TextureHandle, VideoDecoderHandle, marker,
+    BufferHandle, Handle, PipelineHandle, QueryPoolHandle, SamplerHandle, ShaderHandle,
+    SharedTimelineHandle, SlotMap, TargetHandle, TextureHandle, VideoDecoderHandle, marker,
 };
 pub use in_flight::InFlight;
 pub use owned::Owned;

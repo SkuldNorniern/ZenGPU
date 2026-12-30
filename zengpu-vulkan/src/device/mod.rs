@@ -41,6 +41,7 @@ mod memory;
 mod open;
 mod readback;
 mod resources;
+mod shared;
 mod stand_in;
 mod submission;
 mod transfer;
@@ -58,6 +59,7 @@ pub(crate) use lifetime::{ListRef, VulkanLifetimeState};
 #[cfg(test)]
 use open::SHARED_QUEUES_ONLY;
 pub(crate) use open::{physical_device_limits, queue_family};
+use shared::{Crossing, SharedSemaphore, Sharing};
 use stand_in::{StandIn, Tables};
 use submission::*;
 pub(crate) use submission::{Handoff, Lane, Queues};
@@ -218,6 +220,8 @@ pub(crate) struct VulkanDeviceInner {
     /// `VK_KHR_draw_indirect_count` commands, when the driver has it and graphics is on.
     pub draw_indirect_count: Option<khr::draw_indirect_count::Device>,
     pub image_rules: barrier::ImageRules,
+    /// When the device was asked for [`Features::SHARED_IMAGES`].
+    pub sharing: Option<Sharing>,
 }
 
 unsafe impl Send for VulkanDeviceInner {}
@@ -369,6 +373,8 @@ pub(crate) struct VulkanTexture {
     pub array_binding: Option<ArrayBinding>,
     /// The view is `TYPE_2D_ARRAY`, so only the array table can sample it.
     pub array_view: bool,
+    /// Another device can use it too.
+    pub crossing: Option<Box<Crossing>>,
 }
 
 /// A texture's entry in the texture-array table. `destroy` frees the slot.
@@ -498,6 +504,7 @@ pub struct VulkanDevice {
     write_waits: AtomicU64,
     transfer_slots: Mutex<Option<dispatch::TransferSlots>>,
     video_decoders: video::Decoders,
+    shared_timelines: Mutex<SlotMap<marker::SharedTimeline, SharedSemaphore>>,
 }
 
 unsafe impl Send for VulkanDevice {}
@@ -678,6 +685,9 @@ impl Drop for VulkanDevice {
         let mut textures = self.textures.lock().unwrap();
         for tex in textures.drain() {
             unsafe { tex.destroy(&self.inner.device) };
+        }
+        for line in self.shared_timelines.lock().unwrap().drain() {
+            unsafe { self.inner.device.destroy_semaphore(line.semaphore, None) };
         }
         let mut samplers = self.samplers.lock().unwrap();
         for s in samplers.drain() {

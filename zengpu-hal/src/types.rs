@@ -177,6 +177,10 @@ impl Features {
     pub const FLOAT64: Self = Self(1 << 11);
     /// Hardware video decoding. A device has it only when it was asked for.
     pub const VIDEO_DECODE: Self = Self(1 << 12);
+    /// Textures other processes can open, see
+    /// [`GpuDevice::create_shared_texture`](crate::GpuDevice::create_shared_texture). A device has
+    /// it only when it was asked for.
+    pub const SHARED_IMAGES: Self = Self(1 << 13);
 
     pub const fn empty() -> Self {
         Self(0)

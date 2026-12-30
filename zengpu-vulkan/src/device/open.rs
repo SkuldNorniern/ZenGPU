@@ -171,6 +171,13 @@ impl VulkanDevice {
             available_features |= Features::VIDEO_DECODE;
             extensions.extend(video.extensions().map(CStr::as_ptr));
         }
+        let sharing = (req.required | req.optional).contains(Features::SHARED_IMAGES)
+            && Sharing::EXTENSIONS.into_iter().all(supports_extension)
+            && Sharing::supported(&shared.instance, physical);
+        if sharing {
+            available_features |= Features::SHARED_IMAGES;
+            extensions.extend(Sharing::EXTENSIONS.map(CStr::as_ptr));
+        }
         let sync2_supported = sync2_extension && supported_sync2.synchronization2 == vk::TRUE;
         // video turns the extension on by itself
         if sync2_supported && video.is_none() {
@@ -568,6 +575,7 @@ impl VulkanDevice {
         let probe = unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) }
             .map_err(|e| map_vk_err("vkCreateFence", e))?;
         let depth24_stencil8 = pick_depth24_stencil8(&shared.instance, physical);
+        let sharing = sharing.then(|| Sharing::new(&shared.instance, physical, &device));
         let inner = Arc::new(VulkanDeviceInner {
             shared,
             device,
@@ -590,6 +598,7 @@ impl VulkanDevice {
             limits: device_limits,
             graphics: needs_graphics,
             image_rules: ImageRules::new(needs_graphics, unified_layouts),
+            sharing,
             dual_src_blend,
             fill_mode_non_solid,
             sampler_anisotropy,
@@ -688,6 +697,7 @@ impl VulkanDevice {
             write_waits: AtomicU64::new(0),
             transfer_slots: Mutex::new(None),
             video_decoders: Mutex::default(),
+            shared_timelines: Mutex::default(),
         };
         device.queues.run(|_, cmd| {
             device.stand_in.record_clear(cmd);

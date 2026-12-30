@@ -84,13 +84,12 @@ impl Stamp {
     }
 }
 
-/// Semaphores besides the lane's own that one submission waits for and signals. Values are for
-/// timeline semaphores, others ignore them.
+/// Semaphores besides the lane's own that one submission waits for, before the given stages, and
+/// signals. Values are for timeline semaphores, others ignore them.
 #[derive(Clone, Copy)]
 pub(crate) struct Handoff {
-    pub wait: (vk::Semaphore, u64),
-    pub stage: vk::PipelineStageFlags,
-    pub signal: (vk::Semaphore, u64),
+    pub wait: Option<((vk::Semaphore, u64), vk::PipelineStageFlags)>,
+    pub signal: Option<(vk::Semaphore, u64)>,
 }
 
 /// New images nobody has moved to their resting layout yet. The next submit on either lane does.
@@ -415,9 +414,9 @@ impl Queues {
         let mut before = Vec::new();
         let mut before_values = Vec::new();
         let mut stages = Vec::new();
-        if let Some(Handoff { wait, stage, .. }) = handoff {
-            before.push(wait.0);
-            before_values.push(wait.1);
+        if let Some(((semaphore, value), stage)) = handoff.and_then(|handoff| handoff.wait) {
+            before.push(semaphore);
+            before_values.push(value);
             stages.push(stage);
         }
         let prepared = match lane {
@@ -442,11 +441,10 @@ impl Queues {
         };
         let cmds: Vec<_> = before_it.into_iter().chain(cmd).collect();
         let next = self.points.next(lane.queue());
-        let (signals, values) = match handoff {
-            Some(Handoff { signal, .. }) => ([timeline, signal.0], [next, signal.1]),
-            None => ([timeline; 2], [next; 2]),
-        };
-        let count = 1 + usize::from(handoff.is_some());
+        let signal = handoff.and_then(|handoff| handoff.signal);
+        let (other, value) = signal.unwrap_or_default();
+        let (signals, values) = ([timeline, other], [next, value]);
+        let count = 1 + usize::from(signal.is_some());
         let mut timelines = vk::TimelineSemaphoreSubmitInfo::default()
             .wait_semaphore_values(&before_values)
             .signal_semaphore_values(&values[..count]);

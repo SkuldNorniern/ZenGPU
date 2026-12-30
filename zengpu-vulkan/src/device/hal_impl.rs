@@ -3,8 +3,9 @@ use super::*;
 use std::ptr::NonNull;
 use zengpu_hal::{
     BackendPreference, ComputeCaps, DType, Format, FormatCaps, MmaShape, PipelineStats, Readback,
-    Reduction, TextureRead, TextureReadback, TextureRegion, TextureWrite, TransferCaps, VideoCodec,
-    VideoDecodeCaps, VideoDecoderHandle, VideoInfo, VideoPlanes,
+    Reduction, SharedTexture, SharedTimeline, SharedTimelineHandle, TextureRead, TextureReadback,
+    TextureRegion, TextureWrite, TransferCaps, VideoCodec, VideoDecodeCaps, VideoDecoderHandle,
+    VideoInfo, VideoPlanes,
 };
 
 impl GpuDevice for VulkanDevice {
@@ -187,6 +188,57 @@ impl GpuDevice for VulkanDevice {
 
     fn destroy_video_decoder(&self, decoder: VideoDecoderHandle) {
         self.destroy_video_decoder_impl(decoder);
+    }
+
+    fn create_shared_texture(&self, desc: TextureDesc) -> Result<TextureHandle> {
+        self.create_shared_texture_impl(desc)
+    }
+
+    fn export_texture(&self, texture: TextureHandle) -> Result<SharedTexture> {
+        self.export_texture_impl(texture)
+    }
+
+    fn import_texture(&self, shared: SharedTexture) -> Result<TextureHandle> {
+        self.import_texture_impl(shared)
+    }
+
+    fn create_shared_timeline(&self) -> Result<SharedTimelineHandle> {
+        self.create_shared_timeline_impl()
+    }
+
+    fn export_timeline(&self, timeline: SharedTimelineHandle) -> Result<SharedTimeline> {
+        self.export_timeline_impl(timeline)
+    }
+
+    fn import_timeline(&self, shared: SharedTimeline) -> Result<SharedTimelineHandle> {
+        self.import_timeline_impl(shared)
+    }
+
+    fn destroy_shared_timeline(&self, timeline: SharedTimelineHandle) {
+        self.destroy_shared_timeline_impl(timeline);
+    }
+
+    fn shared_timeline_value(&self, timeline: SharedTimelineHandle) -> Result<u64> {
+        self.shared_timeline_value_impl(timeline)
+    }
+
+    fn release_shared(
+        &self,
+        texture: TextureHandle,
+        timeline: SharedTimelineHandle,
+        value: u64,
+        waits: &[Point],
+    ) -> Result<Point> {
+        self.hand_over(texture, timeline, value, waits, true)
+    }
+
+    fn acquire_shared(
+        &self,
+        texture: TextureHandle,
+        timeline: SharedTimelineHandle,
+        value: u64,
+    ) -> Result<Point> {
+        self.hand_over(texture, timeline, value, &[], false)
     }
 
     fn memory_budget(&self) -> Option<MemoryBudget> {

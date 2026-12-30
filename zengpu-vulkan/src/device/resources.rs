@@ -1,12 +1,59 @@
 use std::mem::take;
 
-use super::memory::Need;
+use super::memory::{Allocation, Need};
+use super::shared::Origin;
 use super::transfer::stale_texture;
 use super::*;
 use crate::barrier::Batch;
 
 impl VulkanDevice {
     pub(super) fn create_texture_impl(&self, desc: TextureDesc) -> Result<TextureHandle> {
+        self.make_texture(desc, Origin::Own)
+    }
+
+    /// An image of our own and its memory.
+    fn make_image(&self, info: &vk::ImageCreateInfo<'_>) -> Result<(vk::Image, Allocation)> {
+        let image = unsafe {
+            self.inner
+                .device
+                .create_image(info, None)
+                .map_err(|e| GpuError::Backend(format!("vkCreateImage: {e}")))?
+        };
+        let need = Need::image(&self.inner.device, image);
+        let allocation = self
+            .find_memory_type(
+                need.memory.memory_type_bits,
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            )
+            .and_then(|kind| {
+                let mut pool = self.image_memory.lock().unwrap();
+                pool.allocate(
+                    &self.inner.device,
+                    &self.inner.memory_properties,
+                    kind,
+                    need,
+                )
+            });
+        let Some(allocation) = allocation else {
+            unsafe { self.inner.device.destroy_image(image, None) };
+            return Err(GpuError::OutOfMemory(MemoryUsage::GpuOnly));
+        };
+        if let Err(e) = unsafe {
+            self.inner
+                .device
+                .bind_image_memory(image, allocation.memory(), allocation.offset())
+        } {
+            unsafe { self.inner.device.destroy_image(image, None) };
+            return Err(GpuError::Backend(format!("vkBindImageMemory: {e}")));
+        }
+        Ok((image, allocation))
+    }
+
+    pub(super) fn make_texture(
+        &self,
+        desc: TextureDesc,
+        origin: Origin<'_>,
+    ) -> Result<TextureHandle> {
         desc.check_transfer()?;
         self.collect_garbage();
         if desc.format.is_compressed() {
@@ -125,39 +172,14 @@ impl VulkanDevice {
             p_queue_family_indices: families.as_ptr(),
             ..Default::default()
         };
-        let image = unsafe {
-            self.inner
-                .device
-                .create_image(&image_info, None)
-                .map_err(|e| GpuError::Backend(format!("vkCreateImage: {e}")))?
+        let theirs = matches!(origin, Origin::Theirs(..));
+        let (image, allocation, crossing) = match origin {
+            Origin::Own => {
+                let (image, allocation) = self.make_image(&image_info)?;
+                (image, allocation, None)
+            }
+            shared => self.make_shared_image(desc, image_info, shared)?,
         };
-        let need = Need::image(&self.inner.device, image);
-        let allocation = self
-            .find_memory_type(
-                need.memory.memory_type_bits,
-                vk::MemoryPropertyFlags::DEVICE_LOCAL,
-            )
-            .and_then(|kind| {
-                let mut pool = self.image_memory.lock().unwrap();
-                pool.allocate(
-                    &self.inner.device,
-                    &self.inner.memory_properties,
-                    kind,
-                    need,
-                )
-            });
-        let Some(allocation) = allocation else {
-            unsafe { self.inner.device.destroy_image(image, None) };
-            return Err(GpuError::OutOfMemory(MemoryUsage::GpuOnly));
-        };
-        if let Err(e) = unsafe {
-            self.inner
-                .device
-                .bind_image_memory(image, allocation.memory(), allocation.offset())
-        } {
-            unsafe { self.inner.device.destroy_image(image, None) };
-            return Err(GpuError::Backend(format!("vkBindImageMemory: {e}")));
-        }
         let view_type = match desc.dimension {
             TexDim::D2 if array_layers > 1 => vk::ImageViewType::TYPE_2D_ARRAY,
             TexDim::D2 => vk::ImageViewType::TYPE_2D,
@@ -265,9 +287,13 @@ impl VulkanDevice {
             bound_sampler: None,
             array_binding: None,
             array_view: view_type == vk::ImageViewType::TYPE_2D_ARRAY,
+            crossing,
         };
-        self.queues
-            .prepare(texture.part(0..mip_levels, 0..array_layers));
+        // one of theirs has texels already
+        if !theirs {
+            self.queues
+                .prepare(texture.part(0..mip_levels, 0..array_layers));
+        }
         let handle = self.textures.lock().unwrap().insert(texture);
         if storage && let Err(e) = self.bind_storage_texture(handle) {
             self.destroy_texture(handle);

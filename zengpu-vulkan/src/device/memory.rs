@@ -190,6 +190,35 @@ impl Need {
     }
 }
 
+/// Memory for `image` alone that crosses devices, exported or imported as `external` says.
+pub(crate) fn for_one_image<T: vk::ExtendsMemoryAllocateInfo>(
+    device: &Device,
+    memory_type: u32,
+    size: u64,
+    image: vk::Image,
+    external: &mut T,
+) -> Result<Allocation, vk::Result> {
+    let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
+    let info = vk::MemoryAllocateInfo::default()
+        .allocation_size(size)
+        .memory_type_index(memory_type)
+        .push_next(&mut dedicated)
+        .push_next(external);
+    let memory = unsafe { device.allocate_memory(&info, None) }?;
+    let block = Block {
+        device: device.clone(),
+        memory,
+        memory_type,
+        size,
+        mapped: null_mut(),
+        free: Mutex::new(FreeRanges(Vec::new())),
+    };
+    Ok(Allocation {
+        block: Arc::new(block),
+        span: Span { offset: 0, size },
+    })
+}
+
 /// Blocks of one kind of resource.
 #[derive(Default)]
 pub(crate) struct Pool {

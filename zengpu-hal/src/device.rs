@@ -14,12 +14,13 @@ use crate::desc::{
 };
 use crate::error::{GpuError, Result};
 use crate::handle::{
-    BufferHandle, PipelineHandle, QueryPoolHandle, SamplerHandle, ShaderHandle, TextureHandle,
-    VideoDecoderHandle,
+    BufferHandle, PipelineHandle, QueryPoolHandle, SamplerHandle, ShaderHandle,
+    SharedTimelineHandle, TextureHandle, VideoDecoderHandle,
 };
 use crate::point::{Point, Queue};
 use crate::readback::{CompletedReadback, Readback, TextureReadback};
 use crate::request::{DeviceLimits, FormatCaps, HalCapabilities, MemoryBudget, ReadbackStats};
+use crate::shared::{SharedTexture, SharedTimeline};
 use crate::types::{BackendPreference, BufferUsage, Features, Format, TextureUsage};
 use crate::video::{VideoCodec, VideoDecodeCaps, VideoInfo, VideoPlanes};
 use crate::{HostBuffer, HostTransfer, MemoryUsage};
@@ -536,6 +537,82 @@ pub trait GpuDevice: Send + Sync {
 
     /// Nothing may still reference the image, as with `destroy_buffer`. A stale handle is a no-op.
     fn destroy_texture(&self, texture: TextureHandle);
+
+    /// A 2D texture other processes can open, with one sample, one level and one layer. Needs
+    /// [`Features::SHARED_IMAGES`].
+    ///
+    /// One device has it at a time, at first this one. [`Self::release_shared`] gives it away and
+    /// [`Self::acquire_shared`] takes it. Work may only use it in between.
+    fn create_shared_texture(&self, _desc: TextureDesc) -> Result<TextureHandle> {
+        Err(GpuError::UnsupportedFeatures(Features::SHARED_IMAGES))
+    }
+
+    /// An OS handle for a texture from [`Self::create_shared_texture`], a new one each time. The
+    /// texture may be destroyed first: the memory lives while anyone has it open.
+    fn export_texture(&self, _texture: TextureHandle) -> Result<SharedTexture> {
+        Err(GpuError::UnsupportedFeatures(Features::SHARED_IMAGES))
+    }
+
+    /// Opens a texture of another device or process, on the same GPU and driver. The other side
+    /// has it until [`Self::acquire_shared`].
+    ///
+    /// The driver believes what `shared` says of the handle, so take it only from a process you
+    /// trust.
+    fn import_texture(&self, _shared: SharedTexture) -> Result<TextureHandle> {
+        Err(GpuError::UnsupportedFeatures(Features::SHARED_IMAGES))
+    }
+
+    /// A counter at 0 that both sides signal and wait for.
+    fn create_shared_timeline(&self) -> Result<SharedTimelineHandle> {
+        Err(GpuError::UnsupportedFeatures(Features::SHARED_IMAGES))
+    }
+
+    /// An OS handle for the timeline, a new one each time.
+    fn export_timeline(&self, _timeline: SharedTimelineHandle) -> Result<SharedTimeline> {
+        Err(GpuError::UnsupportedFeatures(Features::SHARED_IMAGES))
+    }
+
+    /// Opens a timeline of another device or process, on the same GPU and driver.
+    fn import_timeline(&self, _shared: SharedTimeline) -> Result<SharedTimelineHandle> {
+        Err(GpuError::UnsupportedFeatures(Features::SHARED_IMAGES))
+    }
+
+    /// Submitted work may still use it. A stale handle is a no-op.
+    fn destroy_shared_timeline(&self, _timeline: SharedTimelineHandle) {}
+
+    /// The value the GPU has reached, never waiting.
+    ///
+    /// `GpuError::PeerLost` once the other process ended with its device still open, in a crash
+    /// or not. Only Windows tells.
+    fn shared_timeline_value(&self, _timeline: SharedTimelineHandle) -> Result<u64> {
+        Err(GpuError::UnsupportedFeatures(Features::SHARED_IMAGES))
+    }
+
+    /// Gives `texture` to the other side once `waits` and everything on the main queue so far are
+    /// done, and then moves `timeline` to `value`. Values only go up.
+    fn release_shared(
+        &self,
+        _texture: TextureHandle,
+        _timeline: SharedTimelineHandle,
+        _value: u64,
+        _waits: &[Point],
+    ) -> Result<Point> {
+        Err(GpuError::UnsupportedFeatures(Features::SHARED_IMAGES))
+    }
+
+    /// Takes `texture` from the other side once `timeline` is at `value`. Later work on the main
+    /// queue comes after it, work elsewhere has to wait for the point.
+    ///
+    /// The queue stands still until then. Ask for a value that is already submitted, or better
+    /// reached ([`Self::shared_timeline_value`]): one that never comes hangs the device.
+    fn acquire_shared(
+        &self,
+        _texture: TextureHandle,
+        _timeline: SharedTimelineHandle,
+        _value: u64,
+    ) -> Result<Point> {
+        Err(GpuError::UnsupportedFeatures(Features::SHARED_IMAGES))
+    }
 
     fn create_sampler(&self, desc: SamplerDesc) -> Result<SamplerHandle>;
 

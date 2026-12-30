@@ -12,6 +12,8 @@ pub type Result<T> = CoreResult<T, GpuError>;
 #[non_exhaustive]
 pub enum GpuError {
     DeviceLost,
+    /// The process that shares a timeline is gone. This device still works.
+    PeerLost,
     /// A bounded wait expired. The work may still be running.
     Timeout,
     OutOfMemory(MemoryUsage),
@@ -74,6 +76,7 @@ impl Display for GpuError {
     fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
         match self {
             GpuError::DeviceLost => write!(f, "device lost"),
+            GpuError::PeerLost => write!(f, "the process sharing a timeline is gone"),
             GpuError::Timeout => write!(f, "operation timed out"),
             GpuError::OutOfMemory(usage) => write!(f, "out of memory ({usage:?})"),
             GpuError::UnsupportedFeatures(features) => {

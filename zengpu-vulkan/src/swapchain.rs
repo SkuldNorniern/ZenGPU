@@ -316,13 +316,13 @@ impl Swapchain {
 
     /// What the submit of an acquired frame waits for and signals besides its point.
     pub(crate) fn handoff(&self, current: usize, index: u32) -> Handoff {
+        let finished = self.resources.lock().unwrap().render_finished[index as usize];
         Handoff {
-            wait: (self.image_available[current], 0),
-            stage: vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-            signal: (
-                self.resources.lock().unwrap().render_finished[index as usize],
-                0,
-            ),
+            wait: Some((
+                (self.image_available[current], 0),
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+            )),
+            signal: Some((finished, 0)),
         }
     }
 

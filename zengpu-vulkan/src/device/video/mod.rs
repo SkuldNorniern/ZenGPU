@@ -61,9 +61,11 @@ pub(super) struct Link {
 impl From<Link> for Handoff {
     fn from(link: Link) -> Self {
         Self {
-            wait: (link.timeline, link.wait),
-            stage: vk::PipelineStageFlags::ALL_COMMANDS,
-            signal: (link.timeline, link.signal),
+            wait: Some((
+                (link.timeline, link.wait),
+                vk::PipelineStageFlags::ALL_COMMANDS,
+            )),
+            signal: Some((link.timeline, link.signal)),
         }
     }
 }

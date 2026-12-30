@@ -8,6 +8,7 @@ pub(super) enum DeferredVulkanResource {
     Sampler(u32, vk::Sampler),
     Pipeline(u32, VulkanPipeline),
     QueryPool(vk::QueryPool),
+    Semaphore(vk::Semaphore),
 }
 
 /// A resource an open command list recorded against, by slot index.
@@ -140,6 +141,9 @@ pub(super) fn destroy_deferred_vulkan(
             }
             DeferredVulkanResource::QueryPool(pool) => {
                 unsafe { inner.device.destroy_query_pool(pool, None) };
+            }
+            DeferredVulkanResource::Semaphore(semaphore) => {
+                unsafe { inner.device.destroy_semaphore(semaphore, None) };
             }
         }
     }
