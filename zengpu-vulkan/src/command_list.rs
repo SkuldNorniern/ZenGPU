@@ -20,9 +20,11 @@ use zengpu_hal::{
 };
 
 use crate::device::{
-    ListRef, VulkanBuffer, VulkanDeviceInner, VulkanLifetimeState, VulkanPipeline, VulkanQueryPool,
-    VulkanRenderTarget, VulkanTexture, hal_texture_usage, push_constants, stale,
+    LevelSlots, ListRef, VulkanBuffer, VulkanDeviceInner, VulkanLifetimeState, VulkanPipeline,
+    VulkanQueryPool, VulkanRenderTarget, VulkanTexture, hal_texture_usage, kernel_buffers,
+    kernel_textures, push_constants, stale,
 };
+use crate::order::{self, Key, Order, Scope, Use};
 
 pub(crate) const COLOR_SUBRESOURCE: vk::ImageSubresourceRange = vk::ImageSubresourceRange {
     aspect_mask: vk::ImageAspectFlags::COLOR,
@@ -301,6 +303,10 @@ pub struct VulkanCommandList {
     /// Buffer slots recorded commands read or write, marked busy at submit.
     used: HashSet<u32>,
     lifetime: Arc<Mutex<VulkanLifetimeState>>,
+    order: Order,
+    /// A pipeline of the open pass writes buffers.
+    pass_writes: bool,
+    level_slots: Arc<Mutex<LevelSlots>>,
     /// Resources counted against the device: destroying one keeps its native object until this
     /// list is dropped, which a submit does after queueing the work.
     refs: HashSet<ListRef>,
@@ -319,12 +325,14 @@ fn require(held: bool, resource: &'static str, needed: &'static str) -> Result<(
 }
 
 impl VulkanCommandList {
-    /// Waits for earlier work, binds a compute pipeline and its push constants. `None` and the
-    /// list failed for a stale or graphics pipeline, or bindings past the push constant room.
+    /// Waits for the earlier work it shares with, then binds a compute pipeline and its push
+    /// constants. `None` and the list failed for a stale or graphics pipeline, or bindings past the
+    /// push constant room. `args` is the slot of the group counts.
     fn compute_setup(
         &mut self,
         pipeline: PipelineHandle,
         bindings: &Bindings<'_>,
+        args: Option<u32>,
     ) -> Option<vk::PipelineLayout> {
         if self.error.is_some() {
             return None;
@@ -334,17 +342,18 @@ impl VulkanCommandList {
             return None;
         }
         let pipelines = self.pipelines.lock().unwrap();
-        let (layout, raw) = match pipelines.get(pipeline) {
+        let (layout, raw, access) = match pipelines.get(pipeline) {
             Some(VulkanPipeline::Compute {
                 layout,
                 pipeline: raw,
+                buffers,
             }) => {
                 hold(
                     &self.lifetime,
                     &mut self.refs,
                     ListRef::Pipeline(pipeline.index()),
                 );
-                (*layout, *raw)
+                (*layout, *raw, buffers.clone())
             }
             Some(VulkanPipeline::Graphics { .. }) => {
                 drop(pipelines);
@@ -367,14 +376,18 @@ impl VulkanCommandList {
             }
         };
         self.use_bindings(bindings);
+        let mut uses = Vec::new();
+        kernel_buffers(&access, bindings.buffers, &mut uses);
+        kernel_textures(&self.level_slots, bindings, &mut uses);
+        uses.extend(args.map(|slot| Use {
+            key: Key::Buffer(slot),
+            scope: Scope::Indirect,
+            write: false,
+        }));
+        let waits = self.order.step(&uses);
         unsafe {
-            self.global_barrier(
-                vk::PipelineStageFlags::ALL_COMMANDS,
-                vk::AccessFlags::MEMORY_WRITE,
-                vk::PipelineStageFlags::COMPUTE_SHADER,
-                vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
-            );
             let device = &self.inner.device;
+            waits.record(device, self.inner.sync2.as_ref(), self.cmd);
             device.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::COMPUTE, raw);
             device.cmd_bind_descriptor_sets(
                 self.cmd,
@@ -397,52 +410,14 @@ impl VulkanCommandList {
         Some(layout)
     }
 
-    /// Later draws, dispatches, indirect reads and copies see the dispatch's writes.
-    fn after_compute(&mut self) {
-        unsafe {
-            self.global_barrier(
-                vk::PipelineStageFlags::COMPUTE_SHADER,
-                vk::AccessFlags::SHADER_WRITE,
-                vk::PipelineStageFlags::DRAW_INDIRECT
-                    | vk::PipelineStageFlags::VERTEX_INPUT
-                    | vk::PipelineStageFlags::VERTEX_SHADER
-                    | vk::PipelineStageFlags::FRAGMENT_SHADER
-                    | vk::PipelineStageFlags::COMPUTE_SHADER
-                    | vk::PipelineStageFlags::TRANSFER,
-                vk::AccessFlags::INDIRECT_COMMAND_READ
-                    | vk::AccessFlags::INDEX_READ
-                    | vk::AccessFlags::VERTEX_ATTRIBUTE_READ
-                    | vk::AccessFlags::SHADER_READ
-                    | vk::AccessFlags::SHADER_WRITE
-                    | vk::AccessFlags::TRANSFER_READ,
-            );
+    /// Hands the writes of this list on to later work. Call before the command buffer ends.
+    pub(crate) fn close(&mut self) {
+        if self.in_pass {
+            return;
         }
-    }
-
-    /// # Safety
-    /// The list is recording and outside a render pass.
-    unsafe fn global_barrier(
-        &self,
-        src_stage: vk::PipelineStageFlags,
-        src_access: vk::AccessFlags,
-        dst_stage: vk::PipelineStageFlags,
-        dst_access: vk::AccessFlags,
-    ) {
-        let barrier = vk::MemoryBarrier {
-            src_access_mask: src_access,
-            dst_access_mask: dst_access,
-            ..Default::default()
-        };
-        unsafe {
-            self.inner.device.cmd_pipeline_barrier(
-                self.cmd,
-                src_stage,
-                dst_stage,
-                vk::DependencyFlags::empty(),
-                &[barrier],
-                &[],
-                &[],
-            );
+        if let Some(barrier) = self.order.close(self.inner.graphics) {
+            let sync2 = self.inner.sync2.as_ref();
+            unsafe { order::record(&self.inner.device, sync2, self.cmd, &[barrier]) };
         }
     }
 
@@ -484,6 +459,7 @@ impl VulkanCommandList {
         query_pools: Arc<Mutex<SlotMap<marker::QueryPool, VulkanQueryPool>>>,
         bindless_set: vk::DescriptorSet,
         lifetime: Arc<Mutex<VulkanLifetimeState>>,
+        level_slots: Arc<Mutex<LevelSlots>>,
     ) -> Self {
         Self {
             inner,
@@ -510,6 +486,9 @@ impl VulkanCommandList {
             checked_textures: HashSet::new(),
             used: HashSet::new(),
             lifetime,
+            order: Order::new(true),
+            pass_writes: false,
+            level_slots,
             refs: HashSet::new(),
         }
     }
@@ -1310,12 +1289,20 @@ impl RenderCommands for VulkanCommandList {
             p_depth_attachment: depth_info.as_ref().map_or(ptr::null(), |(info, _)| info),
             ..Default::default()
         };
+        // what the pass uses is not known yet, so it waits for all work before it
+        let waits = self.order.wait(&[Use {
+            key: Key::Any,
+            scope: Scope::Draw,
+            write: true,
+        }]);
         unsafe {
+            waits.record(&self.inner.device, self.inner.sync2.as_ref(), self.cmd);
             self.inner
                 .dynamic_rendering
                 .cmd_begin_rendering(self.cmd, &rendering_info);
         }
         self.in_pass = true;
+        self.pass_writes = false;
         self.set_viewport_scissor(ViewportScissor {
             viewport: Viewport::new(extent.width as f32, extent.height as f32),
             scissor: None,
@@ -1334,7 +1321,9 @@ impl RenderCommands for VulkanCommandList {
                 layout,
                 pipeline: raw,
                 push_bytes,
+                writes,
             }) => {
+                self.pass_writes |= *writes;
                 hold(
                     &self.lifetime,
                     &mut self.refs,
@@ -1694,13 +1683,12 @@ impl RenderCommands for VulkanCommandList {
         if grid.contains(&0) {
             return;
         }
-        if self.compute_setup(pipeline, &bindings).is_some() {
+        if self.compute_setup(pipeline, &bindings, None).is_some() {
             unsafe {
                 self.inner
                     .device
                     .cmd_dispatch(self.cmd, grid[0], grid[1], grid[2]);
             }
-            self.after_compute();
         }
     }
 
@@ -1748,14 +1736,14 @@ impl RenderCommands for VulkanCommandList {
                 return;
             }
         };
-        if self.compute_setup(pipeline, &bindings).is_some() {
+        let slot = Some(args.index());
+        if self.compute_setup(pipeline, &bindings, slot).is_some() {
             self.used.insert(args.index());
             unsafe {
                 self.inner
                     .device
                     .cmd_dispatch_indirect(self.cmd, raw, offset);
             }
-            self.after_compute();
         }
     }
 
@@ -1774,6 +1762,12 @@ impl RenderCommands for VulkanCommandList {
         unsafe {
             self.inner.dynamic_rendering.cmd_end_rendering(self.cmd);
         }
+        // a texture table slot is not named by a bind, so a pass may read anything
+        self.order.note(&[Use {
+            key: Key::Any,
+            scope: Scope::Draw,
+            write: self.pass_writes,
+        }]);
         let pending = mem::replace(&mut self.pending_shader_read, [None; MAX_COLOR_ATTACHMENTS]);
         if let Some(i) = self
             .pending_depth_read

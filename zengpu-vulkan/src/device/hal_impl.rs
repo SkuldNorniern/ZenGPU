@@ -813,16 +813,17 @@ impl GpuDevice for VulkanDevice {
                 .map_err(|e| GpuError::ShaderCompile(format!("vkCreateShaderModule: {e}")))?
         };
         let push_bytes = super::graphics::push_block_bytes(words);
-        Ok(self
-            .shaders
-            .lock()
-            .unwrap()
-            .insert((module, coop, push_bytes)))
+        Ok(self.shaders.lock().unwrap().insert(VulkanShader {
+            module,
+            coop,
+            push_bytes,
+            buffers: desc.buffers.map(Arc::from),
+        }))
     }
 
     fn destroy_shader(&self, shader: ShaderHandle) {
         let mut shaders = self.shaders.lock().unwrap();
-        if let Some((m, _, _)) = shaders.remove(shader) {
+        if let Some(VulkanShader { module: m, .. }) = shaders.remove(shader) {
             unsafe {
                 self.inner.device.destroy_shader_module(m, None);
             }
@@ -838,11 +839,12 @@ impl GpuDevice for VulkanDevice {
         desc: ComputePipelineDesc<'_>,
         hints: zengpu_hal::ComputePipelineHints,
     ) -> Result<PipelineHandle> {
-        let (shader_module, coop, _) = {
+        let (shader_module, coop, buffers) = {
             let shaders = self.shaders.lock().unwrap();
-            *shaders
+            let shader = shaders
                 .get(desc.shader)
-                .ok_or_else(|| GpuError::PipelineCreation("stale shader handle".to_string()))?
+                .ok_or_else(|| GpuError::PipelineCreation("stale shader handle".to_string()))?;
+            (shader.module, shader.coop, shader.buffers.clone())
         };
 
         let entry = CString::new(desc.entry)
@@ -932,6 +934,7 @@ impl GpuDevice for VulkanDevice {
                 .insert(VulkanPipeline::Compute {
                     layout,
                     pipeline: pipelines[0],
+                    buffers,
                 })),
             Err((_, e)) => {
                 unsafe {

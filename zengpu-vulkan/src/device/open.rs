@@ -77,6 +77,12 @@ impl VulkanDevice {
         if bf16_extension {
             supported_pipe_exec.p_next = &mut supported_bf16 as *mut _ as *mut c_void;
         }
+        let mut supported_sync2 = vk::PhysicalDeviceSynchronization2Features::default();
+        let sync2_extension = supports_extension(khr::synchronization2::NAME);
+        if sync2_extension {
+            supported_sync2.p_next = supported_v12.p_next;
+            supported_v12.p_next = &mut supported_sync2 as *mut _ as *mut c_void;
+        }
         let mut supported_features2 = vk::PhysicalDeviceFeatures2 {
             p_next: &mut supported_v12 as *mut _ as *mut c_void,
             ..Default::default()
@@ -155,6 +161,11 @@ impl VulkanDevice {
         if let Some(video) = video {
             available_features |= Features::VIDEO_DECODE;
             extensions.extend(video.extensions().map(CStr::as_ptr));
+        }
+        let sync2_supported = sync2_extension && supported_sync2.synchronization2 == vk::TRUE;
+        // video turns the extension on by itself
+        if sync2_supported && video.is_none() {
+            extensions.push(khr::synchronization2::NAME.as_ptr());
         }
         let missing_required = req.required.difference(available_features);
         if !missing_required.is_empty() {
@@ -423,6 +434,13 @@ impl VulkanDevice {
             features2.p_next = &mut bf16_feat as *mut _ as *mut c_void;
         }
 
+        let mut sync2_feat =
+            vk::PhysicalDeviceSynchronization2Features::default().synchronization2(true);
+        if sync2_supported {
+            sync2_feat.p_next = features2.p_next;
+            features2.p_next = &mut sync2_feat as *mut _ as *mut c_void;
+        }
+
         let mut vp9_feat = video::Vp9Features::default();
         if video.is_some_and(video::Support::vp9) {
             vp9_feat.p_next = features2.p_next;
@@ -500,6 +518,8 @@ impl VulkanDevice {
             .transpose()?;
         let video_lane = video.map(|video| video::VideoLane::new(&shared, &device, video));
         let dynamic_rendering = khr::dynamic_rendering::Device::new(&shared.instance, &device);
+        let sync2 =
+            sync2_supported.then(|| khr::synchronization2::Device::new(&shared.instance, &device));
         let draw_indirect_count = indirect_count
             .then(|| khr::draw_indirect_count::Device::new(&shared.instance, &device));
         let memory_properties = unsafe {
@@ -561,6 +581,7 @@ impl VulkanDevice {
             coop_bf16,
             pipeline_executable_info: pipe_exec_supported,
             dynamic_rendering,
+            sync2,
             draw_indirect_count,
             debug_utils,
             marks,

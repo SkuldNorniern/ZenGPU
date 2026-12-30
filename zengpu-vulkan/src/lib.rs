@@ -14,6 +14,7 @@ pub mod instance;
 #[cfg(target_os = "macos")]
 mod metal_layer;
 pub mod offscreen;
+mod order;
 pub(crate) mod surface;
 pub mod swapchain;
 

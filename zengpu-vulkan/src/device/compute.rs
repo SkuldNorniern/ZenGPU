@@ -5,6 +5,7 @@ use std::hint::spin_loop;
 use std::time::Instant;
 
 use super::*;
+use crate::order;
 
 /// One submission behind a point.
 #[derive(Clone, Copy)]
@@ -378,6 +379,9 @@ impl VulkanDevice {
         let _samplers = self.samplers.lock().unwrap();
         let query_pools = self.query_pools.lock().unwrap();
         let mut resolved = Vec::with_capacity(ops.len());
+        // a batch hands its own work on, but what a list draws from is only waited for here
+        let mut order = Order::new(graphics);
+        let mut uses = Vec::new();
 
         for op in ops {
             match op {
@@ -423,13 +427,20 @@ impl VulkanDevice {
                             ),
                         )));
                     }
-                    resolved.push(ResolvedOp::Copy {
+                    let step = [(copy.src, false), (copy.dst, true)].map(|(buffer, write)| Use {
+                        key: Key::Buffer(buffer.index()),
+                        scope: Scope::Transfer,
+                        write,
+                    });
+                    let waits = order.step(if copy.len == 0 { &[] } else { &step });
+                    let copy = ResolvedOp::Copy {
                         src: src.buffer,
                         src_offset: copy.src_offset,
                         dst: dst.buffer,
                         dst_offset: copy.dst_offset,
                         len: copy.len,
-                    });
+                    };
+                    resolved.push((waits, copy));
                 }
                 Op::Timestamp { pool, index } => {
                     let query_pool = query_pools
@@ -441,10 +452,22 @@ impl VulkanDevice {
                             query_pool.count
                         )));
                     }
-                    resolved.push(ResolvedOp::Timestamp {
+                    // between all before it and all after it
+                    let step = [
+                        (Scope::Compute, true),
+                        (Scope::Transfer, true),
+                        (Scope::Indirect, false),
+                    ];
+                    let waits = order.step(&step.map(|(scope, write)| Use {
+                        key: Key::Any,
+                        scope,
+                        write,
+                    }));
+                    let timestamp = ResolvedOp::Timestamp {
                         pool: query_pool.pool,
                         index: *index,
-                    });
+                    };
+                    resolved.push((waits, timestamp));
                 }
                 Op::Dispatch(_) | Op::DispatchIndirect(_) => {
                     let (pipeline_handle, bindings, grid, indirect) = match op {
@@ -480,6 +503,10 @@ impl VulkanDevice {
                             )
                         }
                         _ => unreachable!(),
+                    };
+                    let args = match op {
+                        Op::DispatchIndirect(op) => Some(op.args),
+                        _ => None,
                     };
                     let op = DispatchOp {
                         pipeline: pipeline_handle,
@@ -517,11 +544,15 @@ impl VulkanDevice {
                         }
                     }
                     self.check_texel_bindings(&op.bindings, &textures, &bound_textures)?;
-                    let (pipeline, layout) = match pipelines
+                    let (pipeline, layout, access) = match pipelines
                         .get(op.pipeline)
                         .ok_or_else(|| GpuError::Dispatch("stale pipeline handle".to_string()))?
                     {
-                        VulkanPipeline::Compute { layout, pipeline } => (*pipeline, *layout),
+                        VulkanPipeline::Compute {
+                            layout,
+                            pipeline,
+                            buffers,
+                        } => (*pipeline, *layout, buffers),
                         VulkanPipeline::Graphics { .. } => {
                             return Err(GpuError::Dispatch(
                                 "dispatch called with a graphics pipeline handle".into(),
@@ -529,27 +560,37 @@ impl VulkanDevice {
                         }
                     };
                     let (pc, pc_len) = dispatch::push_constants(&op.bindings)?;
-                    resolved.push(ResolvedOp::Dispatch {
+                    uses.clear();
+                    kernel_buffers(access, op.bindings.buffers, &mut uses);
+                    kernel_textures(&self.bindless.level_slots, &op.bindings, &mut uses);
+                    if let Some(args) = args {
+                        uses.push(Use {
+                            key: Key::Buffer(args.index()),
+                            scope: Scope::Indirect,
+                            write: false,
+                        });
+                    }
+                    let dispatch = ResolvedOp::Dispatch {
                         pipeline,
                         layout,
                         pc,
                         pc_len,
                         grid: op.grid,
                         indirect,
-                    });
+                    };
+                    resolved.push((order.step(&uses), dispatch));
                 }
                 _ => return Err(GpuError::Unsupported("vulkan: unknown op".into())),
             }
         }
 
         let bindless_set = self.bindless.set;
+        let sync2 = self.inner.sync2.as_ref();
         let cmd = self.record(self.cmd_pool(lane), |dev, cmd| {
             let mut bound = vk::Pipeline::null();
             unsafe {
-                for (index, op) in resolved.iter().enumerate() {
-                    if index != 0 {
-                        between(dev, cmd, &resolved[index - 1], op);
-                    }
+                for (waits, op) in &resolved {
+                    waits.record(dev, sync2, cmd);
                     match op {
                         ResolvedOp::Copy {
                             src,
@@ -619,7 +660,9 @@ impl VulkanDevice {
                         }
                     }
                 }
-                dispatch::hand_off(dev, cmd, graphics);
+                if let Some(barrier) = order.close(graphics) {
+                    order::record(dev, sync2, cmd, &[barrier]);
+                }
             }
             Ok(())
         })?;
@@ -628,40 +671,6 @@ impl VulkanDevice {
         self.lifetime.lock().unwrap().mark_used(&uses, serial);
         Ok(point)
     }
-}
-
-/// Orders `next` after `last`. Only what the two can touch: dispatch to dispatch stays inside
-/// the compute stage.
-///
-/// # Safety
-/// `cmd` must be recording on `dev`.
-unsafe fn between(dev: &Device, cmd: vk::CommandBuffer, last: &ResolvedOp, next: &ResolvedOp) {
-    let plain = |op: &ResolvedOp| matches!(op, ResolvedOp::Dispatch { indirect: None, .. });
-    let (compute, transfer) = (
-        vk::PipelineStageFlags::COMPUTE_SHADER,
-        vk::PipelineStageFlags::TRANSFER,
-    );
-    let shader = vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE;
-    let (from, to, written, seen) = if plain(last) && plain(next) {
-        (compute, compute, vk::AccessFlags::SHADER_WRITE, shader)
-    } else {
-        (
-            compute | transfer,
-            compute | transfer | vk::PipelineStageFlags::DRAW_INDIRECT,
-            vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE,
-            shader
-                | vk::AccessFlags::TRANSFER_READ
-                | vk::AccessFlags::TRANSFER_WRITE
-                | vk::AccessFlags::INDIRECT_COMMAND_READ,
-        )
-    };
-    let barrier = vk::MemoryBarrier {
-        src_access_mask: written,
-        dst_access_mask: seen,
-        ..Default::default()
-    };
-    let none = vk::DependencyFlags::empty();
-    unsafe { dev.cmd_pipeline_barrier(cmd, from, to, none, &[barrier], &[], &[]) };
 }
 
 /// Buffers `ops` read or write, by bindless index: dispatch bindings and both ends of

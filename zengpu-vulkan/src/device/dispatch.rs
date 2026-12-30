@@ -54,6 +54,7 @@ impl VulkanDevice {
         let recorded = list.take_error();
         let uses = list.used_buffers();
         self.reap_in_flight()?;
+        list.close();
         let cmd = list.take_cmd();
         let pool = Arc::clone(&list.pool);
         let ended = unsafe { self.inner.device.end_command_buffer(cmd) }
@@ -193,6 +194,7 @@ impl VulkanDevice {
         self.flush_queued_writes()?;
         let recorded = list.take_error();
         let uses = list.used_buffers();
+        list.close();
         let cmd = list.take_cmd();
         let pool = Arc::clone(&list.pool);
         let ended = unsafe { self.inner.device.end_command_buffer(cmd) }
@@ -659,6 +661,7 @@ impl VulkanDevice {
             Arc::clone(&self.query_pools),
             self.bindless.set,
             Arc::clone(&self.lifetime),
+            Arc::clone(&self.bindless.level_slots),
         ))
     }
 }
@@ -734,35 +737,6 @@ pub(crate) fn push_constants(
         pc_len += 4;
     }
     Ok((pc, pc_len))
-}
-
-/// Makes compute and copy writes visible to the next reader: a later dispatch, a sampling render
-/// pass, a copy, or the host.
-///
-/// # Safety
-/// `cmd` must be recording on `dev`.
-pub(super) unsafe fn hand_off(dev: &Device, cmd: vk::CommandBuffer, graphics: bool) {
-    // Later users are buffers or images, so the stage set covers both. Access stays broad.
-    let (buffer_stages, _) = barrier::buffer_users(graphics);
-    let (image_stages, _) = barrier::image_users(graphics);
-    let memory = vk::MemoryBarrier {
-        src_access_mask: vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE,
-        dst_access_mask: vk::AccessFlags::MEMORY_READ
-            | vk::AccessFlags::MEMORY_WRITE
-            | vk::AccessFlags::HOST_READ,
-        ..Default::default()
-    };
-    unsafe {
-        barrier::submit(
-            dev,
-            cmd,
-            vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
-            buffer_stages | image_stages | vk::PipelineStageFlags::HOST,
-            &[memory],
-            &[],
-            &[],
-        );
-    }
 }
 
 pub(crate) struct RawSubmit {

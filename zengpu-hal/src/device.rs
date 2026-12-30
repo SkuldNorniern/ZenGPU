@@ -622,7 +622,8 @@ pub trait GpuDevice: Send + Sync {
     }
 
     /// Starts `ops` on `queue` as one unit, after every point in `waits`, and returns the point
-    /// where they are done. Each op sees the writes of the ops before it. Never waits on the host.
+    /// where they are done. Each op sees the writes of the ops before it, and ops that share
+    /// nothing written may run side by side, see [`Bindings::buffers`]. Never waits on the host.
     ///
     /// Work on one queue runs in order. Work on two queues that touches the same resource needs
     /// the first one's point in the second one's `waits`. A point of another device works where

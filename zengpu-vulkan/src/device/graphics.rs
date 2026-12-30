@@ -12,20 +12,21 @@ impl VulkanDevice {
             ));
         }
         log::debug!("[zengpu-vulkan] create_graphics_pipeline: resolve shaders");
-        let ((vert_module, vert_push), (frag_module, frag_push)) = {
+        let ((vert_module, vert_push, vert_writes), (frag_module, frag_push, frag_writes)) = {
+            let used = |s: &VulkanShader| {
+                let writes = s
+                    .buffers
+                    .as_ref()
+                    .is_none_or(|b| b.contains(&BufferAccess::ReadWrite));
+                (s.module, s.push_bytes, writes)
+            };
             let shaders = self.shaders.lock().unwrap();
-            let vert = shaders
-                .get(desc.vertex_shader)
-                .map(|s| (s.0, s.2))
-                .ok_or_else(|| {
-                    GpuError::PipelineCreation("stale vertex shader handle".to_string())
-                })?;
-            let frag = shaders
-                .get(desc.fragment_shader)
-                .map(|s| (s.0, s.2))
-                .ok_or_else(|| {
-                    GpuError::PipelineCreation("stale fragment shader handle".to_string())
-                })?;
+            let vert = shaders.get(desc.vertex_shader).map(used).ok_or_else(|| {
+                GpuError::PipelineCreation("stale vertex shader handle".to_string())
+            })?;
+            let frag = shaders.get(desc.fragment_shader).map(used).ok_or_else(|| {
+                GpuError::PipelineCreation("stale fragment shader handle".to_string())
+            })?;
             (vert, frag)
         };
         log::debug!("[zengpu-vulkan] create_graphics_pipeline: build stages");
@@ -247,6 +248,7 @@ impl VulkanDevice {
                     layout,
                     pipeline: pipelines[0],
                     push_bytes,
+                    writes: vert_writes || frag_writes,
                 })),
             Err((_, e)) => {
                 unsafe {

@@ -137,10 +137,10 @@ mod zsl_parity_tests {
     use std::{ops::Range, time::Duration};
     use zengpu_hal::{
         Bindings, BufferDesc, BufferUsage, ColorAttachment, ColorTargetState, CullMode, DepthState,
-        DeviceRequest, Format, FrontFace, GpuDevice, GraphicsDevice, GraphicsPipelineDesc, LoadOp,
-        MemoryUsage, PipelineHandle, PrimitiveTopology, RasterState, RenderCommands,
-        RenderPassDesc, SamplerDesc, Scalar, TexDim, TextureDesc, TextureHandle, TextureRegion,
-        TextureUsage, TextureWrite, Viewport, ViewportScissor,
+        DeviceRequest, DispatchOp, Format, FrontFace, GpuDevice, GraphicsDevice,
+        GraphicsPipelineDesc, LoadOp, MemoryUsage, Op, PipelineHandle, PrimitiveTopology, Queue,
+        RasterState, RenderCommands, RenderPassDesc, SamplerDesc, Scalar, TexDim, TextureDesc,
+        TextureHandle, TextureRegion, TextureUsage, TextureWrite, Viewport, ViewportScissor,
     };
     use zengpu_shader::{ZslShader, zsl_shader};
 
@@ -241,6 +241,90 @@ mod zsl_parity_tests {
         dev.copy_offscreen_to_buffer(target, buf).expect("copy");
         let raw = dev.read_buffer(buf, 0, len).expect("read");
         raw.as_chunks::<4>().0.to_vec()
+    }
+
+    #[test]
+    fn a_batch_writes_what_a_list_drew_from_only_after_the_draws() {
+        let _guard = crate::test_gpu_lock();
+        const QUAD_VS: ZslShader = zsl_shader!(
+            vertex vs(vi: vertex_index) -> f32x4 {
+                let corner = f32x2(f32((26 >> vi) & 1), f32((52 >> vi) & 1))
+                f32x4(corner * 2.0 - 1.0, 0.0, 1.0)
+            }
+        );
+        const SLOW_FS: ZslShader = zsl_shader!(
+            fragment fs(shade: device buffer<f32>) -> f32x4 {
+                let low = 1.0
+                for i in 0..4000 { low = min(low, shade[i & 63]) }
+                f32x4(low, 0.0, 0.0, 1.0)
+            }
+        );
+        const FILL: ZslShader = zsl_shader!(
+            push P { value: f32 }
+            @workgroup_size(64)
+            kernel fill(out: device mut buffer<f32>, p: P, id: global_id) { out[id.x] = p.value }
+        );
+        let Some(dev) = open() else { return };
+        const SIZE: u32 = 256;
+        let target = OffscreenTarget::new(&dev, Format::Rgba8Unorm, SIZE, SIZE).expect("target");
+        let p = pipeline(&dev, &QUAD_VS, &SLOW_FS);
+        let fill = FILL.compute_pipeline(&dev).expect("kernel");
+        let shade = dev
+            .create_buffer(BufferDesc {
+                size: 256,
+                usage: BufferUsage::STORAGE,
+                memory: MemoryUsage::GpuOnly,
+            })
+            .expect("buffer");
+        let slots = [shade.index()];
+        let set = |value: f32| {
+            let op = Op::Dispatch(DispatchOp {
+                pipeline: fill,
+                bindings: Bindings {
+                    buffers: &slots,
+                    scalars: &[Scalar::F32(value)],
+                    ..Default::default()
+                },
+                grid: [1, 1, 1],
+            });
+            dev.submit(Queue::Main, &[op], &[]).expect("fill")
+        };
+        set(1.0);
+        let mut cmd = dev.create_command_list().expect("list");
+        cmd.begin_render_pass(&RenderPassDesc {
+            color: &[ColorAttachment {
+                target: target.target_handle(),
+                load: LoadOp::clear_rgb(0.0, 0.0, 0.0),
+                store: true,
+                sample_after: false,
+            }],
+            depth: None,
+        });
+        cmd.set_pipeline(p);
+        cmd.bind(Bindings {
+            buffers: &slots,
+            ..Default::default()
+        });
+        cmd.draw(0..6, 0..1);
+        cmd.end_render_pass();
+        dev.submit_list(cmd).expect("submit");
+        let done = set(0.0);
+        dev.wait(done, Duration::from_secs(10)).expect("wait");
+        let len = u64::from(SIZE * SIZE * 4);
+        let buf = dev
+            .create_buffer(BufferDesc {
+                size: len,
+                usage: BufferUsage::READBACK | BufferUsage::TRANSFER_DST,
+                memory: MemoryUsage::Readback,
+            })
+            .expect("readback buffer");
+        dev.copy_offscreen_to_buffer(&target, buf).expect("copy");
+        let raw = dev.read_buffer(buf, 0, len).expect("read");
+        assert!(raw.as_chunks::<4>().0.iter().all(|p| p[0] == 255));
+        dev.destroy_buffer(buf);
+        dev.destroy_buffer(shade);
+        dev.destroy_pipeline(p);
+        dev.destroy_pipeline(fill);
     }
 
     #[test]

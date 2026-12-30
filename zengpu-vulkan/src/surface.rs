@@ -249,6 +249,7 @@ impl Surface for VulkanSurface {
         };
 
         let uses = list.used_buffers();
+        list.close();
         list.transition_to_present(frame.target);
         let cmd = list.raw();
         unsafe {

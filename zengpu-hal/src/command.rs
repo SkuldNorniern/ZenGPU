@@ -39,6 +39,9 @@ impl From<f32> for Scalar {
 pub struct Bindings<'a> {
     /// Bindless buffer indices, in `buffer` param declaration order. A graphics draw reads them
     /// positionally: entry `i` is the `i`th buffer param of each stage.
+    ///
+    /// A kernel's have to be all it touches. Kernels that share nothing one of them writes may
+    /// run side by side, so one that finds a buffer another way, as by a slot in a scalar, races.
     pub buffers: &'a [u32],
     /// Sampled-texture table indices, in `texture` param declaration order.
     pub textures: &'a [u32],

@@ -17,12 +17,13 @@ use std::{
 
 use ash::{Device, amd, ext, khr, nv, vk};
 use zengpu_hal::{
-    Bindings, BufferDesc, BufferHandle, BufferUsage, CompareFn, ComputePipelineDesc, DeviceLimits,
-    DeviceRequest, DispatchOp, Features, FilterMode, Format, GpuDevice, GpuError, GraphicsDevice,
-    GraphicsPipelineDesc, HalCapabilities, Handle, MemoryBudget, MemoryUsage, Op, Pending,
-    PipelineHandle, Point, PolygonMode, QueryPoolHandle, Queue, Result, SamplerDesc, SamplerHandle,
-    Scalar, ShaderDesc, ShaderHandle, ShaderSource, SlotMap, SurfaceConfig, TargetHandle, TexDim,
-    TextureDesc, TextureHandle, TextureUsage, Timeline, UsageError, WindowHandles, marker,
+    Bindings, BufferAccess, BufferDesc, BufferHandle, BufferUsage, CompareFn, ComputePipelineDesc,
+    DeviceLimits, DeviceRequest, DispatchOp, Features, FilterMode, Format, GpuDevice, GpuError,
+    GraphicsDevice, GraphicsPipelineDesc, HalCapabilities, Handle, MemoryBudget, MemoryUsage, Op,
+    Pending, PipelineHandle, Point, PolygonMode, QueryPoolHandle, Queue, Result, SamplerDesc,
+    SamplerHandle, Scalar, ShaderDesc, ShaderHandle, ShaderSource, SlotMap, SurfaceConfig,
+    TargetHandle, TexDim, TextureDesc, TextureHandle, TextureUsage, Timeline, UsageError,
+    WindowHandles, marker,
 };
 
 mod buffer_transfer;
@@ -50,6 +51,7 @@ mod transfer;
 mod video;
 
 use bindless::*;
+pub(crate) use bindless::{LevelSlots, kernel_textures};
 #[cfg(test)]
 use open::SHARED_QUEUES_ONLY;
 pub(crate) use open::{physical_device_limits, queue_family};
@@ -63,6 +65,7 @@ use crate::command_list::{COLOR_SUBRESOURCE, CmdListPool, VulkanCommandList};
 use crate::depth_target::{DEPTH_FORMAT, DepthTarget};
 use crate::instance::{VulkanShared, lifecycle};
 use crate::offscreen::OffscreenTarget;
+use crate::order::{Key, Order, Scope, Use};
 use crate::surface::VulkanSurface;
 use crate::swapchain::{DeviceContext, map_vk_err};
 
@@ -75,19 +78,46 @@ pub(crate) enum VulkanPipeline {
     Compute {
         layout: vk::PipelineLayout,
         pipeline: vk::Pipeline,
+        buffers: Access,
     },
     Graphics {
         layout: vk::PipelineLayout,
         pipeline: vk::Pipeline,
         /// Size of the layout's push-constant range; binds never push past it.
         push_bytes: u32,
+        /// A stage may write a buffer or an image.
+        writes: bool,
     },
+}
+
+/// What a shader does with each buffer bound to it. `None` when it did not say.
+pub(crate) type Access = Option<Arc<[BufferAccess]>>;
+
+/// The buffer uses of a kernel bound to `slots`.
+pub(crate) fn kernel_buffers(access: &Access, slots: &[u32], uses: &mut Vec<Use>) {
+    let known = access.as_deref().unwrap_or_default();
+    uses.extend(slots.iter().enumerate().map(|(i, &slot)| Use {
+        key: Key::Buffer(slot),
+        scope: Scope::Compute,
+        write: known.get(i) != Some(&BufferAccess::Read),
+    }));
+}
+
+pub(crate) struct VulkanShader {
+    pub module: vk::ShaderModule,
+    /// Uses cooperative matrices.
+    pub coop: bool,
+    /// Size of its push block.
+    pub push_bytes: u32,
+    pub buffers: Access,
 }
 
 impl VulkanPipeline {
     pub(crate) fn handles(&self) -> (vk::Pipeline, vk::PipelineLayout) {
         match *self {
-            VulkanPipeline::Compute { layout, pipeline }
+            VulkanPipeline::Compute {
+                layout, pipeline, ..
+            }
             | VulkanPipeline::Graphics {
                 layout, pipeline, ..
             } => (pipeline, layout),
@@ -171,6 +201,8 @@ pub(crate) struct VulkanDeviceInner {
     /// `VK_KHR_dynamic_rendering` loader: `cmd_begin_rendering`/`cmd_end_rendering`, no
     /// `vk::RenderPass` or `vk::Framebuffer`.
     pub dynamic_rendering: khr::dynamic_rendering::Device,
+    /// `VK_KHR_synchronization2` commands, if the driver has it.
+    pub sync2: Option<khr::synchronization2::Device>,
     /// `VK_EXT_debug_utils` commands, if the instance enabled it.
     pub debug_utils: Option<ext::debug_utils::Device>,
     pub(crate) marks: loss::Marks,
@@ -400,7 +432,7 @@ pub struct VulkanDevice {
     samplers: Mutex<SlotMap<marker::Sampler, vk::Sampler>>,
     /// What `set_sampler` takes by itself: nearest, linear.
     default_samplers: [OnceLock<SamplerHandle>; 2],
-    shaders: Mutex<SlotMap<marker::Shader, (vk::ShaderModule, bool, u32)>>,
+    shaders: Mutex<SlotMap<marker::Shader, VulkanShader>>,
     pub(crate) pipelines: Arc<Mutex<SlotMap<marker::Pipeline, VulkanPipeline>>>,
     /// Render targets (swapchain images, offscreen textures) that commands attach to.
     pub(crate) render_targets: Arc<Mutex<SlotMap<marker::RenderTarget, VulkanRenderTarget>>>,
@@ -475,7 +507,7 @@ impl VulkanDevice {
             &self.textures,
             &self.samplers,
             &self.pipelines,
-            (&self.bindless.level_slots, &self.stand_in),
+            (&*self.bindless.level_slots, &self.stand_in),
             ready,
         );
     }
@@ -592,7 +624,7 @@ impl Drop for VulkanDevice {
             &self.textures,
             &self.samplers,
             &self.pipelines,
-            (&self.bindless.level_slots, &self.stand_in),
+            (&*self.bindless.level_slots, &self.stand_in),
             deferred,
         );
         let _ = self.recover_raw_waits();
@@ -660,7 +692,7 @@ impl Drop for VulkanDevice {
             unsafe { self.inner.device.destroy_sampler(s, None) };
         }
         let mut shaders = self.shaders.lock().unwrap();
-        for (m, _, _) in shaders.drain() {
+        for VulkanShader { module: m, .. } in shaders.drain() {
             unsafe {
                 self.inner.device.destroy_shader_module(m, None);
             }
@@ -6267,6 +6299,86 @@ mod tests {
             scalars: &[Scalar::U32(w), Scalar::U32(h)],
         };
         assert!(dev.dispatch(invert, not_storage, [1, 1, 1]).is_err());
+    }
+
+    #[test]
+    fn a_kernel_sees_all_the_side_by_side_ones_before_it() {
+        use zengpu_shader::{ZslShader, zsl_shader};
+
+        const COUNT_UP: ZslShader = zsl_shader!(
+            push P { steps: u32 }
+            @workgroup_size(64)
+            kernel count_up(src: device buffer<u32>, dst: device mut buffer<u32>, p: P, id: global_id) {
+                let x = src[id.x]
+                for i in 0..p.steps { x = x + (((x >> 7) ^ i) & 1) }
+                dst[id.x] = x
+            }
+        );
+        const SUM: ZslShader = zsl_shader!(
+            @workgroup_size(64)
+            kernel sum(a: device buffer<u32>, b: device buffer<u32>, c: device buffer<u32>, out: device mut buffer<u32>, id: global_id) {
+                out[id.x] = a[id.x] + b[id.x] + c[id.x]
+            }
+        );
+        let Some(dev) = try_device() else { return };
+        const N: u32 = 1 << 14;
+        let buffer = || {
+            dev.create_buffer(BufferDesc {
+                size: u64::from(N) * 4,
+                usage: BufferUsage::STORAGE | BufferUsage::READBACK,
+                memory: MemoryUsage::GpuOnly,
+            })
+            .unwrap()
+        };
+        let (src, parts, out) = (buffer(), [buffer(), buffer(), buffer()], buffer());
+        let start: Vec<u32> = (0..N).collect();
+        dev.write_buffer(src, 0, u32s_to_bytes(&start)).unwrap();
+        let (count_up, sum) = (
+            COUNT_UP.compute_pipeline(&*dev).unwrap(),
+            SUM.compute_pipeline(&*dev).unwrap(),
+        );
+        let slots = parts.map(|part| [src.index(), part.index()]);
+        let steps = [[Scalar::U32(3000)], [Scalar::U32(20)], [Scalar::U32(700)]];
+        let grid = [N / 64, 1, 1];
+        let mut ops: Vec<Op<'_>> = slots
+            .iter()
+            .zip(&steps)
+            .map(|(buffers, scalars)| {
+                let bindings = Bindings {
+                    buffers,
+                    scalars,
+                    ..Bindings::default()
+                };
+                Op::Dispatch(DispatchOp {
+                    pipeline: count_up,
+                    bindings,
+                    grid,
+                })
+            })
+            .collect();
+        let all = [parts[0], parts[1], parts[2], out].map(|b| b.index());
+        ops.push(Op::Dispatch(DispatchOp {
+            pipeline: sum,
+            bindings: Bindings {
+                buffers: &all,
+                ..Bindings::default()
+            },
+            grid,
+        }));
+        let done = dev.submit(Queue::Main, &ops, &[]).unwrap();
+        dev.wait(done, Duration::from_secs(10)).unwrap();
+        let got = dev.read_buffer(out, 0, u64::from(N) * 4).unwrap();
+        let count = |x: u32, steps| (0..steps).fold(x, |x: u32, i| x + (((x >> 7) ^ i) & 1));
+        let want: Vec<u32> = start
+            .iter()
+            .map(|&x| count(x, 3000) + count(x, 20) + count(x, 700))
+            .collect();
+        assert!(got == u32s_to_bytes(&want));
+        for buffer in parts.into_iter().chain([src, out]) {
+            dev.destroy_buffer(buffer);
+        }
+        dev.destroy_pipeline(count_up);
+        dev.destroy_pipeline(sum);
     }
 
     #[test]
