@@ -1,5 +1,8 @@
 //! Barrier builders. Sites give the stages they order and the resource when they know it.
 
+use std::ffi::{CStr, c_void};
+use std::ptr::null_mut;
+
 use ash::{Device, vk};
 
 /// Stages that may use a buffer after a write, with exact access. Graphics stages only when
@@ -128,6 +131,29 @@ pub(crate) enum At {
     Dropped,
     CopyFrom,
     CopyTo,
+}
+
+// `VK_KHR_unified_image_layouts`, newer than ash
+pub(crate) const UNIFIED_LAYOUTS_EXTENSION: &CStr = c"VK_KHR_unified_image_layouts";
+
+/// `VkPhysicalDeviceUnifiedImageLayoutsFeaturesKHR`
+#[repr(C)]
+pub(crate) struct UnifiedLayoutsFeatures {
+    pub s_type: vk::StructureType,
+    pub p_next: *mut c_void,
+    pub unified_image_layouts: vk::Bool32,
+    pub unified_image_layouts_video: vk::Bool32,
+}
+
+impl Default for UnifiedLayoutsFeatures {
+    fn default() -> Self {
+        Self {
+            s_type: vk::StructureType::from_raw(1_000_527_000),
+            p_next: null_mut(),
+            unified_image_layouts: vk::FALSE,
+            unified_image_layouts_video: vk::FALSE,
+        }
+    }
 }
 
 /// How the device wants images: the layout for each use, and who uses them.

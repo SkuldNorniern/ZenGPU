@@ -1,5 +1,8 @@
+#[cfg(test)]
+use std::env;
+
 use super::*;
-use crate::barrier::ImageRules;
+use crate::barrier::{ImageRules, UNIFIED_LAYOUTS_EXTENSION, UnifiedLayoutsFeatures};
 
 impl VulkanDevice {
     pub(crate) fn create(
@@ -84,6 +87,11 @@ impl VulkanDevice {
             supported_sync2.p_next = supported_v12.p_next;
             supported_v12.p_next = &mut supported_sync2 as *mut _ as *mut c_void;
         }
+        let mut supported_layouts = UnifiedLayoutsFeatures::default();
+        if supports_extension(UNIFIED_LAYOUTS_EXTENSION) {
+            supported_layouts.p_next = supported_v12.p_next;
+            supported_v12.p_next = &mut supported_layouts as *mut _ as *mut c_void;
+        }
         let mut supported_features2 = vk::PhysicalDeviceFeatures2 {
             p_next: &mut supported_v12 as *mut _ as *mut c_void,
             ..Default::default()
@@ -167,6 +175,12 @@ impl VulkanDevice {
         // video turns the extension on by itself
         if sync2_supported && video.is_none() {
             extensions.push(khr::synchronization2::NAME.as_ptr());
+        }
+        let unified_layouts = supported_layouts.unified_image_layouts == vk::TRUE;
+        #[cfg(test)]
+        let unified_layouts = unified_layouts && env::var_os("ZENGPU_CLASSIC_LAYOUTS").is_none();
+        if unified_layouts {
+            extensions.push(UNIFIED_LAYOUTS_EXTENSION.as_ptr());
         }
         let missing_required = req.required.difference(available_features);
         if !missing_required.is_empty() {
@@ -442,6 +456,15 @@ impl VulkanDevice {
             features2.p_next = &mut sync2_feat as *mut _ as *mut c_void;
         }
 
+        let mut layouts_feat = UnifiedLayoutsFeatures {
+            unified_image_layouts: vk::TRUE,
+            ..Default::default()
+        };
+        if unified_layouts {
+            layouts_feat.p_next = features2.p_next;
+            features2.p_next = &mut layouts_feat as *mut _ as *mut c_void;
+        }
+
         let mut vp9_feat = video::Vp9Features::default();
         if video.is_some_and(video::Support::vp9) {
             vp9_feat.p_next = features2.p_next;
@@ -566,7 +589,7 @@ impl VulkanDevice {
             features: available_features,
             limits: device_limits,
             graphics: needs_graphics,
-            image_rules: ImageRules::new(needs_graphics, false),
+            image_rules: ImageRules::new(needs_graphics, unified_layouts),
             dual_src_blend,
             fill_mode_non_solid,
             sampler_anisotropy,
