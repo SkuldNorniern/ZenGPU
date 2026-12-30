@@ -391,11 +391,12 @@ mod tests {
         let args = buffer(BufferUsage::STORAGE | BufferUsage::INDIRECT);
         let counter = buffer(BufferUsage::STORAGE | BufferUsage::TRANSFER_SRC);
         let readback = buffer(BufferUsage::TRANSFER_DST | BufferUsage::READBACK);
+        let (written, counted) = ([args.index()], [counter.index()]);
         let ops = [
             Op::Dispatch(DispatchOp {
                 pipeline: write,
                 bindings: Bindings {
-                    buffers: &[args.index()],
+                    buffers: &written,
                     ..Default::default()
                 },
                 grid: [1, 1, 1],
@@ -403,7 +404,7 @@ mod tests {
             Op::DispatchIndirect(IndirectDispatchOp {
                 pipeline: count,
                 bindings: Bindings {
-                    buffers: &[counter.index()],
+                    buffers: &counted,
                     ..Default::default()
                 },
                 args,
