@@ -51,7 +51,7 @@ impl VulkanLifetimeState {
 
     /// A list lets go of `keys`. Held resources nobody references anymore are freed by the next
     /// garbage collection, once everything submitted so far is done.
-    pub(crate) fn release(&mut self, keys: impl IntoIterator<Item = ListRef>, submitted: Stamp) {
+    pub(crate) fn release(&mut self, keys: impl IntoIterator<Item = ListRef>, queues: &Queues) {
         for key in keys {
             let Some(count) = self.open.get_mut(&key) else {
                 continue;
@@ -65,6 +65,12 @@ impl VulkanLifetimeState {
                 .into_iter()
                 .partition(|(held, _)| *held == key);
             self.held = keep;
+            for (_, resource) in &free {
+                if let DeferredVulkanResource::Texture(_, texture) = resource {
+                    queues.forget(texture.image);
+                }
+            }
+            let submitted = queues.submitted();
             self.deferred
                 .extend(free.into_iter().map(|(_, resource)| (submitted, resource)));
         }

@@ -93,6 +93,14 @@ pub(crate) struct Handoff {
     pub signal: (vk::Semaphore, u64),
 }
 
+/// New images nobody has moved to their resting layout yet. The next submit on either lane does.
+#[derive(Default)]
+struct Fresh {
+    parts: Vec<Part>,
+    /// The last submission that moved some.
+    prepared: Point,
+}
+
 /// Command buffers behind a point, back to their pool when it settles. Null for none.
 #[derive(Clone, Copy, Default)]
 struct Work {
@@ -153,6 +161,8 @@ pub(crate) struct Queues {
     main_pool: CmdListPool,
     /// Command buffers for the async queue's family.
     async_pool: Option<CmdListPool>,
+    /// Lock order: a lane, then this. Held until the work that prepares them has its point.
+    fresh: Mutex<Fresh>,
     pub(crate) lifetime: Mutex<VulkanLifetimeState>,
 }
 
@@ -164,6 +174,7 @@ impl Queues {
             points: Timeline::new(),
             main_pool: pool(inner.queue_family),
             async_pool: async_family.map(pool),
+            fresh: Mutex::default(),
             lifetime: Mutex::default(),
         }
     }
@@ -177,6 +188,18 @@ impl Queues {
             (Lane::Async, Some(pool)) => pool,
             _ => &self.main_pool,
         }
+    }
+
+    /// Puts a new image in its resting layout before any work submitted from now on.
+    pub(crate) fn prepare(&self, part: Part) {
+        self.fresh.lock().unwrap().parts.push(part);
+    }
+
+    /// Drops `image` from those to prepare. Call before looking at what is submitted, to destroy it
+    /// after that.
+    pub(crate) fn forget(&self, image: vk::Image) {
+        let mut fresh = self.fresh.lock().unwrap();
+        fresh.parts.retain(|part| part.image != image);
     }
 
     /// The end of all work submitted so far. A lane with nothing open counts as 0.
@@ -304,7 +327,7 @@ impl Queues {
         record: impl FnOnce(&Device, vk::CommandBuffer) -> Result<()>,
     ) -> Result<Point> {
         let cmd = self.record(Lane::Main, record)?;
-        self.submit(Lane::Main, &[cmd], &[], None)
+        self.submit(Lane::Main, cmd, &[], None)
     }
 
     /// [`Self::send`], then waits for it.
@@ -316,22 +339,18 @@ impl Queues {
         self.wait(point, Duration::MAX).map(drop)
     }
 
-    /// Submits `cmds`, one or two ended buffers of the lane's pool, in order after `waits`. They go
-    /// back to the pool once the work is done, or now if the submit fails.
+    /// Submits `cmd`, an ended buffer of the lane's pool, after `waits`. It goes back to the pool
+    /// once the work is done, or now if the submit fails.
     pub(crate) fn submit(
         &self,
         lane: Lane,
-        cmds: &[vk::CommandBuffer],
+        cmd: vk::CommandBuffer,
         waits: &[Point],
         handoff: Option<Handoff>,
     ) -> Result<Point> {
-        let mut work = Work::default();
-        work.cmds[..cmds.len()].copy_from_slice(cmds);
-        let submitted = self.enqueue(lane, cmds, work, waits, handoff);
+        let submitted = self.enqueue(lane, Some(cmd), true, waits, handoff);
         if submitted.is_err() {
-            for &cmd in cmds {
-                self.pool(lane).release(cmd);
-            }
+            self.pool(lane).release(cmd);
         }
         submitted
     }
@@ -342,14 +361,54 @@ impl Queues {
         cmd: vk::CommandBuffer,
         handoff: Option<Handoff>,
     ) -> Result<Point> {
-        self.enqueue(Lane::Main, &[cmd], Work::default(), &[], handoff)
+        self.enqueue(Lane::Main, Some(cmd), false, &[], handoff)
     }
 
+    /// The point that prepared the last new images, which work on the async lane has to wait for:
+    /// the main queue prepares them, as its family can handle every format.
+    fn prepared(&self) -> Result<Point> {
+        let last = {
+            let fresh = self.fresh.lock().unwrap();
+            fresh.parts.is_empty().then_some(fresh.prepared)
+        };
+        last.map_or_else(|| self.enqueue(Lane::Main, None, false, &[], None), Ok)
+    }
+
+    /// Moves the new images in `fresh` to their resting layouts.
+    fn record_fresh(&self, fresh: &Fresh) -> Result<Option<vk::CommandBuffer>> {
+        if fresh.parts.is_empty() {
+            return Ok(None);
+        }
+        let all: Vec<_> = fresh
+            .parts
+            .iter()
+            .map(|part| {
+                barrier::image(
+                    part.image,
+                    part.range,
+                    (vk::ImageLayout::UNDEFINED, part.rest),
+                    vk::AccessFlags::empty(),
+                    vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
+                )
+            })
+            .collect();
+        self.record(Lane::Main, |dev, cmd| {
+            let (none, any) = (
+                vk::PipelineStageFlags::TOP_OF_PIPE,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+            );
+            unsafe { barrier::submit(dev, cmd, none, any, &[], &[], &all) };
+            Ok(())
+        })
+        .map(Some)
+    }
+
+    /// `pooled`: `cmd` goes back to the pool when its work settles.
     fn enqueue(
         &self,
         lane: Lane,
-        cmds: &[vk::CommandBuffer],
-        work: Work,
+        cmd: Option<vk::CommandBuffer>,
+        pooled: bool,
         waits: &[Point],
         handoff: Option<Handoff>,
     ) -> Result<Point> {
@@ -361,7 +420,11 @@ impl Queues {
             before_values.push(wait.1);
             stages.push(stage);
         }
-        for &point in waits {
+        let prepared = match lane {
+            Lane::Main => Point::DONE,
+            Lane::Async => self.prepared()?,
+        };
+        for &point in waits.iter().chain([&prepared]) {
             // one queue already runs in order
             if !self.is_settled(point)? && Lane::of(point) != lane {
                 before.push(self.inner.lane(Lane::of(point)).2);
@@ -372,6 +435,12 @@ impl Queues {
         let (queue, lock, timeline) = self.inner.lane(lane);
         // held until the point is out, so points follow queue order
         let _queue = lock.lock().unwrap();
+        let mut fresh = (lane == Lane::Main).then(|| self.fresh.lock().unwrap());
+        let before_it = match &fresh {
+            Some(fresh) => self.record_fresh(fresh)?,
+            None => None,
+        };
+        let cmds: Vec<_> = before_it.into_iter().chain(cmd).collect();
         let next = self.points.next(lane.queue());
         let (signals, values) = match handoff {
             Some(Handoff { signal, .. }) => ([timeline, signal.0], [next, signal.1]),
@@ -382,18 +451,31 @@ impl Queues {
             .wait_semaphore_values(&before_values)
             .signal_semaphore_values(&values[..count]);
         let info = vk::SubmitInfo::default()
-            .command_buffers(cmds)
+            .command_buffers(&cmds)
             .wait_semaphores(&before)
             .wait_dst_stage_mask(&stages)
             .signal_semaphores(&signals[..count])
             .push_next(&mut timelines);
-        unsafe {
+        let submitted = unsafe {
             self.inner
                 .device
                 .queue_submit(queue, &[info], vk::Fence::null())
+        };
+        if let Err(e) = submitted {
+            if let Some(cmd) = before_it {
+                self.main_pool.release(cmd);
+            }
+            return Err(self.inner.failed("vkQueueSubmit", e));
         }
-        .map_err(|e| self.inner.failed("vkQueueSubmit", e))?;
-        Ok(self.points.push(lane.queue(), work))
+        let cmds = [before_it, cmd.filter(|_| pooled)].map(Option::unwrap_or_default);
+        let point = self.points.push(lane.queue(), Work { cmds });
+        if let Some(fresh) = &mut fresh
+            && before_it.is_some()
+        {
+            fresh.parts.clear();
+            fresh.prepared = point;
+        }
+        Ok(point)
     }
 
     /// A point no work reaches, for tests of what waits for one.

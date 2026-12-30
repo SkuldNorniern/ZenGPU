@@ -445,14 +445,13 @@ impl GpuDevice for VulkanDevice {
     }
 
     fn create_texture(&self, desc: TextureDesc) -> Result<TextureHandle> {
-        self.create_texture_with(desc, None)
+        self.create_texture_impl(desc)
     }
 
     fn create_textures(&self, descs: &[TextureDesc]) -> Result<Vec<TextureHandle>> {
         let mut made = Vec::with_capacity(descs.len());
-        let mut storage = Vec::new();
         for &desc in descs {
-            match self.create_texture_with(desc, Some(&mut storage)) {
+            match self.create_texture_impl(desc) {
                 Ok(texture) => made.push(texture),
                 Err(e) => {
                     for texture in made {
@@ -461,12 +460,6 @@ impl GpuDevice for VulkanDevice {
                     return Err(e);
                 }
             }
-        }
-        if let Err(e) = self.init_storage_textures(&storage) {
-            for texture in made {
-                self.destroy_texture(texture);
-            }
-            return Err(e);
         }
         Ok(made)
     }
@@ -593,6 +586,12 @@ impl GpuDevice for VulkanDevice {
         let mut bound_textures = self.bindless.bound_textures.lock().unwrap();
         let mut lifetime = self.queues.lifetime.lock().unwrap();
         let key = ListRef::Texture(texture.index());
+        if !lifetime.is_open(key)
+            && let Some(tex) = textures.get(texture)
+        {
+            // before the look at what is submitted: one that prepares it right now counts
+            self.queues.forget(tex.image);
+        }
         let (removed, tex) = if lifetime.is_open(key) || !self.queues.idle() {
             if let Some(tex) = textures.retire(texture) {
                 let resource = DeferredVulkanResource::Texture(texture.index(), tex);

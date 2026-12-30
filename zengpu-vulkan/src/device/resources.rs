@@ -1,16 +1,12 @@
 use std::mem::take;
 
 use super::memory::Need;
+use super::transfer::stale_texture;
 use super::*;
+use crate::barrier::Batch;
 
 impl VulkanDevice {
-    /// `pending` collects `STORAGE` textures whose setup the caller finishes with one
-    /// `init_storage_textures`; `None` finishes it here.
-    pub(super) fn create_texture_with(
-        &self,
-        desc: TextureDesc,
-        pending: Option<&mut Vec<TextureHandle>>,
-    ) -> Result<TextureHandle> {
+    pub(super) fn create_texture_impl(&self, desc: TextureDesc) -> Result<TextureHandle> {
         desc.check_transfer()?;
         self.collect_garbage();
         if desc.format.is_compressed() {
@@ -238,7 +234,7 @@ impl VulkanDevice {
         } else {
             vk::ImageView::null()
         };
-        let handle = self.textures.lock().unwrap().insert(VulkanTexture {
+        let texture = VulkanTexture {
             image,
             view,
             _allocation: allocation,
@@ -252,87 +248,32 @@ impl VulkanDevice {
             array_layers,
             usage,
             hal_format: desc.format,
-            ready: vec![0; array_layers as usize],
-            resting: VulkanTexture::resting_layout(usage),
+            aspects: match desc.format {
+                Format::Depth24PlusStencil8 => {
+                    vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL
+                }
+                _ if depth_stencil => vk::ImageAspectFlags::DEPTH,
+                _ => vk::ImageAspectFlags::COLOR,
+            },
+            resting: self
+                .inner
+                .image_rules
+                .rest(usage, mip_levels > 1 || array_layers > 1),
             storage_view,
+            draw_views: Vec::new(),
             level_views: Vec::new(),
             bound_sampler: None,
             array_binding: None,
             array_view: view_type == vk::ImageViewType::TYPE_2D_ARRAY,
-        });
-        if desc.dimension == TexDim::D2
-            && array_layers > 1
-            && !depth_stencil
-            && !storage
-            && let Err(e) = self.init_array_layers(handle)
-        {
+        };
+        self.queues
+            .prepare(texture.part(0..mip_levels, 0..array_layers));
+        let handle = self.textures.lock().unwrap().insert(texture);
+        if storage && let Err(e) = self.bind_storage_texture(handle) {
             self.destroy_texture(handle);
             return Err(e);
         }
-        if storage {
-            match pending {
-                Some(pending) => pending.push(handle),
-                None => {
-                    if let Err(e) = self.init_storage_textures(&[handle]) {
-                        self.destroy_texture(handle);
-                        return Err(e);
-                    }
-                }
-            }
-        }
         Ok(handle)
-    }
-
-    /// Moves every layer and mip of a new colour array to its resting layout with one submission,
-    /// so an unwritten layer is a valid sampling target. Contents start undefined.
-    fn init_array_layers(&self, texture: TextureHandle) -> Result<()> {
-        let (image, resting, mips, layers) = {
-            let textures = self.textures.lock().unwrap();
-            let tex = textures.get(texture).ok_or_else(|| {
-                GpuError::Backend("init_array_layers: stale texture handle".to_string())
-            })?;
-            (tex.image, tex.resting, tex.mip_levels, tex.array_layers)
-        };
-        self.submit_transfer(&[], |dev, cmd| {
-            let to_resting = vk::ImageMemoryBarrier {
-                old_layout: vk::ImageLayout::UNDEFINED,
-                new_layout: resting,
-                src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
-                dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
-                image,
-                subresource_range: vk::ImageSubresourceRange {
-                    aspect_mask: vk::ImageAspectFlags::COLOR,
-                    base_mip_level: 0,
-                    level_count: mips,
-                    base_array_layer: 0,
-                    layer_count: layers,
-                },
-                src_access_mask: vk::AccessFlags::empty(),
-                dst_access_mask: vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
-                ..Default::default()
-            };
-            unsafe {
-                dev.cmd_pipeline_barrier(
-                    cmd,
-                    vk::PipelineStageFlags::TOP_OF_PIPE,
-                    vk::PipelineStageFlags::ALL_COMMANDS,
-                    vk::DependencyFlags::empty(),
-                    &[],
-                    &[],
-                    &[to_resting],
-                );
-            }
-            Ok(())
-        })?;
-        // same queue as every later use: no host wait
-        if let Some(tex) = self.textures.lock().unwrap().get_mut(texture) {
-            for layer in 0..layers {
-                for mip in 0..mips {
-                    tex.mark_ready(mip, layer);
-                }
-            }
-        }
-        Ok(())
     }
 
     /// Registers the 2D-array `texture` in the array table, for `texture_arrays` in ZSL: the shader
@@ -344,9 +285,6 @@ impl VulkanDevice {
     /// (`array_layers >= 2`), or when the table is full or the device made none; see
     /// `DeviceLimits::max_texture_array_layers`. Slots are not texture indices: they free when the
     /// texture is destroyed.
-    ///
-    /// Every layer is in the layout the descriptor declares, written or not, so sampling an
-    /// unwritten layer reads undefined texels rather than breaking the layout rules.
     pub fn bind_texture_array(
         &self,
         texture: TextureHandle,
@@ -359,12 +297,7 @@ impl VulkanDevice {
         let tex = textures.get_mut(texture)?;
         let samplers = self.samplers.lock().unwrap();
         let vk_sampler = *samplers.get(sampler)?;
-        // a `STORAGE` array rests in `GENERAL`, which the descriptor then declares
-        if !tex.array_view
-            || !tex.usage.contains(vk::ImageUsageFlags::SAMPLED)
-            || (tex.resting != vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
-                && !tex.usage.contains(vk::ImageUsageFlags::STORAGE))
-        {
+        if !tex.array_view || !tex.usage.contains(vk::ImageUsageFlags::SAMPLED) {
             return None;
         }
         if let Some(binding) = &tex.array_binding
@@ -404,12 +337,8 @@ impl VulkanDevice {
     /// Registers `texture` in the combined-image-sampler table at its own slot,
     /// for `Bindings::textures`.
     ///
-    /// The image must be in the layout the descriptor declares (`SHADER_READ_ONLY_OPTIMAL`,
-    /// or `GENERAL` for `STORAGE`) when sampled: after `upload_texture_data`, or a render
-    /// pass with `sample_after`.
-    ///
-    /// Readiness covers same-device, same-queue ordering only. There is no cross-submission
-    /// semaphore: external queues and other devices need caller sync.
+    /// Draws, dispatches and copies of this device are ordered on their own. Work on external
+    /// queues and other devices needs caller sync.
     pub fn bind_texture(&self, texture: TextureHandle, sampler: SamplerHandle) -> Option<u32> {
         if texture.index() >= self.bindless.texture_capacity {
             return None;
@@ -468,111 +397,38 @@ impl VulkanDevice {
         Ok(sampler)
     }
 
-    /// Shader stages an upload hands its texels to: compute, plus fragment when the queue draws.
-    fn shader_stages(&self) -> vk::PipelineStageFlags {
-        if self.inner.graphics {
-            vk::PipelineStageFlags::FRAGMENT_SHADER | vk::PipelineStageFlags::COMPUTE_SHADER
-        } else {
-            vk::PipelineStageFlags::COMPUTE_SHADER
+    /// Registers mip 0 of a new `STORAGE` texture in the storage-image table.
+    fn bind_storage_texture(&self, texture: TextureHandle) -> Result<()> {
+        if texture.index() >= self.bindless.storage_capacity {
+            return Err(GpuError::Unsupported(format!(
+                "the storage-image table holds {} textures",
+                self.bindless.storage_capacity
+            )));
         }
-    }
-
-    /// Moves new `STORAGE` textures to `GENERAL` (where they stay) with one submission, and
-    /// registers their mip 0 in the storage-image table. Contents start undefined.
-    pub(super) fn init_storage_textures(&self, new: &[TextureHandle]) -> Result<()> {
-        if new.is_empty() {
-            return Ok(());
-        }
-        let mut targets = Vec::with_capacity(new.len());
-        {
+        let view = {
             let textures = self.textures.lock().unwrap();
-            for &texture in new {
-                if texture.index() >= self.bindless.storage_capacity {
-                    return Err(GpuError::Unsupported(format!(
-                        "the storage-image table holds {} textures",
-                        self.bindless.storage_capacity
-                    )));
-                }
-                let tex = textures.get(texture).ok_or_else(|| {
-                    GpuError::Backend("init_storage_textures: stale texture handle".to_string())
-                })?;
-                let view = if tex.storage_view == vk::ImageView::null() {
-                    tex.view
-                } else {
-                    tex.storage_view
-                };
-                targets.push((texture, tex.image, view, tex.mip_levels, tex.array_layers));
+            let tex = textures.get(texture).ok_or_else(stale_texture)?;
+            if tex.storage_view == vk::ImageView::null() {
+                tex.view
+            } else {
+                tex.storage_view
             }
-        }
-        self.submit_transfer(&[], |dev, cmd| {
-            let to_general: Vec<_> = targets
-                .iter()
-                .map(|&(_, image, _, levels, layers)| vk::ImageMemoryBarrier {
-                    old_layout: vk::ImageLayout::UNDEFINED,
-                    new_layout: vk::ImageLayout::GENERAL,
-                    src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
-                    dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
-                    image,
-                    subresource_range: vk::ImageSubresourceRange {
-                        aspect_mask: vk::ImageAspectFlags::COLOR,
-                        base_mip_level: 0,
-                        level_count: levels,
-                        base_array_layer: 0,
-                        layer_count: layers,
-                    },
-                    src_access_mask: vk::AccessFlags::empty(),
-                    dst_access_mask: vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
-                    ..Default::default()
-                })
-                .collect();
-            unsafe {
-                dev.cmd_pipeline_barrier(
-                    cmd,
-                    vk::PipelineStageFlags::TOP_OF_PIPE,
-                    vk::PipelineStageFlags::ALL_COMMANDS,
-                    vk::DependencyFlags::empty(),
-                    &[],
-                    &[],
-                    &to_general,
-                );
-            }
-            Ok(())
-        })?;
-        // later uploads and kernels use the same queue: no host wait
-        let infos: Vec<_> = targets
-            .iter()
-            .map(|&(_, _, view, ..)| vk::DescriptorImageInfo {
-                sampler: vk::Sampler::null(),
-                image_view: view,
-                image_layout: vk::ImageLayout::GENERAL,
-            })
-            .collect();
-        let writes: Vec<_> = targets
-            .iter()
-            .zip(&infos)
-            .map(|(&(texture, ..), info)| vk::WriteDescriptorSet {
-                dst_set: self.bindless.set,
-                dst_binding: STORAGE_IMAGE_BINDING,
-                dst_array_element: texture.index(),
-                descriptor_count: 1,
-                descriptor_type: vk::DescriptorType::STORAGE_IMAGE,
-                p_image_info: info,
-                ..Default::default()
-            })
-            .collect();
-        unsafe {
-            self.inner.device.update_descriptor_sets(&writes, &[]);
-        }
-        let mut textures = self.textures.lock().unwrap();
-        for &(texture, _, _, levels, layers) in &targets {
-            if let Some(tex) = textures.get_mut(texture) {
-                for layer in 0..layers {
-                    for mip in 0..levels {
-                        tex.mark_ready(mip, layer);
-                    }
-                }
-            }
-        }
+        };
+        let info = vk::DescriptorImageInfo {
+            sampler: vk::Sampler::null(),
+            image_view: view,
+            image_layout: vk::ImageLayout::GENERAL,
+        };
+        let write = vk::WriteDescriptorSet {
+            dst_set: self.bindless.set,
+            dst_binding: STORAGE_IMAGE_BINDING,
+            dst_array_element: texture.index(),
+            descriptor_count: 1,
+            descriptor_type: vk::DescriptorType::STORAGE_IMAGE,
+            p_image_info: &info,
+            ..Default::default()
+        };
+        unsafe { self.inner.device.update_descriptor_sets(&[write], &[]) };
         Ok(())
     }
 
@@ -767,115 +623,35 @@ impl VulkanDevice {
         }
     }
 
-    /// Copies the offscreen image into a host-visible buffer. Sees all lists submitted before.
-    pub fn copy_offscreen_to_buffer(
-        &self,
-        offscreen: &OffscreenTarget,
-        buffer: BufferHandle,
-    ) -> Result<()> {
-        GpuDevice::copy_texture_to_buffer(self, offscreen.texture_handle(), buffer)
-    }
-
     pub(super) fn copy_texture_to_buffer_impl(
         &self,
         texture: TextureHandle,
         buffer: BufferHandle,
     ) -> Result<()> {
         self.flush_queued_writes()?;
-        let (image, extent, resting) = {
+        let (part, image_extent) = {
             let textures = self.textures.lock().unwrap();
-            let tex = textures.get(texture).ok_or_else(|| {
-                GpuError::Backend("copy_texture_to_buffer: stale texture handle".to_string())
-            })?;
-            (tex.image, tex.extent, tex.resting)
+            let tex = textures.get(texture).ok_or_else(stale_texture)?;
+            (tex.part(0..1, 0..1), tex.level_extent(0))
         };
-        // a color target not sampled after its pass stays in attachment layout, the rest rest
-        let layout = self
-            .render_targets
-            .lock()
-            .unwrap()
-            .values()
-            .find(|rt| rt.texture == Some(texture))
-            .map_or(resting, |rt| rt.layout);
-        let vk_buffer = {
-            let buffers = self.buffers.lock().unwrap();
-            buffers.get(buffer).map(|b| b.buffer).ok_or_else(|| {
-                GpuError::Backend("copy_texture_to_buffer: stale buffer handle".to_string())
-            })?
-        };
-        // a target never drawn has nothing to keep, it goes back to rest
-        let back = if layout == vk::ImageLayout::UNDEFINED {
-            resting
-        } else {
-            layout
-        };
+        let buffer = self.vk_buffer(buffer)?;
+        let rules = self.inner.image_rules;
         self.queues.run(|dev, cmd| {
-            let to_transfer = vk::ImageMemoryBarrier {
-                old_layout: layout,
-                new_layout: vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                src_access_mask: vk::AccessFlags::MEMORY_WRITE,
-                dst_access_mask: vk::AccessFlags::TRANSFER_READ,
-                image,
-                subresource_range: COLOR_SUBRESOURCE,
-                src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
-                dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+            let copy = vk::BufferImageCopy {
+                image_subresource: vk::ImageSubresourceLayers {
+                    aspect_mask: part.range.aspect_mask,
+                    layer_count: 1,
+                    ..Default::default()
+                },
+                image_extent,
                 ..Default::default()
             };
+            let begin = Batch::new(rules).image(part, At::Rest, At::CopyFrom);
+            let end = Batch::new(rules).image(part, At::CopyFrom, At::Rest);
             unsafe {
-                dev.cmd_pipeline_barrier(
-                    cmd,
-                    vk::PipelineStageFlags::ALL_COMMANDS,
-                    vk::PipelineStageFlags::TRANSFER,
-                    vk::DependencyFlags::empty(),
-                    &[],
-                    &[],
-                    &[to_transfer],
-                );
-                dev.cmd_copy_image_to_buffer(
-                    cmd,
-                    image,
-                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    vk_buffer,
-                    &[vk::BufferImageCopy {
-                        buffer_offset: 0,
-                        buffer_row_length: 0,
-                        buffer_image_height: 0,
-                        image_subresource: vk::ImageSubresourceLayers {
-                            aspect_mask: vk::ImageAspectFlags::COLOR,
-                            mip_level: 0,
-                            base_array_layer: 0,
-                            layer_count: 1,
-                        },
-                        image_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
-                        image_extent: vk::Extent3D {
-                            width: extent.width,
-                            height: extent.height,
-                            depth: 1,
-                        },
-                    }],
-                );
-            }
-            let to_back = vk::ImageMemoryBarrier {
-                old_layout: vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                new_layout: back,
-                src_access_mask: vk::AccessFlags::TRANSFER_READ,
-                dst_access_mask: vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
-                image,
-                subresource_range: COLOR_SUBRESOURCE,
-                src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
-                dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
-                ..Default::default()
-            };
-            unsafe {
-                dev.cmd_pipeline_barrier(
-                    cmd,
-                    vk::PipelineStageFlags::TRANSFER,
-                    vk::PipelineStageFlags::ALL_COMMANDS,
-                    vk::DependencyFlags::empty(),
-                    &[],
-                    &[],
-                    &[to_back],
-                );
+                begin.record(dev, cmd);
+                dev.cmd_copy_image_to_buffer(cmd, part.image, rules.copy_from, buffer, &[copy]);
+                end.record(dev, cmd);
             }
             Ok(())
         })
@@ -889,137 +665,50 @@ impl VulkanDevice {
         layer: u32,
         data: &[u8],
     ) -> Result<()> {
-        let (image, extent, depth) = {
+        let (part, extent) = {
             let textures = self.textures.lock().unwrap();
-            let tex = textures.get(texture).ok_or_else(|| {
-                GpuError::Backend("upload_texture_data: stale texture handle".to_string())
-            })?;
-            ((tex.image, tex.resting), tex.extent, tex.depth)
+            let tex = textures.get(texture).ok_or_else(stale_texture)?;
+            let part = tex.part(mip_level..mip_level + 1, layer..layer + 1);
+            (part, tex.level_extent(mip_level))
         };
-        let mip_width = (extent.width >> mip_level).max(1);
-        let mip_height = (extent.height >> mip_level).max(1);
-        let mip_depth = (depth >> mip_level).max(1);
-
-        let staging = self.create_buffer(zengpu_hal::BufferDesc {
+        let staging = self.create_buffer(BufferDesc {
             size: data.len() as u64,
-            usage: zengpu_hal::BufferUsage::TRANSFER_SRC,
+            usage: BufferUsage::TRANSFER_SRC,
             memory: MemoryUsage::Upload,
         })?;
-        let uploaded = self.upload_through(
-            staging,
-            image,
-            mip_level,
-            layer,
-            data,
-            [mip_width, mip_height, mip_depth],
-        );
+        let uploaded = self.upload_through(staging, part, extent, data);
         self.destroy_buffer(staging);
-        uploaded?;
-        if let Some(tex) = self.textures.lock().unwrap().get_mut(texture) {
-            tex.mark_ready(mip_level, layer);
-        }
-        Ok(())
+        uploaded
     }
 
-    /// Copies `data` into one mip and layer of `image`. The image is left ready for sampling.
+    /// Copies `data` over all of `part`, one level of one layer.
     fn upload_through(
         &self,
         staging: BufferHandle,
-        (image, resting): (vk::Image, vk::ImageLayout),
-        mip_level: u32,
-        layer: u32,
+        part: Part,
+        extent: vk::Extent3D,
         data: &[u8],
-        [mip_width, mip_height, mip_depth]: [u32; 3],
     ) -> Result<()> {
         self.write_buffer(staging, 0, data)?;
-
-        let staging_vk = {
-            let buffers = self.buffers.lock().unwrap();
-            buffers.get(staging).map(|b| b.buffer).ok_or_else(|| {
-                GpuError::Backend("upload_texture_data: staging buffer vanished".to_string())
-            })?
-        };
-
-        let shader_stages = self.shader_stages();
+        let staging = self.vk_buffer(staging)?;
+        let rules = self.inner.image_rules;
         self.queues.run(|dev, cmd| {
-            let to_transfer = vk::ImageMemoryBarrier {
-                old_layout: vk::ImageLayout::UNDEFINED,
-                new_layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
-                dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
-                image,
-                subresource_range: vk::ImageSubresourceRange {
-                    aspect_mask: vk::ImageAspectFlags::COLOR,
-                    base_mip_level: mip_level,
-                    level_count: 1,
-                    base_array_layer: layer,
+            let copy = vk::BufferImageCopy {
+                image_subresource: vk::ImageSubresourceLayers {
+                    aspect_mask: part.range.aspect_mask,
+                    mip_level: part.range.base_mip_level,
+                    base_array_layer: part.range.base_array_layer,
                     layer_count: 1,
                 },
-                src_access_mask: vk::AccessFlags::empty(),
-                dst_access_mask: vk::AccessFlags::TRANSFER_WRITE,
+                image_extent: extent,
                 ..Default::default()
             };
+            let begin = Batch::new(rules).image(part, At::Dropped, At::CopyTo);
+            let end = Batch::new(rules).image(part, At::CopyTo, At::Rest);
             unsafe {
-                dev.cmd_pipeline_barrier(
-                    cmd,
-                    vk::PipelineStageFlags::TOP_OF_PIPE,
-                    vk::PipelineStageFlags::TRANSFER,
-                    vk::DependencyFlags::empty(),
-                    &[],
-                    &[],
-                    &[to_transfer],
-                );
-                dev.cmd_copy_buffer_to_image(
-                    cmd,
-                    staging_vk,
-                    image,
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    &[vk::BufferImageCopy {
-                        buffer_offset: 0,
-                        buffer_row_length: 0,
-                        buffer_image_height: 0,
-                        image_subresource: vk::ImageSubresourceLayers {
-                            aspect_mask: vk::ImageAspectFlags::COLOR,
-                            mip_level,
-                            base_array_layer: layer,
-                            layer_count: 1,
-                        },
-                        image_offset: vk::Offset3D::default(),
-                        image_extent: vk::Extent3D {
-                            width: mip_width,
-                            height: mip_height,
-                            depth: mip_depth,
-                        },
-                    }],
-                );
-            }
-            let to_shader = vk::ImageMemoryBarrier {
-                old_layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                new_layout: resting,
-                src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
-                dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
-                image,
-                subresource_range: vk::ImageSubresourceRange {
-                    aspect_mask: vk::ImageAspectFlags::COLOR,
-                    base_mip_level: mip_level,
-                    level_count: 1,
-                    base_array_layer: layer,
-                    layer_count: 1,
-                },
-                src_access_mask: vk::AccessFlags::TRANSFER_WRITE,
-                dst_access_mask: vk::AccessFlags::SHADER_READ,
-                ..Default::default()
-            };
-            unsafe {
-                dev.cmd_pipeline_barrier(
-                    cmd,
-                    vk::PipelineStageFlags::TRANSFER,
-                    shader_stages,
-                    vk::DependencyFlags::empty(),
-                    &[],
-                    &[],
-                    &[to_shader],
-                );
+                begin.record(dev, cmd);
+                dev.cmd_copy_buffer_to_image(cmd, staging, part.image, rules.copy_to, &[copy]);
+                end.record(dev, cmd);
             }
             Ok(())
         })
@@ -1027,199 +716,78 @@ impl VulkanDevice {
 
     /// Mip chain from the base level by sequential blits, each level half the last.
     pub(crate) fn generate_mipmaps_impl(&self, texture: TextureHandle) -> Result<()> {
-        let (image, extent, depth, mip_levels, array_layers, resting, written) = {
+        let (parts, extents, layers) = {
             let textures = self.textures.lock().unwrap();
-            let tex = textures.get(texture).ok_or_else(|| {
-                GpuError::Backend("generate_mipmaps: stale texture handle".to_string())
-            })?;
-            let written = (0..tex.array_layers).all(|layer| tex.is_ready(0, layer));
-            (
-                tex.image,
-                tex.extent,
-                tex.depth,
-                tex.mip_levels,
-                tex.array_layers,
-                tex.resting,
-                written,
-            )
+            let tex = textures.get(texture).ok_or_else(stale_texture)?;
+            let levels = 0..tex.mip_levels;
+            let layers = tex.array_layers;
+            let parts: Vec<_> = levels
+                .clone()
+                .map(|level| tex.part(level..level + 1, 0..layers))
+                .collect();
+            let extents: Vec<_> = levels.map(|level| tex.level_extent(level)).collect();
+            (parts, extents, layers)
         };
-        if mip_levels < 2 {
+        if parts.len() < 2 {
             return Ok(());
         }
-
-        let shader_stages = self.shader_stages();
+        let side = |level: usize| {
+            let vk::Extent3D {
+                width,
+                height,
+                depth,
+            } = extents[level];
+            let layers = vk::ImageSubresourceLayers {
+                aspect_mask: parts[level].range.aspect_mask,
+                mip_level: level as u32,
+                base_array_layer: 0,
+                layer_count: layers,
+            };
+            let end = vk::Offset3D {
+                x: width as i32,
+                y: height as i32,
+                z: depth as i32,
+            };
+            (layers, [vk::Offset3D::default(), end])
+        };
+        let rules = self.inner.image_rules;
         self.queues.run(|dev, cmd| {
-            let mut mip_width = extent.width as i32;
-            let mut mip_height = extent.height as i32;
-            let mut mip_depth = depth as i32;
-
-            for level in 0..mip_levels - 1 {
-                let next_width = (mip_width / 2).max(1);
-                let next_height = (mip_height / 2).max(1);
-                let next_depth = (mip_depth / 2).max(1);
-
-                let first = match written {
-                    true => resting,
-                    false => vk::ImageLayout::UNDEFINED,
+            let below = parts[1..].iter();
+            let mut batch = Batch::new(rules).image(parts[0], At::Rest, At::CopyFrom);
+            batch = below.fold(batch, |all, &part| all.image(part, At::Dropped, At::CopyTo));
+            for level in 1..parts.len() {
+                let (src_subresource, src_offsets) = side(level - 1);
+                let (dst_subresource, dst_offsets) = side(level);
+                let blit = vk::ImageBlit {
+                    src_subresource,
+                    src_offsets,
+                    dst_subresource,
+                    dst_offsets,
                 };
-                let to_src = vk::ImageMemoryBarrier {
-                    old_layout: match level {
-                        0 => first,
-                        _ => vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    },
-                    new_layout: vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
-                    dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
-                    image,
-                    subresource_range: vk::ImageSubresourceRange {
-                        aspect_mask: vk::ImageAspectFlags::COLOR,
-                        base_mip_level: level,
-                        level_count: 1,
-                        base_array_layer: 0,
-                        layer_count: array_layers,
-                    },
-                    // the previous blit wrote this level
-                    src_access_mask: vk::AccessFlags::TRANSFER_WRITE,
-                    dst_access_mask: vk::AccessFlags::TRANSFER_READ,
-                    ..Default::default()
-                };
-                let dst_to_transfer = vk::ImageMemoryBarrier {
-                    old_layout: vk::ImageLayout::UNDEFINED,
-                    new_layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
-                    dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
-                    image,
-                    subresource_range: vk::ImageSubresourceRange {
-                        aspect_mask: vk::ImageAspectFlags::COLOR,
-                        base_mip_level: level + 1,
-                        level_count: 1,
-                        base_array_layer: 0,
-                        layer_count: array_layers,
-                    },
-                    src_access_mask: vk::AccessFlags::empty(),
-                    dst_access_mask: vk::AccessFlags::TRANSFER_WRITE,
-                    ..Default::default()
-                };
+                let image = parts[0].image;
                 unsafe {
-                    dev.cmd_pipeline_barrier(
-                        cmd,
-                        vk::PipelineStageFlags::TRANSFER,
-                        vk::PipelineStageFlags::TRANSFER,
-                        vk::DependencyFlags::empty(),
-                        &[],
-                        &[],
-                        &[to_src, dst_to_transfer],
-                    );
+                    batch.record(dev, cmd);
                     dev.cmd_blit_image(
                         cmd,
                         image,
-                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        rules.copy_from,
                         image,
-                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                        &[vk::ImageBlit {
-                            src_subresource: vk::ImageSubresourceLayers {
-                                aspect_mask: vk::ImageAspectFlags::COLOR,
-                                mip_level: level,
-                                base_array_layer: 0,
-                                layer_count: array_layers,
-                            },
-                            src_offsets: [
-                                vk::Offset3D::default(),
-                                vk::Offset3D {
-                                    x: mip_width,
-                                    y: mip_height,
-                                    z: mip_depth,
-                                },
-                            ],
-                            dst_subresource: vk::ImageSubresourceLayers {
-                                aspect_mask: vk::ImageAspectFlags::COLOR,
-                                mip_level: level + 1,
-                                base_array_layer: 0,
-                                layer_count: array_layers,
-                            },
-                            dst_offsets: [
-                                vk::Offset3D::default(),
-                                vk::Offset3D {
-                                    x: next_width,
-                                    y: next_height,
-                                    z: next_depth,
-                                },
-                            ],
-                        }],
+                        rules.copy_to,
+                        &[blit],
                         vk::Filter::LINEAR,
                     );
                 }
-                let src_to_shader = vk::ImageMemoryBarrier {
-                    old_layout: vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    new_layout: resting,
-                    src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
-                    dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
-                    image,
-                    subresource_range: vk::ImageSubresourceRange {
-                        aspect_mask: vk::ImageAspectFlags::COLOR,
-                        base_mip_level: level,
-                        level_count: 1,
-                        base_array_layer: 0,
-                        layer_count: array_layers,
-                    },
-                    src_access_mask: vk::AccessFlags::TRANSFER_READ,
-                    dst_access_mask: vk::AccessFlags::SHADER_READ,
-                    ..Default::default()
-                };
-                unsafe {
-                    dev.cmd_pipeline_barrier(
-                        cmd,
-                        vk::PipelineStageFlags::TRANSFER,
-                        shader_stages,
-                        vk::DependencyFlags::empty(),
-                        &[],
-                        &[],
-                        &[src_to_shader],
-                    );
-                }
-
-                mip_width = next_width;
-                mip_height = next_height;
-                mip_depth = next_depth;
+                // the next level reads this one
+                batch = Batch::new(rules).image(parts[level], At::CopyTo, At::CopyFrom);
             }
-
-            let last_to_shader = vk::ImageMemoryBarrier {
-                old_layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                new_layout: resting,
-                src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
-                dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
-                image,
-                subresource_range: vk::ImageSubresourceRange {
-                    aspect_mask: vk::ImageAspectFlags::COLOR,
-                    base_mip_level: mip_levels - 1,
-                    level_count: 1,
-                    base_array_layer: 0,
-                    layer_count: array_layers,
-                },
-                src_access_mask: vk::AccessFlags::TRANSFER_WRITE,
-                dst_access_mask: vk::AccessFlags::SHADER_READ,
-                ..Default::default()
-            };
+            let end = parts.iter().fold(Batch::new(rules), |all, &part| {
+                all.image(part, At::CopyFrom, At::Rest)
+            });
             unsafe {
-                dev.cmd_pipeline_barrier(
-                    cmd,
-                    vk::PipelineStageFlags::TRANSFER,
-                    shader_stages,
-                    vk::DependencyFlags::empty(),
-                    &[],
-                    &[],
-                    &[last_to_shader],
-                );
+                batch.record(dev, cmd);
+                end.record(dev, cmd);
             }
             Ok(())
-        })?;
-        if let Some(tex) = self.textures.lock().unwrap().get_mut(texture) {
-            for layer in 0..array_layers {
-                for mip in 0..mip_levels {
-                    tex.mark_ready(mip, layer);
-                }
-            }
-        }
-        Ok(())
+        })
     }
 }

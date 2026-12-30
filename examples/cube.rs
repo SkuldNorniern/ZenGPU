@@ -9,7 +9,7 @@ use core::array::from_fn;
 use std::ffi::c_void;
 #[cfg(target_os = "linux")]
 use std::mem::ManuallyDrop;
-use std::mem::size_of;
+use std::mem::{replace, size_of};
 use std::time::Instant;
 #[cfg(target_os = "linux")]
 use std::{num::NonZeroU32, ptr::NonNull};
@@ -23,10 +23,10 @@ use zengpu::hal::{
     CompareFn, DepthAttachment, DepthState, DeviceRequest, Format, Frame, GpuDevice,
     GraphicsDevice, GraphicsPipelineDesc, IndexFormat, LoadOp, MemoryUsage, PipelineHandle, Pod,
     PresentMode, PrimitiveTopology, RasterState, RenderCommands, RenderPassDesc, Scalar, Surface,
-    SurfaceConfig, TargetHandle, VertexAttribute, VertexFormat, VertexLayout, Viewport,
-    ViewportScissor, WindowHandles, as_bytes,
+    SurfaceConfig, TexDim, TextureDesc, TextureHandle, TextureUsage, VertexAttribute, VertexFormat,
+    VertexLayout, Viewport, ViewportScissor, WindowHandles, as_bytes,
 };
-use zengpu::native::{NativeDepthTarget, NativeDevice, NativeInstance, NativeSurface, shader};
+use zengpu::native::{NativeDevice, NativeInstance, NativeSurface, shader};
 use zengpu::shader::{ZslShader, zsl_shader};
 
 /// The XCB connection under an Xlib display, which winit uses on X11.
@@ -195,13 +195,30 @@ const FRAG_ZSL: ZslShader = zsl_shader!(
     }
 );
 
+fn depth_texture(
+    device: &NativeDevice,
+    (width, height): (u32, u32),
+) -> zengpu::Result<TextureHandle> {
+    device.create_texture(TextureDesc {
+        width,
+        height,
+        depth: 1,
+        format: Format::Depth32Float,
+        usage: TextureUsage::DEPTH_STENCIL,
+        samples: 1,
+        dimension: TexDim::D2,
+        mip_levels: 1,
+        array_layers: 1,
+    })
+}
+
 struct CubeRenderState {
     surface: NativeSurface,
     pipeline: PipelineHandle,
     vertex_buffer: BufferHandle,
     index_buffer: BufferHandle,
-    depth: NativeDepthTarget,
-    depth_target: TargetHandle,
+    depth: TextureHandle,
+    depth_size: (u32, u32),
 }
 
 impl CubeRenderState {
@@ -267,24 +284,25 @@ impl CubeRenderState {
         })?;
         device.write_buffer(index_buffer, 0, index_bytes)?;
 
-        let depth = device.create_depth_target(config.width, config.height)?;
-        let depth_target = device.register_depth_target(&depth);
+        let depth_size = (config.width, config.height);
+        let depth = depth_texture(device, depth_size)?;
         Ok(Self {
             surface,
             pipeline,
             vertex_buffer,
             index_buffer,
             depth,
-            depth_target,
+            depth_size,
         })
     }
 
     fn ensure_depth_size(&mut self, device: &NativeDevice) -> zengpu::Result<(u32, u32)> {
         let (width, height) = self.surface.size();
-        if self.depth.extent() != (width, height) {
-            device.unregister_render_target(self.depth_target);
-            self.depth = device.create_depth_target(width.max(1), height.max(1))?;
-            self.depth_target = device.register_depth_target(&self.depth);
+        let size = (width.max(1), height.max(1));
+        if self.depth_size != size {
+            let depth = depth_texture(device, size)?;
+            device.destroy_texture(replace(&mut self.depth, depth));
+            self.depth_size = size;
         }
         Ok((width, height))
     }
@@ -370,10 +388,9 @@ impl ApplicationHandler for App {
                                 target: frame.target(),
                                 load: LoadOp::clear_rgb(0.02, 0.02, 0.05),
                                 store: true,
-                                sample_after: false,
                             }],
                             depth: Some(DepthAttachment {
-                                target: render.depth_target,
+                                target: render.depth.into(),
                                 load: LoadOp::clear_depth(1.0),
                                 store: false,
                             }),

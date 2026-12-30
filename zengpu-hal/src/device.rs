@@ -306,6 +306,7 @@ pub trait GpuDevice: Send + Sync {
     /// A stale handle is a no-op.
     fn destroy_buffer(&self, buffer: BufferHandle);
 
+    /// The texels are undefined until something writes them. Reading them before is no error.
     fn create_texture(&self, desc: TextureDesc) -> Result<TextureHandle>;
 
     /// Creates `descs` in order, all or none: on error nothing is left behind. Backends may share

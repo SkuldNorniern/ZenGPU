@@ -7,10 +7,9 @@ use zengpu_shader::ZslShader;
 
 #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
 pub use zengpu_metal::{
-    DepthTarget as NativeDepthTarget, MetalAdapter as NativeAdapter,
-    MetalCommandList as NativeCommandList, MetalDevice as NativeDevice, MetalFrame as NativeFrame,
-    MetalInstance as NativeInstance, MetalSurface as NativeSurface,
-    OffscreenTarget as NativeOffscreenTarget,
+    MetalAdapter as NativeAdapter, MetalCommandList as NativeCommandList,
+    MetalDevice as NativeDevice, MetalFrame as NativeFrame, MetalInstance as NativeInstance,
+    MetalSurface as NativeSurface,
 };
 
 /// The backend the aliases stand for.
@@ -22,7 +21,6 @@ pub const BACKEND: BackendPreference = BackendPreference::Metal;
     feature = "vulkan"
 ))]
 pub use zengpu_vulkan::{
-    DepthTarget as NativeDepthTarget, OffscreenTarget as NativeOffscreenTarget,
     VulkanAdapter as NativeAdapter, VulkanCommandList as NativeCommandList,
     VulkanDevice as NativeDevice, VulkanFrame as NativeFrame, VulkanInstance as NativeInstance,
     VulkanSurface as NativeSurface,

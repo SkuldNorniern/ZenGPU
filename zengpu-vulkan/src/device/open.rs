@@ -1,4 +1,5 @@
 use super::*;
+use crate::barrier::ImageRules;
 
 impl VulkanDevice {
     pub(crate) fn create(
@@ -565,6 +566,7 @@ impl VulkanDevice {
             features: available_features,
             limits: device_limits,
             graphics: needs_graphics,
+            image_rules: ImageRules::new(needs_graphics, false),
             dual_src_blend,
             fill_mode_non_solid,
             sampler_anisotropy,
@@ -647,7 +649,7 @@ impl VulkanDevice {
             default_samplers: [const { OnceLock::new() }; 2],
             shaders: Mutex::new(SlotMap::new()),
             pipelines: Arc::new(Mutex::new(SlotMap::new())),
-            render_targets: Arc::new(Mutex::new(SlotMap::new())),
+            frames: Arc::new(Mutex::new(SlotMap::new())),
             query_pools: Arc::new(Mutex::new(SlotMap::new())),
             bindless,
             stand_in,

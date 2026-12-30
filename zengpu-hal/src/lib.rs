@@ -43,7 +43,7 @@ pub use command::{
 pub use device::GpuDevice;
 pub use graphics::{
     Acquire, ColorAttachment, DepthAttachment, Frame, GraphicsDevice, LoadOp, RenderCommands,
-    RenderPassDesc, Surface, ViewportScissor,
+    RenderPassDesc, Surface, Target, ViewportScissor,
 };
 pub use half::{Bf16, F16};
 pub use point::{Point, Queue, Timeline, Timelines};

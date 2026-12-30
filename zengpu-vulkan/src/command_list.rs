@@ -5,38 +5,29 @@
 use std::{
     collections::HashSet,
     ffi::CString,
-    mem,
     ops::Range,
     ptr,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Arc, Mutex},
 };
 
 use ash::{khr, vk};
 use zengpu_hal::{
-    Bindings, BufferHandle, BufferUsage, CheckedBindings, ColorAttachment, DepthAttachment,
-    Features, GpuError, IndexFormat, LoadOp, PipelineHandle, Point, QueryPoolHandle,
-    RenderCommands, RenderPassDesc, Result, Scalar, SlotMap, TargetHandle, TextureHandle,
-    TextureUsage, UsageError, Viewport, ViewportScissor, marker,
+    Bindings, BufferHandle, BufferUsage, CheckedBindings, Features, GpuError, IndexFormat, LoadOp,
+    PipelineHandle, Point, QueryPoolHandle, RenderCommands, RenderPassDesc, Result, Scalar,
+    SlotMap, Target, TargetHandle, TextureHandle, TextureUsage, UsageError, Viewport,
+    ViewportScissor, marker,
 };
 
 use crate::device::{
-    Handoff, Lane, LevelSlots, ListRef, Queues, VulkanBuffer, VulkanDeviceInner,
-    VulkanLifetimeState, VulkanPipeline, VulkanQueryPool, VulkanRenderTarget, VulkanTexture,
+    DEPTH_FORMAT, FrameImage, Handoff, Lane, LevelSlots, ListRef, Queues, VulkanBuffer,
+    VulkanDeviceInner, VulkanLifetimeState, VulkanPipeline, VulkanQueryPool, VulkanTexture,
     hal_texture_usage, kernel_buffers, kernel_textures, push_constants, stale,
 };
-use crate::order::{self, Key, Order, Scope, Use};
+use crate::order::{self, Drawn, Key, Order, Scope, Surface, Use};
 use crate::swapchain::map_vk_err;
 
 pub(crate) const COLOR_SUBRESOURCE: vk::ImageSubresourceRange = vk::ImageSubresourceRange {
     aspect_mask: vk::ImageAspectFlags::COLOR,
-    base_mip_level: 0,
-    level_count: 1,
-    base_array_layer: 0,
-    layer_count: 1,
-};
-
-const DEPTH_SUBRESOURCE: vk::ImageSubresourceRange = vk::ImageSubresourceRange {
-    aspect_mask: vk::ImageAspectFlags::DEPTH,
     base_mip_level: 0,
     level_count: 1,
     base_array_layer: 0,
@@ -150,7 +141,7 @@ impl Drop for VulkanCommandList {
         // after a submit has numbered the list, so held resources outlive its work
         if !self.refs.is_empty() {
             let mut lifetime = self.queues.lifetime.lock().unwrap();
-            lifetime.release(self.refs.drain(), self.queues.submitted());
+            lifetime.release(self.refs.drain(), &self.queues);
         }
     }
 }
@@ -201,51 +192,14 @@ fn store_op(store: bool) -> vk::AttachmentStoreOp {
     }
 }
 
-/// A render target this list touched. Shared state is written only when the list is submitted.
-struct Tracked {
-    target: TargetHandle,
-    image: vk::Image,
-    resting: vk::ImageLayout,
-    texture: Option<TextureHandle>,
-    depth: bool,
-    /// Layout the list assumed at first use.
-    expected: vk::ImageLayout,
-    /// Layout after the last command recorded so far.
-    current: vk::ImageLayout,
-    /// A pass left it sampled: the texture holds texels once the list runs.
-    sampled: bool,
-}
-
-type Textures = SlotMap<marker::Texture, VulkanTexture>;
-type RenderTargets = SlotMap<marker::RenderTarget, VulkanRenderTarget>;
-
-/// Target tables locked from fix-up to queue submit, so shared layouts publish in queue order.
-/// Lock order: textures, then render targets, then the queue.
-struct TargetLocks<'a> {
-    list: &'a VulkanCommandList,
-    held: Option<(MutexGuard<'a, Textures>, MutexGuard<'a, RenderTargets>)>,
-    /// Ended buffer that moves images from their actual layout to the one the list assumed.
-    /// Submit it ahead of the list's own.
-    fixup: Option<vk::CommandBuffer>,
-}
-
-impl TargetLocks<'_> {
-    /// The submit happened: the list's layouts and texels are now the shared state.
-    fn commit(mut self) {
-        let Some((mut textures, mut targets)) = self.held.take() else {
-            return;
-        };
-        for t in &self.list.tracked {
-            if let Some(rt) = targets.get_mut(t.target) {
-                rt.layout = t.current;
-            }
-            if t.sampled
-                && let Some(tex) = t.texture.and_then(|h| textures.get_mut(h))
-            {
-                tex.mark_ready(0, 0);
-            }
-        }
-    }
+/// A checked attachment of a pass about to begin.
+struct Attached {
+    target: Target,
+    drawn: Drawn,
+    /// Layout to come from on first use here.
+    found: vk::ImageLayout,
+    view: vk::ImageView,
+    extent: vk::Extent2D,
 }
 
 /// Maximum color attachments per render pass, so `begin_render_pass` can use a stack array.
@@ -264,9 +218,7 @@ pub struct VulkanCommandList {
     /// A submit took `cmd`; Drop returns it to the pool otherwise.
     taken: bool,
     pub(crate) pipelines: Arc<Mutex<SlotMap<marker::Pipeline, VulkanPipeline>>>,
-    pub(crate) render_targets: Arc<Mutex<SlotMap<marker::RenderTarget, VulkanRenderTarget>>>,
-    /// Whether each color target's texture holds texels. Don't lock while `render_targets` is held
-    /// (`register_color_target` takes them in reverse).
+    frames: Arc<Mutex<SlotMap<marker::RenderTarget, FrameImage>>>,
     pub(crate) textures: Arc<Mutex<SlotMap<marker::Texture, VulkanTexture>>>,
     pub(crate) buffers: Arc<Mutex<SlotMap<marker::Buffer, VulkanBuffer>>>,
     pub(crate) query_pools: Arc<Mutex<SlotMap<marker::QueryPool, VulkanQueryPool>>>,
@@ -278,13 +230,8 @@ pub struct VulkanCommandList {
     current_push_bytes: u32,
     current_vertex_buffers: [Option<(BufferHandle, u64)>; MAX_VERTEX_BUFFERS],
     current_index_buffer: Option<(BufferHandle, u64, IndexFormat)>,
-    /// Targets from this pass with `sample_after` set: moved to
-    /// `SHADER_READ_ONLY_OPTIMAL` in `end_render_pass`.
-    pending_shader_read: [Option<TargetHandle>; MAX_COLOR_ATTACHMENTS],
-    /// A depth texture drawn in this pass, moved to its sampled layout in `end_render_pass`.
-    pending_depth_read: Option<TargetHandle>,
-    /// Targets drawn into, in first-use order.
-    tracked: Vec<Tracked>,
+    /// Swapchain images drawn into, shown to the screen's layout by the end of the list.
+    drawn_frames: HashSet<TargetHandle>,
     /// The first command that could not be recorded. Later binds, draws and dispatches are
     /// skipped and the submit returns it.
     error: Option<GpuError>,
@@ -314,6 +261,16 @@ fn require(held: bool, resource: &'static str, needed: &'static str) -> Result<(
             needed,
         }))
     }
+}
+
+fn recording(what: &str) -> GpuError {
+    GpuError::InvalidUsage(UsageError::Recording(what.into()))
+}
+
+fn unfit(what: String) -> GpuError {
+    GpuError::InvalidUsage(UsageError::BindingMismatch(format!(
+        "a pass cannot draw into {what}"
+    )))
 }
 
 impl VulkanCommandList {
@@ -376,10 +333,11 @@ impl VulkanCommandList {
             scope: Scope::Indirect,
             write: false,
         }));
+        let moves = self.order.rest_readable(&self.inner.image_rules);
         let waits = self.order.step(&uses);
         unsafe {
             let device = &self.inner.device;
-            waits.record(device, self.inner.sync2.as_ref(), self.cmd);
+            waits.record(device, self.inner.sync2.as_ref(), self.cmd, &moves);
             device.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::COMPUTE, raw);
             device.cmd_bind_descriptor_sets(
                 self.cmd,
@@ -402,15 +360,119 @@ impl VulkanCommandList {
         Some(layout)
     }
 
-    /// Hands the writes of this list on to later work. Call before the command buffer ends.
+    /// Hands the writes of this list on to later work, and leaves what it drew into at rest. Call
+    /// before the command buffer ends.
     fn close(&mut self) {
         if self.in_pass {
             return;
         }
-        if let Some(barrier) = self.order.close(self.inner.graphics) {
-            let sync2 = self.inner.sync2.as_ref();
-            unsafe { order::record(&self.inner.device, sync2, self.cmd, &[barrier]) };
+        let moves = self.order.rest_all(&self.inner.image_rules);
+        let writes = self.order.close(self.inner.graphics);
+        let sync2 = self.inner.sync2.as_ref();
+        unsafe {
+            order::record(
+                &self.inner.device,
+                sync2,
+                self.cmd,
+                writes.as_slice(),
+                &moves,
+            );
         }
+    }
+
+    /// Everything about the attachment `target` that a pass needs. Checks that it can be drawn
+    /// into as `surface`, and keeps its texture for the work.
+    fn attach(&mut self, target: Target, surface: Surface, load: LoadOp) -> Result<Attached> {
+        let (texture, level, layer) = match target {
+            Target::Texture {
+                texture,
+                level,
+                layer,
+            } => (texture, level, layer),
+            Target::Frame(handle) if surface == Surface::Color => {
+                let frames = self.frames.lock().unwrap();
+                let frame = frames.get(handle).ok_or_else(|| stale(handle, &frames))?;
+                self.drawn_frames.insert(handle);
+                return Ok(Attached {
+                    target,
+                    drawn: frame.drawn(),
+                    found: match load {
+                        LoadOp::Load => frame.layout,
+                        _ => vk::ImageLayout::UNDEFINED,
+                    },
+                    view: frame.view,
+                    extent: frame.extent,
+                });
+            }
+            _ => return Err(unfit("a frame as depth".into())),
+        };
+        let mut textures = self.textures.lock().unwrap();
+        if textures.get(texture).is_none() {
+            return Err(stale(texture, &textures));
+        }
+        let tex = textures.get_mut(texture).expect("looked up just now");
+        let (usage, needed) = match surface {
+            Surface::Depth => (
+                vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+                "DEPTH_STENCIL",
+            ),
+            _ => (vk::ImageUsageFlags::COLOR_ATTACHMENT, "RENDER_TARGET"),
+        };
+        require(tex.usage.contains(usage), "pass target", needed)?;
+        if surface == Surface::Depth && tex.format != DEPTH_FORMAT {
+            return Err(unfit(format!("{:?} as depth", tex.hal_format)));
+        }
+        if tex.depth > 1 || level >= tex.mip_levels || layer >= tex.array_layers {
+            return Err(unfit(format!(
+                "level {level} of layer {layer} of a texture with {} levels, {} layers and depth {}",
+                tex.mip_levels, tex.array_layers, tex.depth
+            )));
+        }
+        let view = tex.draw_view(&self.inner.device, level, layer)?;
+        let part = tex.part(level..level + 1, layer..layer + 1);
+        let vk::Extent3D { width, height, .. } = tex.level_extent(level);
+        let shaders = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::STORAGE;
+        hold(
+            &self.queues.lifetime,
+            &mut self.refs,
+            ListRef::Texture(texture.index()),
+        );
+        Ok(Attached {
+            target,
+            drawn: Drawn {
+                part,
+                surface,
+                read: tex.usage.intersects(shaders),
+            },
+            found: match load {
+                LoadOp::Load => part.rest,
+                _ => vk::ImageLayout::UNDEFINED,
+            },
+            view,
+            extent: vk::Extent2D { width, height },
+        })
+    }
+
+    /// All attachments of a pass, color first, and their size.
+    fn attach_all(&mut self, desc: &RenderPassDesc<'_>) -> Result<(Vec<Attached>, vk::Extent2D)> {
+        let mut all: Vec<Attached> = Vec::with_capacity(desc.color.len() + 1);
+        let color = desc
+            .color
+            .iter()
+            .map(|a| (a.target, Surface::Color, a.load));
+        let depth = desc.depth.map(|a| (a.target, Surface::Depth, a.load));
+        for (target, surface, load) in color.chain(depth) {
+            let next = self.attach(target, surface, load)?;
+            if all.iter().any(|other| other.extent != next.extent) {
+                return Err(recording("render pass attachments differ in size"));
+            }
+            if all.iter().any(|other| other.target == target) {
+                return Err(recording("a render pass draws into the same target twice"));
+            }
+            all.push(next);
+        }
+        let extent = all.first().map(|one| one.extent).unwrap_or_default();
+        Ok((all, extent))
     }
 
     /// The vulkan buffer behind a handle. `None` and the list failed if it is stale, or after an
@@ -445,7 +507,7 @@ impl VulkanCommandList {
         queues: Arc<Queues>,
         cmd: vk::CommandBuffer,
         pipelines: Arc<Mutex<SlotMap<marker::Pipeline, VulkanPipeline>>>,
-        render_targets: Arc<Mutex<SlotMap<marker::RenderTarget, VulkanRenderTarget>>>,
+        frames: Arc<Mutex<SlotMap<marker::RenderTarget, FrameImage>>>,
         textures: Arc<Mutex<SlotMap<marker::Texture, VulkanTexture>>>,
         buffers: Arc<Mutex<SlotMap<marker::Buffer, VulkanBuffer>>>,
         query_pools: Arc<Mutex<SlotMap<marker::QueryPool, VulkanQueryPool>>>,
@@ -458,7 +520,7 @@ impl VulkanCommandList {
             cmd,
             taken: false,
             pipelines,
-            render_targets,
+            frames,
             textures,
             buffers,
             query_pools,
@@ -468,9 +530,7 @@ impl VulkanCommandList {
             current_push_bytes: 0,
             current_vertex_buffers: [None; MAX_VERTEX_BUFFERS],
             current_index_buffer: None,
-            pending_shader_read: [None; MAX_COLOR_ATTACHMENTS],
-            pending_depth_read: None,
-            tracked: Vec::new(),
+            drawn_frames: HashSet::new(),
             error: None,
             in_pass: false,
             checked_buffers: HashSet::new(),
@@ -519,7 +579,7 @@ impl VulkanCommandList {
 
     /// Fails for a command recorded where it can't be.
     fn misplaced(&mut self, what: &str) {
-        self.fail(GpuError::InvalidUsage(UsageError::Recording(what.into())));
+        self.fail(recording(what));
     }
 
     /// Whether a command that belongs in a render pass may record.
@@ -642,443 +702,33 @@ impl VulkanCommandList {
         waits: &[Point],
         frame: Option<(TargetHandle, Handoff)>,
     ) -> Result<Point> {
-        self.close();
-        if let Some((target, _)) = frame {
-            self.transition_to_present(target);
+        if let Some((target, _)) = frame
+            && !self.drawn_frames.contains(&target)
+        {
+            // nothing drew it, but the screen needs it in its layout all the same
+            let frames = self.frames.lock().unwrap();
+            if let Some(shown) = frames.get(target) {
+                self.drawn_frames.insert(target);
+                let first = [(shown.drawn(), shown.layout)];
+                let moves = self.order.draw(&self.inner.image_rules, &first);
+                let sync2 = self.inner.sync2.as_ref();
+                unsafe { order::record(&self.inner.device, sync2, self.cmd, &[], &moves) };
+            }
         }
+        self.close();
         unsafe { self.inner.device.end_command_buffer(self.cmd) }
             .map_err(|e| map_vk_err("vkEndCommandBuffer", e))?;
-        // from here the submit owns `cmd`, unless the targets fail before it
+        // from here the submit owns `cmd`
         self.taken = true;
-        let locks = self.lock_targets().inspect_err(|_| {
-            self.queues.pool(Lane::Main).release(self.cmd);
-        })?;
         let handoff = frame.map(|(_, handoff)| handoff);
-        let both = [locks.fixup.unwrap_or_default(), self.cmd];
-        let cmds = &both[usize::from(locks.fixup.is_none())..];
-        let point = self.queues.submit(Lane::Main, cmds, waits, handoff)?;
-        locks.commit();
+        let point = self.queues.submit(Lane::Main, self.cmd, waits, handoff)?;
+        for &drawn in &self.drawn_frames {
+            if let Some(frame) = self.frames.lock().unwrap().get_mut(drawn) {
+                frame.layout = vk::ImageLayout::PRESENT_SRC_KHR;
+            }
+        }
         self.queues.mark_used(&self.used_buffers(), point);
         Ok(point)
-    }
-
-    /// Index of `target`'s entry, made on first use from the layout shared state shows now.
-    fn track(
-        &mut self,
-        target: TargetHandle,
-        rt: &VulkanRenderTarget,
-        expected: vk::ImageLayout,
-        depth: bool,
-    ) -> usize {
-        if let Some(i) = self.tracked.iter().position(|t| t.target == target) {
-            return i;
-        }
-        self.tracked.push(Tracked {
-            target,
-            image: rt.image,
-            resting: rt.resting,
-            texture: rt.texture,
-            depth,
-            expected,
-            current: expected,
-            sampled: false,
-        });
-        self.tracked.len() - 1
-    }
-
-    /// Locks the tables and records what the shared layouts need before this list runs. Call after
-    /// `take_cmd`, hold across the queue submit, then `commit` or `abort`.
-    fn lock_targets(&self) -> Result<TargetLocks<'_>> {
-        if self.tracked.is_empty() {
-            return Ok(TargetLocks {
-                list: self,
-                held: None,
-                fixup: None,
-            });
-        }
-        let textures = self.textures.lock().unwrap();
-        let targets = self.render_targets.lock().unwrap();
-        let mut fixup: Option<vk::CommandBuffer> = None;
-        let mut recorded = Ok(());
-        for t in &self.tracked {
-            let Some(rt) = targets.get(t.target) else {
-                continue;
-            };
-            let actual = if rt.layout == vk::ImageLayout::UNDEFINED
-                && !t.depth
-                && rt
-                    .texture
-                    .and_then(|h| textures.get(h))
-                    .is_some_and(|tex| tex.is_ready(0, 0))
-            {
-                rt.resting
-            } else {
-                rt.layout
-            };
-            // from UNDEFINED the list's own first barrier already discards
-            if actual == t.expected || t.expected == vk::ImageLayout::UNDEFINED {
-                continue;
-            }
-            let cmd = match fixup {
-                Some(cmd) => cmd,
-                None => match self.queues.pool(Lane::Main).acquire() {
-                    Ok(cmd) => *fixup.insert(cmd),
-                    Err(e) => {
-                        recorded = Err(e);
-                        break;
-                    }
-                },
-            };
-            let barrier = vk::ImageMemoryBarrier {
-                old_layout: actual,
-                new_layout: t.expected,
-                src_access_mask: vk::AccessFlags::MEMORY_WRITE,
-                dst_access_mask: vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
-                image: t.image,
-                subresource_range: if t.depth {
-                    DEPTH_SUBRESOURCE
-                } else {
-                    COLOR_SUBRESOURCE
-                },
-                src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
-                dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
-                ..Default::default()
-            };
-            // a swapchain image is only safe after its acquire wait, at color output
-            let swapchain = t.texture.is_none() && !t.depth;
-            let src_stage = if swapchain {
-                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
-            } else {
-                vk::PipelineStageFlags::ALL_COMMANDS
-            };
-            unsafe {
-                self.inner.device.cmd_pipeline_barrier(
-                    cmd,
-                    src_stage,
-                    vk::PipelineStageFlags::ALL_COMMANDS,
-                    vk::DependencyFlags::empty(),
-                    &[],
-                    &[],
-                    &[barrier],
-                );
-            }
-        }
-        if recorded.is_ok()
-            && let Some(cmd) = fixup
-        {
-            recorded = unsafe { self.inner.device.end_command_buffer(cmd) }
-                .map_err(|e| GpuError::Backend(format!("end fix-up buffer: {e}")));
-        }
-        if let Err(e) = recorded {
-            if let Some(cmd) = fixup {
-                self.queues.pool(Lane::Main).release(cmd);
-            }
-            return Err(e);
-        }
-        Ok(TargetLocks {
-            list: self,
-            held: Some((textures, targets)),
-            fixup,
-        })
-    }
-
-    /// Moves a swapchain target to `PRESENT_SRC_KHR`. Dynamic rendering makes no automatic
-    /// transitions: do this before ending the list for a present.
-    fn transition_to_present(&mut self, target: TargetHandle) {
-        let render_targets = Arc::clone(&self.render_targets);
-        let targets = render_targets.lock().unwrap();
-        let Some(rt) = targets.get(target) else {
-            return;
-        };
-        let i = self.track(target, rt, rt.layout, false);
-        let (image, old) = (rt.image, self.tracked[i].current);
-        drop(targets);
-        if old == vk::ImageLayout::PRESENT_SRC_KHR {
-            return;
-        }
-        let barrier = vk::ImageMemoryBarrier {
-            old_layout: old,
-            new_layout: vk::ImageLayout::PRESENT_SRC_KHR,
-            src_access_mask: vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
-            dst_access_mask: vk::AccessFlags::empty(),
-            image,
-            subresource_range: COLOR_SUBRESOURCE,
-            src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
-            dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
-            ..Default::default()
-        };
-        self.tracked[i].current = vk::ImageLayout::PRESENT_SRC_KHR;
-        unsafe {
-            self.inner.device.cmd_pipeline_barrier(
-                self.cmd,
-                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &[barrier],
-            );
-        }
-    }
-
-    fn transition_color(&self, image: vk::Image, old: vk::ImageLayout, new: vk::ImageLayout) {
-        if old == new {
-            return;
-        }
-        // only a storage target rests in GENERAL: a kernel or a copy may have written it
-        let written = if old == vk::ImageLayout::GENERAL {
-            vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE
-        } else {
-            vk::AccessFlags::empty()
-        };
-        let barrier = vk::ImageMemoryBarrier {
-            old_layout: old,
-            new_layout: new,
-            src_access_mask: written,
-            // a LOAD op reads the target at color output
-            dst_access_mask: vk::AccessFlags::COLOR_ATTACHMENT_READ
-                | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
-            image,
-            subresource_range: COLOR_SUBRESOURCE,
-            src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
-            dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
-            ..Default::default()
-        };
-        // a swapchain image is acquired with a semaphore waited at color output, and a target
-        // sampled earlier on the queue must not be written before those reads finish
-        let readers = if old == vk::ImageLayout::UNDEFINED {
-            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
-        } else {
-            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
-                | vk::PipelineStageFlags::FRAGMENT_SHADER
-                | vk::PipelineStageFlags::COMPUTE_SHADER
-                | vk::PipelineStageFlags::TRANSFER
-        };
-        unsafe {
-            self.inner.device.cmd_pipeline_barrier(
-                self.cmd,
-                readers,
-                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &[barrier],
-            );
-        }
-    }
-
-    /// Transitions to the resting layout (`SHADER_READ_ONLY_OPTIMAL` for sampled)
-    /// for `sample_after`.
-    ///
-    /// Shaders and copies read it next, and kernels may write a storage target.
-    fn transition_to_shader_read(&self, image: vk::Image, resting: vk::ImageLayout) {
-        let mut users = vk::AccessFlags::SHADER_READ | vk::AccessFlags::TRANSFER_READ;
-        if resting == vk::ImageLayout::GENERAL {
-            users |= vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE;
-        }
-        let barrier = vk::ImageMemoryBarrier {
-            old_layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-            new_layout: resting,
-            src_access_mask: vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
-            dst_access_mask: users,
-            image,
-            subresource_range: COLOR_SUBRESOURCE,
-            src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
-            dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
-            ..Default::default()
-        };
-        unsafe {
-            self.inner.device.cmd_pipeline_barrier(
-                self.cmd,
-                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-                vk::PipelineStageFlags::FRAGMENT_SHADER
-                    | vk::PipelineStageFlags::COMPUTE_SHADER
-                    | vk::PipelineStageFlags::TRANSFER,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &[barrier],
-            );
-        }
-    }
-
-    /// A depth texture drawn into, to its sampled layout: shaders read it next.
-    fn depth_to_shader_read(&self, image: vk::Image, resting: vk::ImageLayout) {
-        let barrier = vk::ImageMemoryBarrier {
-            old_layout: vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
-            new_layout: resting,
-            src_access_mask: vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
-            dst_access_mask: vk::AccessFlags::SHADER_READ,
-            image,
-            subresource_range: DEPTH_SUBRESOURCE,
-            src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
-            dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
-            ..Default::default()
-        };
-        unsafe {
-            self.inner.device.cmd_pipeline_barrier(
-                self.cmd,
-                vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
-                    | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
-                vk::PipelineStageFlags::VERTEX_SHADER
-                    | vk::PipelineStageFlags::FRAGMENT_SHADER
-                    | vk::PipelineStageFlags::COMPUTE_SHADER,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &[barrier],
-            );
-        }
-    }
-
-    fn transition_depth(&self, image: vk::Image, old: vk::ImageLayout, new: vk::ImageLayout) {
-        if old == new {
-            return;
-        }
-        // a depth texture sampled before: wait for those reads before drawing over it
-        let after_reads = old != vk::ImageLayout::UNDEFINED;
-        let src_stage = if after_reads {
-            vk::PipelineStageFlags::VERTEX_SHADER
-                | vk::PipelineStageFlags::FRAGMENT_SHADER
-                | vk::PipelineStageFlags::COMPUTE_SHADER
-        } else {
-            vk::PipelineStageFlags::TOP_OF_PIPE
-        };
-        let barrier = vk::ImageMemoryBarrier {
-            old_layout: old,
-            new_layout: new,
-            src_access_mask: vk::AccessFlags::empty(),
-            // a LOAD op reads the target in the fragment tests
-            dst_access_mask: vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
-                | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
-            image,
-            subresource_range: DEPTH_SUBRESOURCE,
-            src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
-            dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
-            ..Default::default()
-        };
-        unsafe {
-            self.inner.device.cmd_pipeline_barrier(
-                self.cmd,
-                src_stage,
-                vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
-                    | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &[barrier],
-            );
-        }
-    }
-    /// Per color attachment new to this list: uploaded to since the layout was last tracked. Read
-    /// with one lock at a time.
-    fn uploaded_targets(&self, color: &[ColorAttachment]) -> [bool; MAX_COLOR_ATTACHMENTS] {
-        let mut backing = [None; MAX_COLOR_ATTACHMENTS];
-        {
-            let targets = self.render_targets.lock().unwrap();
-            for (slot, att) in color.iter().enumerate() {
-                if self.tracked.iter().any(|t| t.target == att.target) {
-                    continue;
-                }
-                backing[slot] = targets
-                    .get(att.target)
-                    .filter(|rt| rt.layout == vk::ImageLayout::UNDEFINED)
-                    .and_then(|rt| rt.texture);
-            }
-        }
-        let mut uploaded = [false; MAX_COLOR_ATTACHMENTS];
-        if backing.iter().any(Option::is_some) {
-            let textures = self.textures.lock().unwrap();
-            for (slot, texture) in backing.into_iter().enumerate() {
-                uploaded[slot] = texture
-                    .and_then(|t| textures.get(t))
-                    .is_some_and(|tex| tex.is_ready(0, 0));
-            }
-        }
-        uploaded
-    }
-
-    /// `None` for a stale handle.
-    fn color_attachment_info(
-        &mut self,
-        targets: &SlotMap<marker::RenderTarget, VulkanRenderTarget>,
-        att: &ColorAttachment,
-        uploaded: bool,
-    ) -> Option<(vk::RenderingAttachmentInfo<'static>, vk::Extent2D)> {
-        let rt = targets.get(att.target)?;
-        let expected = if uploaded && rt.layout == vk::ImageLayout::UNDEFINED {
-            rt.resting
-        } else {
-            rt.layout
-        };
-        // a Load from UNDEFINED wants the content: the submit moves the image in its fix-up
-        let deferred = expected == vk::ImageLayout::UNDEFINED
-            && matches!(att.load, LoadOp::Load)
-            && !self.tracked.iter().any(|t| t.target == att.target);
-        let expected = if deferred {
-            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
-        } else {
-            expected
-        };
-        let i = self.track(att.target, rt, expected, false);
-        if !deferred {
-            self.transition_color(
-                rt.image,
-                self.tracked[i].current,
-                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-            );
-        }
-        self.tracked[i].current = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
-        let (load_op, clear_value) = color_load_op(att.load);
-        Some((
-            vk::RenderingAttachmentInfo {
-                image_view: rt.view,
-                image_layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                load_op,
-                store_op: store_op(att.store),
-                clear_value,
-                ..Default::default()
-            },
-            rt.extent,
-        ))
-    }
-
-    /// `None` for a stale handle.
-    fn depth_attachment_info(
-        &mut self,
-        targets: &SlotMap<marker::RenderTarget, VulkanRenderTarget>,
-        att: &DepthAttachment,
-    ) -> Option<(vk::RenderingAttachmentInfo<'static>, vk::Extent2D)> {
-        let rt = targets.get(att.target)?;
-        let deferred = rt.layout == vk::ImageLayout::UNDEFINED
-            && matches!(att.load, LoadOp::Load)
-            && !self.tracked.iter().any(|t| t.target == att.target);
-        let expected = if deferred {
-            vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL
-        } else {
-            rt.layout
-        };
-        let i = self.track(att.target, rt, expected, true);
-        if !deferred {
-            self.transition_depth(
-                rt.image,
-                self.tracked[i].current,
-                vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
-            );
-        }
-        self.tracked[i].current = vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL;
-        let (load_op, clear_value) = depth_load_op(att.load);
-        Some((
-            vk::RenderingAttachmentInfo {
-                image_view: rt.view,
-                image_layout: vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL,
-                load_op,
-                store_op: store_op(att.store),
-                clear_value,
-                ..Default::default()
-            },
-            rt.extent,
-        ))
     }
 }
 
@@ -1201,97 +851,30 @@ impl RenderCommands for VulkanCommandList {
             ));
             return;
         }
-        // every attachment live and one size, before anything is recorded
-        {
-            let targets = self.render_targets.lock().unwrap();
-            let mut extent = None;
-            let handles = desc
-                .color
-                .iter()
-                .map(|a| a.target)
-                .chain(desc.depth.map(|d| d.target));
-            for handle in handles {
-                let Some(rt) = targets.get(handle) else {
-                    let error = stale(handle, &targets);
-                    drop(targets);
-                    self.fail(error);
-                    return;
-                };
-                let size = (rt.extent.width, rt.extent.height);
-                if *extent.get_or_insert(size) != size {
-                    drop(targets);
-                    self.misplaced("render pass attachments differ in size");
-                    return;
-                }
+        // every attachment checked before anything is recorded
+        let (attached, extent) = match self.attach_all(desc) {
+            Ok(all) => all,
+            Err(error) => {
+                self.fail(error);
+                return;
             }
-        }
+        };
+        let rules = self.inner.image_rules;
+        let info = |one: &Attached, (load_op, clear_value), store| vk::RenderingAttachmentInfo {
+            image_view: one.view,
+            image_layout: one.drawn.layout(&rules),
+            load_op,
+            store_op: store_op(store),
+            clear_value,
+            ..Default::default()
+        };
         let mut color_attachments = [vk::RenderingAttachmentInfo::default(); MAX_COLOR_ATTACHMENTS];
-        let mut pending_shader_read = [None; MAX_COLOR_ATTACHMENTS];
-        let mut extent = vk::Extent2D::default();
         let count = desc.color.len();
-        let uploaded = self.uploaded_targets(desc.color);
-        let render_targets = Arc::clone(&self.render_targets);
-        let targets = render_targets.lock().unwrap();
-        for (i, att) in desc.color.iter().enumerate() {
-            match self.color_attachment_info(&targets, att, uploaded[i]) {
-                Some((info, e)) => {
-                    color_attachments[i] = info;
-                    extent = e;
-                }
-                // destroyed since the check above
-                None => {
-                    let error = stale(att.target, &targets);
-                    drop(targets);
-                    self.fail(error);
-                    return;
-                }
-            }
-            if att.sample_after {
-                pending_shader_read[i] = Some(att.target);
-            }
+        for ((slot, one), att) in color_attachments.iter_mut().zip(&attached).zip(desc.color) {
+            *slot = info(one, color_load_op(att.load), att.store);
         }
-        self.pending_shader_read = pending_shader_read;
-
-        let depth_info = desc
-            .depth
-            .and_then(|d| self.depth_attachment_info(&targets, &d));
-        self.pending_depth_read = desc
-            .depth
-            .filter(|d| targets.get(d.target).is_some_and(|rt| rt.texture.is_some()))
-            .map(|d| d.target);
-        if let Some((_, e)) = &depth_info {
-            extent = *e;
-        }
-        let backing: Vec<TextureHandle> = desc
-            .color
-            .iter()
-            .map(|att| att.target)
-            .chain(desc.depth.map(|d| d.target))
-            .filter_map(|target| targets.get(target)?.texture)
-            .collect();
-        let depth_stale = depth_info
-            .is_none()
-            .then(|| desc.depth.map(|d| d.target))
-            .flatten();
-        let depth_error = depth_stale.map(|t| stale(t, &targets));
-        drop(targets);
-        if let Some(error) = depth_error {
-            self.fail(error);
-            return;
-        }
-        if !backing.is_empty() {
-            let textures = self.textures.lock().unwrap();
-            for texture in backing {
-                if textures.get(texture).is_some() {
-                    hold(
-                        &self.queues.lifetime,
-                        &mut self.refs,
-                        ListRef::Texture(texture.index()),
-                    );
-                }
-            }
-        }
-
+        let depth = desc.depth.as_ref().zip(attached.last());
+        let depth_info = depth.map(|(att, one)| info(one, depth_load_op(att.load), att.store));
         let rendering_info = vk::RenderingInfo {
             render_area: vk::Rect2D {
                 offset: vk::Offset2D { x: 0, y: 0 },
@@ -1300,9 +883,11 @@ impl RenderCommands for VulkanCommandList {
             layer_count: 1,
             color_attachment_count: count as u32,
             p_color_attachments: color_attachments.as_ptr(),
-            p_depth_attachment: depth_info.as_ref().map_or(ptr::null(), |(info, _)| info),
+            p_depth_attachment: depth_info.as_ref().map_or(ptr::null(), |info| info),
             ..Default::default()
         };
+        let targets: Vec<_> = attached.iter().map(|one| (one.drawn, one.found)).collect();
+        let moves = self.order.draw(&rules, &targets);
         // what the pass uses is not known yet, so it waits for all work before it
         let waits = self.order.wait(&[Use {
             key: Key::Any,
@@ -1310,7 +895,12 @@ impl RenderCommands for VulkanCommandList {
             write: true,
         }]);
         unsafe {
-            waits.record(&self.inner.device, self.inner.sync2.as_ref(), self.cmd);
+            waits.record(
+                &self.inner.device,
+                self.inner.sync2.as_ref(),
+                self.cmd,
+                &moves,
+            );
             self.inner
                 .dynamic_rendering
                 .cmd_begin_rendering(self.cmd, &rendering_info);
@@ -1566,7 +1156,7 @@ impl RenderCommands for VulkanCommandList {
             return;
         };
         let stride = if stride == 0 {
-            mem::size_of::<vk::DrawIndirectCommand>() as u32
+            size_of::<vk::DrawIndirectCommand>() as u32
         } else {
             stride
         };
@@ -1601,7 +1191,7 @@ impl RenderCommands for VulkanCommandList {
             return;
         };
         let stride = if stride == 0 {
-            mem::size_of::<vk::DrawIndexedIndirectCommand>() as u32
+            size_of::<vk::DrawIndexedIndirectCommand>() as u32
         } else {
             stride
         };
@@ -1640,7 +1230,7 @@ impl RenderCommands for VulkanCommandList {
             return;
         };
         let stride = if stride == 0 {
-            mem::size_of::<vk::DrawIndirectCommand>() as u32
+            size_of::<vk::DrawIndirectCommand>() as u32
         } else {
             stride
         };
@@ -1676,7 +1266,7 @@ impl RenderCommands for VulkanCommandList {
             return;
         };
         let stride = if stride == 0 {
-            mem::size_of::<vk::DrawIndexedIndirectCommand>() as u32
+            size_of::<vk::DrawIndexedIndirectCommand>() as u32
         } else {
             stride
         };
@@ -1782,24 +1372,703 @@ impl RenderCommands for VulkanCommandList {
             scope: Scope::Draw,
             write: self.pass_writes,
         }]);
-        let pending = mem::replace(&mut self.pending_shader_read, [None; MAX_COLOR_ATTACHMENTS]);
-        if let Some(i) = self
-            .pending_depth_read
-            .take()
-            .and_then(|t| self.tracked.iter().position(|e| e.target == t))
-        {
-            let (image, resting) = (self.tracked[i].image, self.tracked[i].resting);
-            self.tracked[i].current = resting;
-            self.tracked[i].sampled = true;
-            self.depth_to_shader_read(image, resting);
-        }
-        for target in pending.into_iter().flatten() {
-            if let Some(i) = self.tracked.iter().position(|e| e.target == target) {
-                let (image, resting) = (self.tracked[i].image, self.tracked[i].resting);
-                self.tracked[i].current = resting;
-                self.tracked[i].sampled = true;
-                self.transition_to_shader_read(image, resting);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod zsl_parity_tests {
+    //! Runs the same ZSL shaders and checks the same expected pixels as the `zengpu-metal`
+    //! graphics tests.
+
+    use crate::{VulkanDevice, VulkanInstance};
+    use std::{ops::Range, time::Duration};
+    use zengpu_hal::{
+        Bindings, BufferDesc, BufferUsage, ColorAttachment, ColorTargetState, CullMode, DepthState,
+        DeviceRequest, DispatchOp, Format, FrontFace, GpuDevice, GraphicsDevice,
+        GraphicsPipelineDesc, LoadOp, MemoryUsage, Op, PipelineHandle, Point, PrimitiveTopology,
+        Queue, RasterState, RenderCommands, RenderPassDesc, SamplerDesc, Scalar, TexDim,
+        TextureDesc, TextureHandle, TextureRegion, TextureUsage, TextureWrite, Viewport,
+        ViewportScissor,
+    };
+    use zengpu_shader::{ZslShader, zsl_shader};
+
+    fn open() -> Option<VulkanDevice> {
+        VulkanInstance::new_with_surface()
+            .ok()?
+            .request_graphics_adapter()?
+            .open_graphics(DeviceRequest::default())
+            .ok()
+    }
+
+    /// A square texture the tests draw into.
+    struct Canvas {
+        texture: TextureHandle,
+        size: u32,
+    }
+
+    fn canvas(dev: &VulkanDevice, size: u32) -> Canvas {
+        let texture = dev
+            .create_texture(TextureDesc {
+                width: size,
+                height: size,
+                depth: 1,
+                format: Format::Rgba8Unorm,
+                usage: TextureUsage::RENDER_TARGET | TextureUsage::TRANSFER_SRC,
+                samples: 1,
+                dimension: TexDim::D2,
+                mip_levels: 1,
+                array_layers: 1,
+            })
+            .expect("canvas");
+        Canvas { texture, size }
+    }
+
+    fn read_pixels(dev: &VulkanDevice, canvas: &Canvas) -> Vec<[u8; 4]> {
+        let len = u64::from(canvas.size * canvas.size * 4);
+        let buf = dev
+            .create_buffer(BufferDesc {
+                size: len,
+                usage: BufferUsage::READBACK | BufferUsage::TRANSFER_DST,
+                memory: MemoryUsage::Readback,
+            })
+            .expect("readback buffer");
+        dev.copy_texture_to_buffer(canvas.texture, buf)
+            .expect("copy");
+        let raw = dev.read_buffer(buf, 0, len).expect("read");
+        dev.destroy_buffer(buf);
+        raw.as_chunks::<4>().0.to_vec()
+    }
+
+    fn pipeline(dev: &VulkanDevice, vs: &ZslShader, fs: &ZslShader) -> PipelineHandle {
+        raster_pipeline(dev, vs, fs, RasterState::default())
+    }
+
+    fn raster_pipeline(
+        dev: &VulkanDevice,
+        vs: &ZslShader,
+        fs: &ZslShader,
+        raster: RasterState,
+    ) -> PipelineHandle {
+        let v = dev
+            .create_shader(vs.spirv_desc().unwrap())
+            .expect("vertex shader");
+        let f = dev
+            .create_shader(fs.spirv_desc().unwrap())
+            .expect("fragment shader");
+        dev.create_graphics_pipeline(GraphicsPipelineDesc {
+            vertex_shader: v,
+            fragment_shader: f,
+            vertex_layouts: &[],
+            topology: PrimitiveTopology::TriangleList,
+            color_targets: &[ColorTargetState {
+                format: Format::Rgba8Unorm,
+                blend: None,
+            }],
+            depth_format: None,
+            depth: DepthState::default(),
+            stencil: None,
+            raster,
+            samples: 1,
+        })
+        .expect("pipeline")
+    }
+
+    fn draw(
+        dev: &VulkanDevice,
+        target: &Canvas,
+        p: PipelineHandle,
+        bindings: Bindings<'_>,
+    ) -> Vec<[u8; 4]> {
+        draw_ranges(dev, target, p, bindings, 0..6, 0..1)
+    }
+
+    fn draw_ranges(
+        dev: &VulkanDevice,
+        target: &Canvas,
+        p: PipelineHandle,
+        bindings: Bindings<'_>,
+        vertices: Range<u32>,
+        instances: Range<u32>,
+    ) -> Vec<[u8; 4]> {
+        let mut cmd = dev.create_command_list().expect("list");
+        cmd.begin_render_pass(&RenderPassDesc {
+            color: &[ColorAttachment {
+                target: target.texture.into(),
+                load: LoadOp::clear_rgb(0.0, 0.0, 0.0),
+                store: true,
+            }],
+            depth: None,
+        });
+        cmd.set_pipeline(p);
+        cmd.set_viewport_scissor(ViewportScissor {
+            viewport: Viewport {
+                x: 0.0,
+                y: 0.0,
+                width: target.size as f32,
+                height: target.size as f32,
+                min_depth: 0.0,
+                max_depth: 1.0,
+            },
+            scissor: None,
+        });
+        cmd.bind(bindings);
+        cmd.draw(vertices, instances);
+        cmd.end_render_pass();
+        dev.run_list(cmd).expect("submit");
+        read_pixels(dev, target)
+    }
+
+    #[test]
+    fn a_batch_writes_what_a_list_drew_from_only_after_the_draws() {
+        let _guard = crate::test_gpu_lock();
+        const QUAD_VS: ZslShader = zsl_shader!(
+            vertex vs(vi: vertex_index) -> f32x4 {
+                let corner = f32x2(f32((26 >> vi) & 1), f32((52 >> vi) & 1))
+                f32x4(corner * 2.0 - 1.0, 0.0, 1.0)
             }
+        );
+        const SLOW_FS: ZslShader = zsl_shader!(
+            fragment fs(shade: device buffer<f32>) -> f32x4 {
+                let low = 1.0
+                for i in 0..4000 { low = min(low, shade[i & 63]) }
+                f32x4(low, 0.0, 0.0, 1.0)
+            }
+        );
+        const FILL: ZslShader = zsl_shader!(
+            push P { value: f32 }
+            @workgroup_size(64)
+            kernel fill(out: device mut buffer<f32>, p: P, id: global_id) { out[id.x] = p.value }
+        );
+        let Some(dev) = open() else { return };
+        const SIZE: u32 = 256;
+        let target = canvas(&dev, SIZE);
+        let p = pipeline(&dev, &QUAD_VS, &SLOW_FS);
+        let fill = FILL.compute_pipeline(&dev).expect("kernel");
+        let shade = dev
+            .create_buffer(BufferDesc {
+                size: 256,
+                usage: BufferUsage::STORAGE,
+                memory: MemoryUsage::GpuOnly,
+            })
+            .expect("buffer");
+        let slots = [shade.index()];
+        let set = |value: f32| {
+            let scalars = [Scalar::F32(value)];
+            let op = Op::Dispatch(DispatchOp {
+                pipeline: fill,
+                bindings: Bindings {
+                    buffers: &slots,
+                    scalars: &scalars,
+                    ..Default::default()
+                },
+                grid: [1, 1, 1],
+            });
+            dev.submit(Queue::Main, &[op], &[]).expect("fill")
+        };
+        set(1.0);
+        let mut cmd = dev.create_command_list().expect("list");
+        cmd.begin_render_pass(&RenderPassDesc {
+            color: &[ColorAttachment {
+                target: target.texture.into(),
+                load: LoadOp::clear_rgb(0.0, 0.0, 0.0),
+                store: true,
+            }],
+            depth: None,
+        });
+        cmd.set_pipeline(p);
+        cmd.bind(Bindings {
+            buffers: &slots,
+            ..Default::default()
+        });
+        cmd.draw(0..6, 0..1);
+        cmd.end_render_pass();
+        dev.submit_list(cmd, &[]).expect("submit");
+        let done = set(0.0);
+        dev.wait(done, Duration::from_secs(10)).expect("wait");
+        assert!(read_pixels(&dev, &target).iter().all(|p| p[0] == 255));
+        dev.destroy_buffer(shade);
+        dev.destroy_pipeline(p);
+        dev.destroy_pipeline(fill);
+    }
+
+    #[test]
+    fn submitted_work_runs_in_order_without_waiting() {
+        let _guard = crate::test_gpu_lock();
+        const QUAD_VS: ZslShader = zsl_shader!(
+            vertex vs(vi: vertex_index) -> f32x4 {
+                let corner = f32x2(f32((26 >> vi) & 1), f32((52 >> vi) & 1))
+                f32x4(corner * 2.0 - 1.0, 0.0, 1.0)
+            }
+        );
+        const COLOR_FS: ZslShader = zsl_shader!(
+            push P { r: f32, g: f32 }
+            fragment fs(c: P) -> f32x4 { f32x4(c.r, c.g, 0.0, 1.0) }
+        );
+        let Some(dev) = open() else { return };
+        let target = canvas(&dev, 4);
+        let p = pipeline(&dev, &QUAD_VS, &COLOR_FS);
+        let fill = |r: f32, g: f32| {
+            let mut cmd = dev.create_command_list().expect("list");
+            cmd.begin_render_pass(&RenderPassDesc {
+                color: &[ColorAttachment {
+                    target: target.texture.into(),
+                    load: LoadOp::clear_rgb(0.0, 0.0, 0.0),
+                    store: true,
+                }],
+                depth: None,
+            });
+            cmd.set_pipeline(p);
+            cmd.set_viewport_scissor(ViewportScissor {
+                viewport: Viewport {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 4.0,
+                    height: 4.0,
+                    min_depth: 0.0,
+                    max_depth: 1.0,
+                },
+                scissor: None,
+            });
+            cmd.bind(Bindings {
+                scalars: &[Scalar::F32(r), Scalar::F32(g)],
+                ..Default::default()
+            });
+            cmd.draw(0..6, 0..1);
+            cmd.end_render_pass();
+            dev.submit_list(cmd, &[]).expect("submit")
+        };
+        let points: Vec<Point> = (0..8).map(|_| fill(1.0, 0.0)).collect();
+        assert!(points.is_sorted_by_key(|point| point.value()));
+        dev.wait(points[3], Duration::from_secs(10)).expect("wait");
+        assert!(dev.is_done(points[0]).expect("done"));
+        assert!(dev.queues.open_count() <= 4);
+        fill(0.0, 1.0);
+        // the copy goes on the queue after them, so it sees the last one
+        let px = read_pixels(&dev, &target);
+        assert!(px.iter().all(|px| *px == [0, 255, 0, 255]), "{px:?}");
+        dev.wait_idle().expect("idle");
+        assert_eq!(dev.queues.open_count(), 0);
+        fill(1.0, 1.0);
+        dev.wait_idle().expect("idle");
+        fill(1.0, 1.0);
+        // the earlier one was done, the next submit took it back
+        assert_eq!(dev.queues.open_count(), 1);
+    }
+
+    const RED_FS: ZslShader = zsl_shader!(
+        fragment fs() -> f32x4 { f32x4(1.0, 0.0, 0.0, 1.0) }
+    );
+
+    #[test]
+    fn reversed_draw_ranges_draw_nothing() {
+        let _guard = crate::test_gpu_lock();
+        const FULL: ZslShader = zsl_shader!(
+            vertex vs(vi: vertex_index) -> f32x4 {
+                let corner = f32x2(f32((26 >> vi) & 1), f32((52 >> vi) & 1))
+                f32x4(corner * 2.0 - 1.0, 0.0, 1.0)
+            }
+        );
+        let Some(dev) = open() else { return };
+        let target = canvas(&dev, 4);
+        let p = pipeline(&dev, &FULL, &RED_FS);
+        let (lo, hi) = (0, 6);
+        for (vertices, instances) in [(hi..lo, 0..1), (lo..hi, hi..lo)] {
+            let px = draw_ranges(&dev, &target, p, Bindings::default(), vertices, instances);
+            assert!(px.iter().all(|p| *p == [0, 0, 0, 255]), "{px:?}");
         }
+    }
+
+    #[test]
+    fn clip_space_y_points_up() {
+        let _guard = crate::test_gpu_lock();
+        const TOP_HALF: ZslShader = zsl_shader!(
+            vertex vs(vi: vertex_index) -> f32x4 {
+                let corner = f32x2(f32((26 >> vi) & 1), f32((52 >> vi) & 1))
+                f32x4(corner.x * 2.0 - 1.0, corner.y, 0.0, 1.0)
+            }
+        );
+        let Some(dev) = open() else { return };
+        let target = canvas(&dev, 4);
+        let p = pipeline(&dev, &TOP_HALF, &RED_FS);
+        let px = draw(&dev, &target, p, Bindings::default());
+        for (i, p) in px.iter().enumerate() {
+            let want = if i / 4 < 2 {
+                [255, 0, 0, 255]
+            } else {
+                [0, 0, 0, 255]
+            };
+            assert_eq!(*p, want, "pixel {i} (row {})", i / 4);
+        }
+    }
+
+    #[test]
+    fn front_faces_are_told_by_their_turn_on_screen() {
+        let _guard = crate::test_gpu_lock();
+        // bottom left, bottom right, top left
+        const COUNTER_CLOCKWISE: ZslShader = zsl_shader!(
+            vertex vs(vi: vertex_index) -> f32x4 {
+                f32x4(f32(vi & 1) * 4.0 - 1.0, f32(vi >> 1) * 4.0 - 1.0, 0.0, 1.0)
+            }
+        );
+        let Some(dev) = open() else { return };
+        let target = canvas(&dev, 4);
+        for (front_face, want) in [
+            (FrontFace::Ccw, [255, 0, 0, 255]),
+            (FrontFace::Cw, [0, 0, 0, 255]),
+        ] {
+            let raster = RasterState {
+                cull: CullMode::Back,
+                front_face,
+                ..Default::default()
+            };
+            let p = raster_pipeline(&dev, &COUNTER_CLOCKWISE, &RED_FS, raster);
+            let px = draw_ranges(&dev, &target, p, Bindings::default(), 0..3, 0..1);
+            assert!(px.iter().all(|p| *p == want), "{front_face:?}: {px:?}");
+        }
+    }
+
+    #[test]
+    fn scalars_come_before_buffer_indices_in_the_push_block() {
+        let _guard = crate::test_gpu_lock();
+        const FROM_BUFFER_VS: ZslShader = zsl_shader!(
+            push P { other: u32 }
+            vertex vs(vi: vertex_index, b: device buffer<f32>, c: P) -> (f32x4, f32x3) {
+                let corner = f32x2(f32((26 >> vi) & 1), f32((52 >> vi) & 1))
+                (f32x4(corner * 2.0 - 1.0, 0.0, 1.0), f32x3(b[0], f32(c.other), b[1]))
+            }
+        );
+        const COLOR_FS: ZslShader = zsl_shader!(
+            fragment fs(@location(0) color: f32x3) -> f32x4 { color.extend(1.0) }
+        );
+        let Some(dev) = open() else { return };
+        let filled = |values: [f32; 2]| {
+            let buffer = dev
+                .create_buffer(BufferDesc {
+                    size: 8,
+                    usage: BufferUsage::STORAGE,
+                    memory: MemoryUsage::Upload,
+                })
+                .expect("buffer");
+            let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+            dev.write_buffer(buffer, 0, &bytes).expect("write");
+            buffer
+        };
+        let (wrong, right) = (filled([0.0, 0.0]), filled([1.0, 1.0]));
+        let target = canvas(&dev, 4);
+        let p = pipeline(&dev, &FROM_BUFFER_VS, &COLOR_FS);
+        // the scalar is the other buffer's slot, so mixing the two up reads it, valid but wrong
+        let px = draw(
+            &dev,
+            &target,
+            p,
+            Bindings {
+                buffers: &[right.index()],
+                scalars: &[Scalar::U32(wrong.index())],
+                ..Default::default()
+            },
+        );
+        let green = (wrong.index() as f32).min(1.0);
+        let want = [255, (green * 255.0) as u8, 255, 255];
+        assert!(px.iter().all(|p| *p == want), "{px:?} {want:?}");
+    }
+
+    #[test]
+    fn stages_read_their_own_buffers_and_shared_scalars() {
+        let _guard = crate::test_gpu_lock();
+        // buffer slot 0 is `a` in the vertex stage and `b` in the fragment stage, slot 1 is `k`
+        const BUFFERS_VS: ZslShader = zsl_shader!(
+            push P { scale: f32, tint: f32 }
+            vertex vs(vi: vertex_index, a: device buffer<f32>, p: P) -> (f32x4, f32x3) {
+                let corner = f32x2(f32((26 >> vi) & 1), f32((52 >> vi) & 1))
+                (f32x4(corner * 2.0 - 1.0, 0.0, 1.0), f32x3(a[0] * p.scale, 0.0, 0.0))
+            }
+        );
+        const BUFFERS_FS: ZslShader = zsl_shader!(
+            push P { scale: f32, tint: f32 }
+            fragment fs(@location(0) v: f32x3, b: device buffer<u32>, k: device buffer<f32>, p: P) -> f32x4 {
+                f32x4(v.x, f32(b[1]) * 0.1, k[0] * p.tint, 1.0)
+            }
+        );
+        let Some(dev) = open() else { return };
+        let upload = |bytes: Vec<u8>| {
+            let buffer = dev
+                .create_buffer(BufferDesc {
+                    size: bytes.len() as u64,
+                    usage: BufferUsage::STORAGE,
+                    memory: MemoryUsage::Upload,
+                })
+                .expect("buffer");
+            dev.write_buffer(buffer, 0, &bytes).expect("write");
+            buffer
+        };
+        // a[0] = 1.0 as f32, b[1] = 5 as u32, k[0] = 0.5
+        let x = upload([1.0f32.to_le_bytes(), 5u32.to_le_bytes()].concat());
+        let y = upload(0.5f32.to_le_bytes().to_vec());
+        let target = canvas(&dev, 4);
+        let p = pipeline(&dev, &BUFFERS_VS, &BUFFERS_FS);
+        // scale 0.5 gives red 0.5, tint 0.75 gives blue 0.5 * 0.75
+        let px = draw(
+            &dev,
+            &target,
+            p,
+            Bindings {
+                buffers: &[x.index(), y.index()],
+                scalars: &[Scalar::F32(0.5), Scalar::F32(0.75)],
+                ..Default::default()
+            },
+        );
+        let want: [u8; 4] = [128, 128, 96, 255];
+        for px in &px {
+            let close = px
+                .iter()
+                .zip(want)
+                .all(|(a, b)| (i32::from(*a) - i32::from(b)).abs() <= 2);
+            assert!(close, "{px:?} {want:?}");
+        }
+    }
+
+    #[test]
+    fn texture_indices_follow_scalars_in_the_push_block() {
+        let _guard = crate::test_gpu_lock();
+        const QUAD_VS: ZslShader = zsl_shader!(
+            vertex vs(vi: vertex_index) -> (f32x4, f32x2) {
+                let corner = f32x2(f32((26 >> vi) & 1), f32((52 >> vi) & 1))
+                (f32x4(corner * f32x2(2.0, -2.0) + f32x2(-1.0, 1.0), 0.0, 1.0), corner)
+            }
+        );
+        const TINTED_FS: ZslShader = zsl_shader!(
+            push P { tint: f32x2, slot: u32 }
+            fragment fs(@location(0) uv: f32x2, tex: textures, p: P) -> f32x4 {
+                tex[p.slot].sample(uv) * f32x4(p.tint.x, p.tint.y, 1.0, 1.0)
+            }
+        );
+        let Some(dev) = open() else { return };
+        let src: TextureHandle = dev
+            .create_texture(TextureDesc {
+                width: 1,
+                height: 1,
+                depth: 1,
+                format: Format::Rgba8Unorm,
+                usage: TextureUsage::SAMPLED | TextureUsage::TRANSFER_DST,
+                samples: 1,
+                dimension: TexDim::D2,
+                mip_levels: 1,
+                array_layers: 1,
+            })
+            .expect("texture");
+        dev.upload_texture_data(src, &[255, 255, 255, 255])
+            .expect("upload");
+        let sampler = dev.create_sampler(SamplerDesc::default()).expect("sampler");
+        let slot = dev.bind_texture(src, sampler).expect("slot");
+        let target = canvas(&dev, 2);
+        let p = pipeline(&dev, &QUAD_VS, &TINTED_FS);
+        let scalars = [Scalar::F32(1.0), Scalar::F32(0.0)];
+        let px = draw(
+            &dev,
+            &target,
+            p,
+            Bindings {
+                buffers: &[],
+                textures: &[slot],
+                images: &[],
+                scalars: &scalars,
+            },
+        );
+        assert!(px.iter().all(|p| *p == [255, 0, 255, 255]), "{px:?}");
+    }
+
+    const LAYER_SIZE: u32 = 4;
+
+    fn copyable() -> TextureUsage {
+        TextureUsage::SAMPLED | TextureUsage::TRANSFER_DST | TextureUsage::TRANSFER_SRC
+    }
+
+    fn layer_texture(dev: &VulkanDevice, layers: u32, usage: TextureUsage) -> TextureHandle {
+        dev.create_texture(TextureDesc {
+            width: LAYER_SIZE,
+            height: LAYER_SIZE,
+            depth: 1,
+            format: Format::Rgba8Unorm,
+            usage,
+            samples: 1,
+            dimension: TexDim::D2,
+            mip_levels: 1,
+            array_layers: layers,
+        })
+        .expect("array texture")
+    }
+
+    fn layer_color(layer: u32) -> [u8; 4] {
+        let l = layer as u8;
+        [l * 15 + 10, 250 - l * 10, l * 7, 255]
+    }
+
+    /// Queues one flat-colour write per layer and sends them.
+    fn write_layers(dev: &VulkanDevice, texture: TextureHandle, layers: Range<u32>) {
+        let texels: Vec<Vec<u8>> = layers
+            .clone()
+            .map(|l| layer_color(l).repeat((LAYER_SIZE * LAYER_SIZE) as usize))
+            .collect();
+        for (layer, data) in layers.zip(&texels) {
+            dev.queue_texture_writes(&[TextureWrite {
+                texture,
+                region: TextureRegion {
+                    layer,
+                    ..TextureRegion::rect(0, 0, LAYER_SIZE, LAYER_SIZE)
+                },
+                data,
+                bytes_per_row: LAYER_SIZE * 4,
+            }])
+            .expect("queue");
+        }
+        let sent = dev.flush_texture_writes().expect("flush");
+        dev.wait(sent, Duration::from_secs(5)).expect("sent");
+    }
+
+    fn read_layer(dev: &VulkanDevice, texture: TextureHandle, layer: u32) -> Vec<u8> {
+        let len = u64::from(LAYER_SIZE * LAYER_SIZE * 4);
+        let buf = dev
+            .create_buffer(BufferDesc {
+                size: len,
+                usage: BufferUsage::READBACK | BufferUsage::TRANSFER_DST,
+                memory: MemoryUsage::Readback,
+            })
+            .expect("readback buffer");
+        dev.wait(
+            dev.copy_texture_region_to_buffer(
+                texture,
+                TextureRegion {
+                    layer,
+                    ..TextureRegion::rect(0, 0, LAYER_SIZE, LAYER_SIZE)
+                },
+                buf,
+                0,
+                LAYER_SIZE * 4,
+            )
+            .expect("copy"),
+            Duration::from_secs(5),
+        )
+        .expect("done");
+        let bytes = dev.read_buffer(buf, 0, len).expect("read");
+        dev.destroy_buffer(buf);
+        bytes
+    }
+
+    #[test]
+    fn every_layer_keeps_its_own_texels_and_a_bigger_array_takes_them_over() {
+        let _guard = crate::test_gpu_lock();
+        let Some(dev) = open() else { return };
+        let max = dev.limits().max_texture_array_layers;
+        // 256 is the Vulkan minimum for maxImageArrayLayers; 0 means no array table.
+        assert!(max == 0 || max >= 256, "{max}");
+        let small = layer_texture(&dev, 8, copyable());
+        write_layers(&dev, small, 0..8);
+        for layer in 0..8 {
+            let want = layer_color(layer).repeat((LAYER_SIZE * LAYER_SIZE) as usize);
+            assert_eq!(read_layer(&dev, small, layer), want, "layer {layer}");
+        }
+        let big = layer_texture(&dev, 16, copyable());
+        dev.wait(
+            dev.copy_texture_layers(small, big, 8).expect("copy"),
+            Duration::from_secs(5),
+        )
+        .expect("copied");
+        write_layers(&dev, big, 8..16);
+        for layer in 0..16 {
+            let want = layer_color(layer).repeat((LAYER_SIZE * LAYER_SIZE) as usize);
+            assert_eq!(read_layer(&dev, big, layer), want, "grown layer {layer}");
+        }
+        for (src, dst, layers) in [(small, small, 1), (small, big, 9), (small, big, 0)] {
+            assert!(dev.copy_texture_layers(src, dst, layers).is_err());
+        }
+        dev.destroy_texture(small);
+        dev.destroy_texture(big);
+    }
+
+    #[test]
+    fn the_array_table_samples_the_layer_the_shader_names() {
+        let _guard = crate::test_gpu_lock();
+        const QUAD_VS: ZslShader = zsl_shader!(
+            vertex vs(vi: vertex_index) -> (f32x4, f32x2) {
+                let corner = f32x2(f32((26 >> vi) & 1), f32((52 >> vi) & 1))
+                (f32x4(corner * f32x2(2.0, -2.0) + f32x2(-1.0, 1.0), 0.0, 1.0), corner)
+            }
+        );
+        const LAYER_FS: ZslShader = zsl_shader!(
+            push P { slot: u32, layer: u32 }
+            fragment fs(@location(0) uv: f32x2, arr: texture_arrays, p: P) -> f32x4 {
+                arr[p.slot].sample(uv, p.layer)
+            }
+        );
+        let Some(dev) = open() else { return };
+        if dev.limits().max_texture_array_layers == 0 {
+            return;
+        }
+        let array = layer_texture(&dev, 6, copyable());
+        write_layers(&dev, array, 0..6);
+        let sampler = dev.create_sampler(SamplerDesc::default()).expect("sampler");
+        let slot = dev.bind_texture_array(array, sampler).expect("slot");
+        let target = canvas(&dev, 2);
+        let p = pipeline(&dev, &QUAD_VS, &LAYER_FS);
+        // out of order, so a layer read from the wrong place shows
+        for layer in [3, 0, 5, 1] {
+            let scalars = [Scalar::U32(slot), Scalar::U32(layer)];
+            let px = draw(
+                &dev,
+                &target,
+                p,
+                Bindings {
+                    scalars: &scalars,
+                    ..Default::default()
+                },
+            );
+            assert!(
+                px.iter().all(|p| *p == layer_color(layer)),
+                "{layer}: {px:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn array_slots_belong_to_arrays_and_free_with_them() {
+        let _guard = crate::test_gpu_lock();
+        let Some(dev) = open() else { return };
+        if dev.limits().max_texture_array_layers == 0 {
+            return;
+        }
+        let sampler = dev.create_sampler(SamplerDesc::default()).expect("sampler");
+        let other = dev.create_sampler(SamplerDesc::default()).expect("sampler");
+        let a = layer_texture(&dev, 4, copyable());
+        let b = layer_texture(&dev, 4, copyable());
+        let flat = layer_texture(&dev, 1, copyable());
+        let unsampled = layer_texture(&dev, 4, TextureUsage::RENDER_TARGET);
+        let slot_a = dev.bind_texture_array(a, sampler).expect("slot a");
+        let slot_b = dev.bind_texture_array(b, sampler).expect("slot b");
+        assert_ne!(slot_a, slot_b);
+        assert_eq!(dev.bind_texture_array(a, sampler), Some(slot_a), "cached");
+        assert_eq!(
+            dev.bind_texture_array(a, other),
+            Some(slot_a),
+            "new sampler"
+        );
+        assert!(dev.bind_texture_array(flat, sampler).is_none(), "one layer");
+        assert!(
+            dev.bind_texture_array(unsampled, sampler).is_none(),
+            "no SAMPLED"
+        );
+        assert!(
+            dev.bind_texture(a, sampler).is_none(),
+            "arrays are not sampler2D"
+        );
+        assert!(dev.bind_texture(flat, sampler).is_some());
+        dev.destroy_texture(a);
+        dev.wait_idle().expect("idle");
+        let c = layer_texture(&dev, 4, copyable());
+        assert_eq!(
+            dev.bind_texture_array(c, sampler),
+            Some(slot_a),
+            "slot reused"
+        );
     }
 }

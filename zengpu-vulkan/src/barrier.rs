@@ -110,6 +110,152 @@ pub(crate) fn image(
     }
 }
 
+/// Part of an image and the layout it rests in: every piece of work finds it there, and leaves it
+/// there.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Part {
+    pub image: vk::Image,
+    pub range: vk::ImageSubresourceRange,
+    pub rest: vk::ImageLayout,
+}
+
+/// What a command buffer does with a part at one point.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum At {
+    /// Between pieces of work: any of them may come before or after.
+    Rest,
+    /// As `Rest`, but the texels are not kept. Only to move away from.
+    Dropped,
+    CopyFrom,
+    CopyTo,
+}
+
+/// How the device wants images: the layout for each use, and who uses them.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ImageRules {
+    /// As for [`buffer_users`].
+    pub graphics: bool,
+    sampled: vk::ImageLayout,
+    pub color: vk::ImageLayout,
+    pub depth: vk::ImageLayout,
+    pub copy_from: vk::ImageLayout,
+    pub copy_to: vk::ImageLayout,
+}
+
+impl ImageRules {
+    /// `unified`: the device is as fast with every image in `GENERAL`
+    /// (`VK_KHR_unified_image_layouts`), so they stay there.
+    pub(crate) fn new(graphics: bool, unified: bool) -> Self {
+        use vk::ImageLayout as Layout;
+        let pick = |layout| if unified { Layout::GENERAL } else { layout };
+        Self {
+            graphics,
+            sampled: pick(Layout::SHADER_READ_ONLY_OPTIMAL),
+            color: pick(Layout::COLOR_ATTACHMENT_OPTIMAL),
+            depth: pick(Layout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL),
+            copy_from: pick(Layout::TRANSFER_SRC_OPTIMAL),
+            copy_to: pick(Layout::TRANSFER_DST_OPTIMAL),
+        }
+    }
+
+    /// The layout images of `usage` rest in: the one shaders find them in, or else the one of the
+    /// only thing left to do with them. `parts`: they have several levels or layers.
+    pub(crate) fn rest(&self, usage: vk::ImageUsageFlags, parts: bool) -> vk::ImageLayout {
+        use vk::ImageUsageFlags as Usage;
+        let drawn = Usage::COLOR_ATTACHMENT | Usage::DEPTH_STENCIL_ATTACHMENT;
+        if usage.contains(Usage::STORAGE)
+            || (parts && usage.contains(Usage::SAMPLED) && usage.intersects(drawn))
+        {
+            // written by some while others sample, and a descriptor names one layout for all parts
+            vk::ImageLayout::GENERAL
+        } else if usage.contains(Usage::SAMPLED) {
+            self.sampled
+        } else if usage.contains(Usage::COLOR_ATTACHMENT) {
+            self.color
+        } else if usage.contains(Usage::DEPTH_STENCIL_ATTACHMENT) {
+            self.depth
+        } else {
+            vk::ImageLayout::GENERAL
+        }
+    }
+
+    /// Everyone who may use an image between two pieces of work.
+    fn users(&self) -> (vk::PipelineStageFlags, vk::AccessFlags) {
+        image_users(self.graphics)
+    }
+}
+
+/// Barriers for one point of a command buffer, recorded in one call.
+pub(crate) struct Batch {
+    rules: ImageRules,
+    stages: [vk::PipelineStageFlags; 2],
+    images: Vec<vk::ImageMemoryBarrier<'static>>,
+    buffers: Vec<vk::BufferMemoryBarrier<'static>>,
+}
+
+impl Batch {
+    pub(crate) fn new(rules: ImageRules) -> Self {
+        Self {
+            rules,
+            stages: [vk::PipelineStageFlags::empty(); 2],
+            images: Vec::new(),
+            buffers: Vec::new(),
+        }
+    }
+
+    /// Moves `part` from one use to the next.
+    pub(crate) fn image(mut self, part: Part, from: At, to: At) -> Self {
+        use vk::{AccessFlags as Access, PipelineStageFlags as Stage};
+        let copy = Stage::TRANSFER;
+        let (old, before, wrote) = match from {
+            At::Rest => (part.rest, Stage::ALL_COMMANDS, Access::MEMORY_WRITE),
+            At::Dropped => (
+                vk::ImageLayout::UNDEFINED,
+                Stage::ALL_COMMANDS,
+                Access::MEMORY_WRITE,
+            ),
+            At::CopyFrom => (self.rules.copy_from, copy, Access::empty()),
+            At::CopyTo => (self.rules.copy_to, copy, Access::TRANSFER_WRITE),
+        };
+        let (new, after, sees) = match to {
+            At::Rest | At::Dropped => {
+                let (users, access) = self.rules.users();
+                (part.rest, users, access)
+            }
+            At::CopyFrom => (self.rules.copy_from, copy, Access::TRANSFER_READ),
+            At::CopyTo => (self.rules.copy_to, copy, Access::TRANSFER_WRITE),
+        };
+        self.stages[0] |= before;
+        self.stages[1] |= after;
+        self.images
+            .push(image(part.image, part.range, (old, new), wrote, sees));
+        self
+    }
+
+    /// Adds a buffer range and the stages it is between.
+    pub(crate) fn buffer(
+        mut self,
+        range: vk::BufferMemoryBarrier<'static>,
+        before: vk::PipelineStageFlags,
+        after: vk::PipelineStageFlags,
+    ) -> Self {
+        self.stages[0] |= before;
+        self.stages[1] |= after;
+        self.buffers.push(range);
+        self
+    }
+
+    /// # Safety
+    /// `cmd` must be recording on `dev`, outside a render pass.
+    pub(crate) unsafe fn record(&self, dev: &Device, cmd: vk::CommandBuffer) {
+        if self.images.is_empty() && self.buffers.is_empty() {
+            return;
+        }
+        let [before, after] = self.stages;
+        unsafe { submit(dev, cmd, before, after, &[], &self.buffers, &self.images) };
+    }
+}
+
 /// Records one barrier call with the given stages and barriers.
 ///
 /// # Safety

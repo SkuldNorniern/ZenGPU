@@ -7,7 +7,7 @@ use core::ops::Range;
 use crate::command::{Bindings, CheckedBindings};
 use crate::desc::{GraphicsPipelineDesc, SurfaceConfig};
 use crate::error::Result;
-use crate::handle::{BufferHandle, PipelineHandle, QueryPoolHandle, TargetHandle};
+use crate::handle::{BufferHandle, PipelineHandle, QueryPoolHandle, TargetHandle, TextureHandle};
 use crate::point::Point;
 use crate::surface::WindowHandles;
 use crate::types::{Format, IndexFormat, Rect, Viewport};
@@ -31,22 +31,51 @@ impl LoadOp {
     }
 }
 
+/// What a pass draws into. A texture turns into its base level: `target: texture.into()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Target {
+    /// The image of a frame, from [`Frame::target`].
+    Frame(TargetHandle),
+    /// One mip level of one layer of a 2D or cube texture. Needs `RENDER_TARGET`. A depth
+    /// one may have `DEPTH_STENCIL` instead.
+    Texture {
+        texture: TextureHandle,
+        level: u32,
+        layer: u32,
+    },
+}
+
+impl Target {
+    pub const fn texture(texture: TextureHandle, level: u32, layer: u32) -> Self {
+        Self::Texture {
+            texture,
+            level,
+            layer,
+        }
+    }
+}
+
+impl From<TextureHandle> for Target {
+    fn from(texture: TextureHandle) -> Self {
+        Self::texture(texture, 0, 0)
+    }
+}
+
+/// Once the pass has ended, shaders may read the texture it drew into: later passes and dispatches
+/// of the list, and work submitted after it. The other levels and layers may be read in the pass.
 #[derive(Debug, Clone, Copy)]
 pub struct ColorAttachment {
-    /// The swapchain `Frame::target` or an offscreen target. The backend resolves it.
-    pub target: TargetHandle,
+    pub target: Target,
     pub load: LoadOp,
     /// `false` means a DONT_CARE store.
     pub store: bool,
-    /// `true` transitions to shader-readable at pass end, for a later bindless sample. This covers
-    /// same-device, same-queue ordering only. External queues, other devices, and out-of-order
-    /// submissions need caller sync.
-    pub sample_after: bool,
 }
 
+/// As [`ColorAttachment`], for depth.
 #[derive(Debug, Clone, Copy)]
 pub struct DepthAttachment {
-    pub target: TargetHandle,
+    pub target: Target,
     pub load: LoadOp,
     pub store: bool,
 }
@@ -152,7 +181,7 @@ pub trait Surface {
 
 /// Per-frame token. The rest of its state is internal to the backend.
 pub trait Frame {
-    fn target(&self) -> TargetHandle;
+    fn target(&self) -> Target;
 }
 
 /// Command list. Methods append in order, and `&mut self` is the only synchronization needed.

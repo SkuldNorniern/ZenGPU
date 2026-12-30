@@ -23,10 +23,9 @@ use zengpu_hal::{
     ComputePipelineDesc, DType, DeviceLimits, Features, Format, FormatCaps, GpuDevice, GpuError,
     HalCapabilities, Handle, MathMode, MemoryBudget, MmaShape, Op, PipelineHandle, Point,
     QueryPoolHandle, Queue, ReadbackStats, Reduction, Result, SamplerDesc, SamplerHandle, Scalar,
-    ShaderDesc, ShaderHandle, ShaderSource, SlotMap, TargetHandle, TexDim, TextureDesc,
-    TextureHandle, TextureRead, TextureReadback, TextureRegion, TextureUsage, TextureWrite,
-    TransferCaps, UsageError, VideoCodec, VideoDecodeCaps, VideoDecoderHandle, VideoInfo,
-    VideoPlanes, marker,
+    ShaderDesc, ShaderHandle, ShaderSource, SlotMap, TexDim, TextureDesc, TextureHandle,
+    TextureRead, TextureReadback, TextureRegion, TextureUsage, TextureWrite, TransferCaps,
+    UsageError, VideoCodec, VideoDecodeCaps, VideoDecoderHandle, VideoInfo, VideoPlanes, marker,
 };
 
 use super::compute::ResolvedDispatch;
@@ -106,12 +105,6 @@ impl LevelViews {
     }
 }
 
-/// Draw target: a `RENDER_TARGET` or `DEPTH_STENCIL` texture, or a drawable's.
-pub(crate) struct MetalTarget {
-    pub(crate) tex: Texture,
-    pub(crate) format: Format,
-}
-
 pub(crate) struct MetalShader {
     pub(crate) library: Library,
     pub(crate) texture_table: bool,
@@ -147,7 +140,8 @@ pub(crate) struct Inner {
     pub(crate) samplers: Mutex<SlotMap<marker::Sampler, SamplerState>>,
     /// What `set_sampler` takes by itself: nearest, linear.
     pub(crate) default_samplers: [OnceLock<SamplerHandle>; 2],
-    pub(crate) targets: Mutex<SlotMap<marker::RenderTarget, MetalTarget>>,
+    /// Drawable textures of the frames in use.
+    pub(crate) frames: Mutex<SlotMap<marker::RenderTarget, Texture>>,
     pub(crate) table: Mutex<TextureTable>,
     /// Depth textures for `sample_compare`, at their slot numbers. `None` on tier 1.
     pub(crate) depth_table: Mutex<Option<TextureTable>>,
@@ -302,25 +296,6 @@ fn legacy_metal() -> bool {
     false
 }
 
-/// A depth buffer made by [`MetalDevice::create_depth_target`]. Its texture goes with it.
-pub struct DepthTarget {
-    inner: Arc<Inner>,
-    texture: TextureHandle,
-    extent: (u32, u32),
-}
-
-impl DepthTarget {
-    pub fn extent(&self) -> (u32, u32) {
-        self.extent
-    }
-}
-
-impl Drop for DepthTarget {
-    fn drop(&mut self) {
-        self.inner.retire_texture(self.texture);
-    }
-}
-
 pub struct MetalDevice {
     pub(crate) inner: Arc<Inner>,
 }
@@ -362,7 +337,7 @@ impl MetalDevice {
                 textures: Mutex::new(SlotMap::default()),
                 samplers: Mutex::new(SlotMap::default()),
                 default_samplers: [const { OnceLock::new() }; 2],
-                targets: Mutex::new(SlotMap::default()),
+                frames: Mutex::new(SlotMap::default()),
                 table: Mutex::new(table),
                 depth_table: Mutex::new(depth_table),
                 level_views: Mutex::new(LevelViews::default()),
@@ -397,7 +372,7 @@ impl MetalDevice {
     }
 
     /// Puts `texture` at its own slot in the bindless table. Returns `None` for a stale handle or a
-    /// slot past capacity.
+    /// slot past capacity. A depth texture reads through `sample_compare`, which tier 1 refuses.
     pub fn bind_texture(&self, texture: TextureHandle, sampler: SamplerHandle) -> Option<u32> {
         if texture.index() >= TABLE_CAPACITY {
             return None;
@@ -447,86 +422,6 @@ impl MetalDevice {
 
     pub fn bindless_texture_used(&self) -> u32 {
         self.inner.table.lock().map(|t| t.used()).unwrap_or(0)
-    }
-
-    /// A depth texture drawn as a depth target and sampled after. Needs a depth format and
-    /// `RENDER_TARGET | SAMPLED`. `None` for a stale handle or a texture that is not that.
-    /// Bound with `bind_texture`, it reads through `sample_compare`; tier 1 refuses those shaders.
-    pub fn register_depth_texture(&self, texture: TextureHandle) -> Option<TargetHandle> {
-        let (tex, format) = {
-            let textures = self.inner.textures.lock().ok()?;
-            let t = textures.get(texture)?;
-            let usage = TextureUsage::RENDER_TARGET | TextureUsage::SAMPLED;
-            if !t.desc.format.is_depth_stencil() || !t.desc.usage.contains(usage) {
-                return None;
-            }
-            (t.tex.clone(), t.desc.format)
-        };
-        self.insert_target(tex, format)
-    }
-
-    /// Returns the render target for `ColorAttachment::target` or `DepthAttachment::target`, or
-    /// `None` if stale.
-    pub fn register_color_target(&self, texture: TextureHandle) -> Option<TargetHandle> {
-        let (tex, format) = {
-            let textures = self.inner.textures.lock().ok()?;
-            let t = textures.get(texture)?;
-            (t.tex.clone(), t.desc.format)
-        };
-        self.insert_target(tex, format)
-    }
-
-    fn insert_target(&self, tex: Texture, format: Format) -> Option<TargetHandle> {
-        Some(
-            self.inner
-                .targets
-                .lock()
-                .ok()?
-                .insert(MetalTarget { tex, format }),
-        )
-    }
-
-    /// `Depth32Float` buffer for `register_depth_target`.
-    pub fn create_depth_target(&self, width: u32, height: u32) -> Result<DepthTarget> {
-        let texture = self.create_texture(TextureDesc {
-            width: width.max(1),
-            height: height.max(1),
-            depth: 1,
-            format: Format::Depth32Float,
-            usage: TextureUsage::DEPTH_STENCIL,
-            samples: 1,
-            dimension: TexDim::D2,
-            mip_levels: 1,
-            array_layers: 1,
-        })?;
-        Ok(DepthTarget {
-            inner: Arc::clone(&self.inner),
-            texture,
-            extent: (width.max(1), height.max(1)),
-        })
-    }
-
-    /// Re-register after recreating the depth buffer. Unregister the old one first.
-    pub fn register_depth_target(&self, depth: &DepthTarget) -> TargetHandle {
-        let tex = self
-            .inner
-            .textures
-            .lock()
-            .ok()
-            .and_then(|t| t.get(depth.texture).map(|t| t.tex.clone()));
-        match (tex, self.inner.targets.lock()) {
-            (Some(tex), Ok(mut targets)) => targets.insert(MetalTarget {
-                tex,
-                format: Format::Depth32Float,
-            }),
-            _ => TargetHandle::from_parts(u32::MAX, 0),
-        }
-    }
-
-    pub fn unregister_render_target(&self, handle: TargetHandle) {
-        if let Ok(mut targets) = self.inner.targets.lock() {
-            targets.remove(handle);
-        }
     }
 
     pub(super) fn texture(&self, handle: TextureHandle) -> Result<(Texture, TextureDesc)> {

@@ -11,12 +11,13 @@ use objc::{msg_send, sel, sel_impl};
 use zen_window_handle::WindowHandle;
 use zengpu_hal::{
     Acquire, Format, Frame, GpuError, GraphicsDevice, GraphicsPipelineDesc, PipelineHandle, Point,
-    PresentMode, QueryPoolHandle, Result, Surface, SurfaceConfig, TargetHandle, WindowHandles,
+    PresentMode, QueryPoolHandle, Result, Surface, SurfaceConfig, Target, TargetHandle,
+    WindowHandles,
 };
 
 use super::command::MetalCommandList;
 use super::convert;
-use super::device::{Inner, MetalDevice, MetalTarget, lock};
+use super::device::{Inner, MetalDevice, lock};
 use super::timestamps;
 
 const LAYER_FILLS_PARENT: u64 = 2 | 16;
@@ -175,15 +176,15 @@ pub struct MetalFrame {
 }
 
 impl Frame for MetalFrame {
-    fn target(&self) -> TargetHandle {
-        self.target
+    fn target(&self) -> Target {
+        Target::Frame(self.target)
     }
 }
 
 impl Drop for MetalFrame {
     fn drop(&mut self) {
-        if let Ok(mut targets) = self.inner.targets.lock() {
-            targets.remove(self.target);
+        if let Ok(mut frames) = self.inner.frames.lock() {
+            frames.remove(self.target);
         }
     }
 }
@@ -230,9 +231,7 @@ impl Surface for MetalSurface {
         else {
             return Ok(Acquire::Skip);
         };
-        let tex = drawable.texture().to_owned();
-        let format = lock(&self.config)?.format;
-        let target = lock(&self.inner.targets)?.insert(MetalTarget { tex, format });
+        let target = lock(&self.inner.frames)?.insert(drawable.texture().to_owned());
         Ok(Acquire::Frame(MetalFrame {
             inner: Arc::clone(&self.inner),
             drawable,

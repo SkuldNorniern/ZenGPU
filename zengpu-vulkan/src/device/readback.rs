@@ -1,7 +1,7 @@
 //! Host-cached staging of async reads, from a pool, and `read_textures`: many regions through one
 //! submission and one staging buffer.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::result::Result as StdResult;
 use std::slice::from_raw_parts;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -15,9 +15,9 @@ use zengpu_hal::{
 };
 
 use super::submission::MainWork;
-use super::transfer::{buffer_image_copy, region_in, reject_packed, stale_texture, subresource};
+use super::transfer::{buffer_image_copy, region_in, reject_packed, stale_texture};
 use super::{VulkanDevice, VulkanDeviceInner};
-use crate::barrier;
+use crate::barrier::{self, At, Batch};
 use crate::swapchain::map_vk_err;
 
 /// Idle staging kept for the next read.
@@ -297,13 +297,6 @@ impl GpuTextureReadback for VulkanTextureReadback {
     }
 }
 
-struct Source {
-    image: vk::Image,
-    resting: vk::ImageLayout,
-    was_ready: bool,
-    range: vk::ImageSubresourceRange,
-}
-
 impl VulkanDevice {
     pub(super) fn read_textures_impl(&self, reads: &[TextureRead]) -> Result<TextureReadback> {
         if reads.is_empty() {
@@ -377,9 +370,9 @@ impl VulkanDevice {
         total: u64,
     ) -> Result<Point> {
         // held through the submit, so a destroy on another thread cannot free an image first
-        let mut textures = self.textures.lock().unwrap();
-        let mut sources: Vec<Source> = Vec::new();
-        let mut seen = HashMap::new();
+        let textures = self.textures.lock().unwrap();
+        let mut sources = Vec::new();
+        let mut seen = HashSet::new();
         let mut copies: Vec<(vk::Image, Vec<vk::BufferImageCopy>)> = Vec::new();
         let mut copy_of = HashMap::new();
         for (read, &(offset, _)) in reads.iter().zip(spans) {
@@ -387,15 +380,9 @@ impl VulkanDevice {
             let TextureRegion {
                 mip_level, layer, ..
             } = read.region;
-            seen.entry((tex.image, mip_level, layer))
-                .or_insert_with(|| {
-                    sources.push(Source {
-                        image: tex.image,
-                        resting: tex.resting,
-                        was_ready: tex.is_ready(mip_level, layer),
-                        range: subresource(read.region, tex.hal_format),
-                    });
-                });
+            if seen.insert((tex.image, mip_level, layer)) {
+                sources.push(tex.part(mip_level..mip_level + 1, layer..layer + 1));
+            }
             let at = *copy_of.entry(tex.image).or_insert_with(|| {
                 copies.push((tex.image, Vec::new()));
                 copies.len() - 1
@@ -408,39 +395,11 @@ impl VulkanDevice {
             ));
         }
 
-        let graphics = self.inner.graphics;
-        let submitted = self.submit_recorded(&[], |dev, cmd| {
-            let wide = vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE;
-            let before: Vec<_> = sources
-                .iter()
-                .map(|s| {
-                    let from = if s.was_ready {
-                        s.resting
-                    } else {
-                        vk::ImageLayout::UNDEFINED
-                    };
-                    barrier::image(
-                        s.image,
-                        s.range,
-                        (from, vk::ImageLayout::TRANSFER_SRC_OPTIMAL),
-                        wide,
-                        vk::AccessFlags::TRANSFER_READ,
-                    )
-                })
-                .collect();
-            let (image_users, image_access) = barrier::image_users(graphics);
-            let back: Vec<_> = sources
-                .iter()
-                .map(|s| {
-                    barrier::image(
-                        s.image,
-                        s.range,
-                        (vk::ImageLayout::TRANSFER_SRC_OPTIMAL, s.resting),
-                        vk::AccessFlags::TRANSFER_READ,
-                        image_access,
-                    )
-                })
-                .collect();
+        let rules = self.inner.image_rules;
+        self.submit_recorded(&[], |dev, cmd| {
+            let begin = sources.iter().fold(Batch::new(rules), |all, &part| {
+                all.image(part, At::Rest, At::CopyFrom)
+            });
             let host = barrier::buffer(
                 buffer,
                 0,
@@ -448,44 +407,23 @@ impl VulkanDevice {
                 vk::AccessFlags::TRANSFER_WRITE,
                 vk::AccessFlags::HOST_READ,
             );
+            let end = Batch::new(rules).buffer(
+                host,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::HOST,
+            );
+            let end = sources
+                .iter()
+                .fold(end, |all, &part| all.image(part, At::CopyFrom, At::Rest));
             unsafe {
-                barrier::submit(
-                    dev,
-                    cmd,
-                    vk::PipelineStageFlags::ALL_COMMANDS,
-                    vk::PipelineStageFlags::TRANSFER,
-                    &[],
-                    &[],
-                    &before,
-                );
+                begin.record(dev, cmd);
                 for (image, regions) in &copies {
-                    dev.cmd_copy_image_to_buffer(
-                        cmd,
-                        *image,
-                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                        buffer,
-                        regions,
-                    );
+                    dev.cmd_copy_image_to_buffer(cmd, *image, rules.copy_from, buffer, regions);
                 }
-                barrier::submit(
-                    dev,
-                    cmd,
-                    vk::PipelineStageFlags::TRANSFER,
-                    image_users | vk::PipelineStageFlags::HOST,
-                    &[],
-                    &[host],
-                    &back,
-                );
+                end.record(dev, cmd);
             }
             Ok(())
-        })?;
-        // every subresource read is in its resting layout now
-        for read in reads {
-            if let Some(tex) = textures.get_mut(read.texture) {
-                tex.mark_ready(read.region.mip_level, read.region.layer);
-            }
-        }
-        Ok(submitted)
+        })
     }
 }
 

@@ -542,10 +542,6 @@ impl DeviceContext {
         }
     }
 
-    pub(crate) fn device(&self) -> &ash::Device {
-        &self.inner.device
-    }
-
     /// `vkGetInstanceProcAddr` the instance was loaded with, as a function pointer address.
     pub fn raw_get_instance_proc_addr(&self) -> usize {
         self.inner.shared.entry.static_fn().get_instance_proc_addr as usize
@@ -586,19 +582,6 @@ impl DeviceContext {
 
     pub fn supports_non_solid_fill(&self) -> bool {
         self.inner.fill_mode_non_solid
-    }
-
-    pub(crate) fn memory_properties(&self) -> vk::PhysicalDeviceMemoryProperties {
-        unsafe {
-            self.inner
-                .shared
-                .instance
-                .get_physical_device_memory_properties(self.inner.physical)
-        }
-    }
-
-    pub(crate) fn inner_arc(&self) -> Arc<VulkanDeviceInner> {
-        Arc::clone(&self.inner)
     }
 
     /// Records via `f` into a raw `VkCommandBuffer` and waits for completion. Staging uploads and

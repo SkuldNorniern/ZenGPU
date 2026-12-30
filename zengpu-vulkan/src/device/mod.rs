@@ -5,6 +5,7 @@ use std::{
     fs,
     io::ErrorKind,
     mem,
+    ops::Range,
     path::PathBuf,
     ptr::{copy_nonoverlapping, null, null_mut},
     slice::from_raw_parts_mut,
@@ -21,9 +22,8 @@ use zengpu_hal::{
     DeviceLimits, DeviceRequest, DispatchOp, Features, FilterMode, Format, GpuDevice, GpuError,
     GraphicsDevice, GraphicsPipelineDesc, HalCapabilities, Handle, MemoryBudget, MemoryUsage, Op,
     Pending, PipelineHandle, Point, PolygonMode, QueryPoolHandle, Queue, Result, SamplerDesc,
-    SamplerHandle, Scalar, ShaderDesc, ShaderHandle, ShaderSource, SlotMap, SurfaceConfig,
-    TargetHandle, TexDim, TextureDesc, TextureHandle, TextureUsage, Timeline, UsageError,
-    WindowHandles, marker,
+    SamplerHandle, Scalar, ShaderDesc, ShaderHandle, ShaderSource, SlotMap, SurfaceConfig, TexDim,
+    TextureDesc, TextureHandle, TextureUsage, Timeline, UsageError, WindowHandles, marker,
 };
 
 mod buffer_transfer;
@@ -64,13 +64,15 @@ pub(crate) use submission::{Handoff, Lane, Queues};
 
 use format::*;
 
+use crate::barrier::{self, At, Part};
 use crate::command_list::{COLOR_SUBRESOURCE, CmdListPool, VulkanCommandList};
-use crate::depth_target::{DEPTH_FORMAT, DepthTarget};
 use crate::instance::{VulkanShared, lifecycle};
-use crate::offscreen::OffscreenTarget;
-use crate::order::{Key, Order, Scope, Use};
+use crate::order::{Drawn, Key, Order, Scope, Surface, Use};
 use crate::surface::VulkanSurface;
 use crate::swapchain::{DeviceContext, map_vk_err};
+
+/// The one depth format pipelines are made for.
+pub(crate) const DEPTH_FORMAT: vk::Format = vk::Format::D32_SFLOAT;
 
 /// Keep compute's push-constant ABI at the 128-byte Vulkan minimum, so conforming devices are
 /// not rejected.
@@ -128,21 +130,27 @@ impl VulkanPipeline {
     }
 }
 
-/// Render target for a `RenderPassDesc` attachment: swapchain image or offscreen texture.
-/// `layout` tracks the current `vk::ImageLayout` for barriers: dynamic rendering has no
-/// render pass to do it.
-pub(crate) struct VulkanRenderTarget {
+/// The swapchain image behind a frame.
+pub(crate) struct FrameImage {
     pub image: vk::Image,
     pub view: vk::ImageView,
-    #[allow(dead_code)]
-    pub format: vk::Format,
     pub extent: vk::Extent2D,
+    /// `UNDEFINED` until it was shown once, then where the screen reads it.
     pub layout: vk::ImageLayout,
-    /// Layout after `sample_after`: the texture's resting layout.
-    pub resting: vk::ImageLayout,
-    /// Texture behind a color target, to tell whether it holds texels (an upload may have given it
-    /// some). `None` for swapchain images and depth targets.
-    pub texture: Option<TextureHandle>,
+}
+
+impl FrameImage {
+    pub(crate) fn drawn(&self) -> Drawn {
+        Drawn {
+            part: Part {
+                image: self.image,
+                range: COLOR_SUBRESOURCE,
+                rest: vk::ImageLayout::PRESENT_SRC_KHR,
+            },
+            surface: Surface::Frame,
+            read: false,
+        }
+    }
 }
 
 pub(crate) struct VulkanQueryPool {
@@ -209,6 +217,7 @@ pub(crate) struct VulkanDeviceInner {
     pub(crate) marks: loss::Marks,
     /// `VK_KHR_draw_indirect_count` commands, when the driver has it and graphics is on.
     pub draw_indirect_count: Option<khr::draw_indirect_count::Device>,
+    pub image_rules: barrier::ImageRules,
 }
 
 unsafe impl Send for VulkanDeviceInner {}
@@ -341,16 +350,16 @@ pub(crate) struct VulkanTexture {
     pub mip_levels: u32,
     pub array_layers: u32,
     pub usage: vk::ImageUsageFlags,
+    /// All aspects `format` has.
+    pub aspects: vk::ImageAspectFlags,
     pub hal_format: Format,
-    /// Per array layer, one bit per mip that holds texels in the resting layout. A partial write to
-    /// a level not ready leaves the rest undefined.
-    pub ready: Vec<u32>,
-    /// Resting layout between operations: `SHADER_READ_ONLY_OPTIMAL` if only sampled, else
-    /// `GENERAL` (storage is written while others sample; read-only needs `SAMPLED` usage).
+    /// Layout between operations, see [`barrier::Part`].
     pub resting: vk::ImageLayout,
     /// Mip 0 view for the storage-image table, when `view` has more levels than a storage
     /// descriptor takes. Else null.
     pub storage_view: vk::ImageView,
+    /// Views passes draw through, by level and layer, made on first use.
+    pub draw_views: Vec<(u32, u32, vk::ImageView)>,
     /// Single-level views from `storage_level`, for mips above 0.
     pub level_views: Vec<LevelView>,
     /// Last sampler written to this texture's sampled descriptor, including its generation.
@@ -378,13 +387,55 @@ pub(crate) struct LevelView {
 }
 
 impl VulkanTexture {
-    pub(crate) fn resting_layout(usage: vk::ImageUsageFlags) -> vk::ImageLayout {
-        if usage.contains(vk::ImageUsageFlags::SAMPLED)
-            && !usage.contains(vk::ImageUsageFlags::STORAGE)
-        {
-            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
-        } else {
-            vk::ImageLayout::GENERAL
+    /// Size of one mip level.
+    pub(crate) fn level_extent(&self, level: u32) -> vk::Extent3D {
+        let half = |side: u32| side.checked_shr(level).unwrap_or(0).max(1);
+        vk::Extent3D {
+            width: half(self.extent.width),
+            height: half(self.extent.height),
+            depth: half(self.depth),
+        }
+    }
+
+    /// What a pass needs to draw into one level of one layer.
+    pub(crate) fn draw_view(
+        &mut self,
+        device: &Device,
+        level: u32,
+        layer: u32,
+    ) -> Result<vk::ImageView> {
+        if self.mip_levels == 1 && self.array_layers == 1 {
+            return Ok(self.view);
+        }
+        let made = self.draw_views.iter();
+        if let Some(&(.., view)) = made.clone().find(|(m, l, _)| (*m, *l) == (level, layer)) {
+            return Ok(view);
+        }
+        let info = vk::ImageViewCreateInfo {
+            image: self.image,
+            view_type: vk::ImageViewType::TYPE_2D,
+            format: self.format,
+            subresource_range: self.part(level..level + 1, layer..layer + 1).range,
+            ..Default::default()
+        };
+        let view = unsafe { device.create_image_view(&info, None) }
+            .map_err(|e| map_vk_err("vkCreateImageView", e))?;
+        self.draw_views.push((level, layer, view));
+        Ok(view)
+    }
+
+    /// Some levels and layers of it, all aspects.
+    pub(crate) fn part(&self, levels: Range<u32>, layers: Range<u32>) -> Part {
+        Part {
+            image: self.image,
+            range: vk::ImageSubresourceRange {
+                aspect_mask: self.aspects,
+                base_mip_level: levels.start,
+                level_count: levels.len() as u32,
+                base_array_layer: layers.start,
+                layer_count: layers.len() as u32,
+            },
+            rest: self.resting,
         }
     }
 
@@ -399,22 +450,11 @@ impl VulkanTexture {
             for level in &self.level_views {
                 device.destroy_image_view(level.view, None);
             }
+            for &(_, _, view) in &self.draw_views {
+                device.destroy_image_view(view, None);
+            }
             device.destroy_image_view(self.view, None);
             device.destroy_image(self.image, None);
-        }
-    }
-
-    pub(crate) fn is_ready(&self, mip_level: u32, layer: u32) -> bool {
-        self.ready
-            .get(layer as usize)
-            .is_some_and(|bits| mip_level < 32 && bits & (1 << mip_level) != 0)
-    }
-
-    pub(crate) fn mark_ready(&mut self, mip_level: u32, layer: u32) {
-        if let Some(bits) = self.ready.get_mut(layer as usize)
-            && mip_level < 32
-        {
-            *bits |= 1 << mip_level;
         }
     }
 }
@@ -424,7 +464,7 @@ unsafe impl Sync for VulkanTexture {}
 
 /// Vulkan logical device.
 ///
-/// Drop every surface, offscreen target and command list from this device before the device. Debug
+/// Drop every surface and command list from this device before the device. Debug
 /// builds panic on a violation. Release builds silently destroy shared resources under survivors.
 pub struct VulkanDevice {
     pub(crate) inner: Arc<VulkanDeviceInner>,
@@ -435,8 +475,8 @@ pub struct VulkanDevice {
     default_samplers: [OnceLock<SamplerHandle>; 2],
     shaders: Mutex<SlotMap<marker::Shader, VulkanShader>>,
     pub(crate) pipelines: Arc<Mutex<SlotMap<marker::Pipeline, VulkanPipeline>>>,
-    /// Render targets (swapchain images, offscreen textures) that commands attach to.
-    pub(crate) render_targets: Arc<Mutex<SlotMap<marker::RenderTarget, VulkanRenderTarget>>>,
+    /// The images of every open surface.
+    pub(crate) frames: Arc<Mutex<SlotMap<marker::RenderTarget, FrameImage>>>,
     pub(crate) query_pools: Arc<Mutex<SlotMap<marker::QueryPool, VulkanQueryPool>>>,
     bindless: BindlessState,
     /// In the slots of `bindless` nothing is bound to.
@@ -614,8 +654,8 @@ impl Drop for VulkanDevice {
             if Arc::strong_count(&self.pipelines) > 1 {
                 outstanding.push("pipelines");
             }
-            if Arc::strong_count(&self.render_targets) > 1 {
-                outstanding.push("render_targets");
+            if Arc::strong_count(&self.frames) > 1 {
+                outstanding.push("frames");
             }
             if Arc::strong_count(&self.query_pools) > 1 {
                 outstanding.push("query_pools");
@@ -625,7 +665,7 @@ impl Drop for VulkanDevice {
             }
             if !outstanding.is_empty() {
                 panic!(
-                    "VulkanDevice dropped with outstanding shared owners of {}: drop Surface, OffscreenTarget, and command-list handles before dropping the device",
+                    "VulkanDevice dropped with outstanding shared owners of {}: drop surfaces and command lists before dropping the device",
                     outstanding.join(", ")
                 );
             }
@@ -712,7 +752,7 @@ mod tests {
         AdapterRequest, Bindings, BlendState, ColorAttachment, ColorTargetState, DepthState,
         DeviceRequest, FilterMode, Format, GpuInstance, GraphicsDevice, GraphicsPipelineDesc,
         LoadOp, PipelineHandle, PrimitiveTopology, RasterState, RenderCommands, RenderPassDesc,
-        SamplerDesc, Scalar, TargetHandle, TexDim, TextureHandle, TextureRegion, Viewport,
+        SamplerDesc, Scalar, Target, TexDim, TextureHandle, TextureRegion, Viewport,
         ViewportScissor,
     };
 
@@ -1607,14 +1647,8 @@ mod tests {
         }
     }
 
-    /// `w` x `h` render target, primed so readback starts from the shader-read layout.
-    fn render_target(
-        device: &VulkanDevice,
-        format: Format,
-        w: u32,
-        h: u32,
-    ) -> (TextureHandle, TargetHandle) {
-        let tex = device
+    fn render_target(device: &VulkanDevice, format: Format, w: u32, h: u32) -> TextureHandle {
+        device
             .create_texture(TextureDesc {
                 width: w,
                 height: h,
@@ -1628,11 +1662,7 @@ mod tests {
                 mip_levels: 1,
                 array_layers: 1,
             })
-            .unwrap();
-        let zeros = vec![0u8; (w * h * format.bytes_per_texel()) as usize];
-        device.upload_texture_data(tex, &zeros).unwrap();
-        let target = device.register_color_target(tex).unwrap();
-        (tex, target)
+            .unwrap()
     }
 
     fn read_texels(
@@ -1694,7 +1724,7 @@ mod tests {
 
     fn draw_quad(
         device: &VulkanDevice,
-        target: TargetHandle,
+        target: TextureHandle,
         load: LoadOp,
         pipeline: PipelineHandle,
         scalars: &[Scalar],
@@ -1702,10 +1732,9 @@ mod tests {
     ) {
         let mut cmd = device.create_command_list().unwrap();
         let color = [ColorAttachment {
-            target,
+            target: target.into(),
             load,
             store: true,
-            sample_after: true,
         }];
         cmd.begin_render_pass(&RenderPassDesc {
             color: &color,
@@ -1733,13 +1762,12 @@ mod tests {
     }
 
     fn clear_round_trip(device: &VulkanDevice, format: Format) {
-        let (tex, target) = render_target(device, format, 2, 2);
+        let tex = render_target(device, format, 2, 2);
         let mut cmd = device.create_command_list().unwrap();
         let color = [ColorAttachment {
-            target,
+            target: tex.into(),
             load: LoadOp::Clear(CLEAR),
             store: true,
-            sample_after: true,
         }];
         cmd.begin_render_pass(&RenderPassDesc {
             color: &color,
@@ -1753,11 +1781,11 @@ mod tests {
     }
 
     fn blend_round_trip(device: &VulkanDevice, format: Format) {
-        let (tex, target) = render_target(device, format, 2, 2);
+        let tex = render_target(device, format, 2, 2);
         let pipeline = quad_pipeline(device, &HALF_RED_FS, format, Some(BlendState::ALPHA_BLEND));
         draw_quad(
             device,
-            target,
+            tex,
             LoadOp::clear_rgb(0.0, 0.0, 1.0),
             pipeline,
             &[],
@@ -1797,11 +1825,11 @@ mod tests {
         assert_eq!(device.bind_texture(src, sampler), Some(slot), "cached bind");
 
         let out_format = Format::Rgba32Float;
-        let (out, target) = render_target(device, out_format, 2, 1);
+        let out = render_target(device, out_format, 2, 1);
         let pipeline = quad_pipeline(device, &SAMPLE_FS, out_format, None);
         draw_quad(
             device,
-            target,
+            out,
             LoadOp::Clear([0.0; 4]),
             pipeline,
             &[Scalar::U32(slot)],
@@ -1898,12 +1926,11 @@ mod tests {
         }
     }
 
-    fn clear_attachment(target: TargetHandle) -> ColorAttachment {
+    fn clear_attachment(target: TextureHandle) -> ColorAttachment {
         ColorAttachment {
-            target,
+            target: target.into(),
             load: LoadOp::Clear(CLEAR),
             store: true,
-            sample_after: false,
         }
     }
 
@@ -1916,7 +1943,7 @@ mod tests {
         let made: Vec<_> = (0..5)
             .map(|_| render_target(device, Format::Rgba8Unorm, 2, 2))
             .collect();
-        let color: Vec<_> = made.iter().map(|&(_, t)| clear_attachment(t)).collect();
+        let color: Vec<_> = made.iter().copied().map(clear_attachment).collect();
         let mut cmd = device.create_command_list().unwrap();
         cmd.begin_render_pass(&RenderPassDesc {
             color: &color,
@@ -1924,7 +1951,7 @@ mod tests {
         });
         cmd.end_render_pass();
         assert!(device.run_list(cmd).is_err());
-        for (tex, _) in made {
+        for tex in made {
             device.destroy_texture(tex);
         }
     }
@@ -1950,13 +1977,13 @@ mod tests {
             })
             .unwrap();
         let pool = device.create_query_pool(2).unwrap();
-        let (tex, target) = render_target(device, Format::Rgba8Unorm, 2, 2);
+        let tex = render_target(device, Format::Rgba8Unorm, 2, 2);
         type Record<'a> = &'a dyn Fn(&mut VulkanCommandList);
         let check = |what: &str, in_pass: bool, record: Record<'_>| {
             let mut cmd = device.create_command_list().unwrap();
             if in_pass {
                 cmd.begin_render_pass(&RenderPassDesc {
-                    color: &[clear_attachment(target)],
+                    color: &[clear_attachment(tex)],
                     depth: None,
                 });
             }
@@ -1977,7 +2004,7 @@ mod tests {
         check("end without a pass", false, &|cmd| cmd.end_render_pass());
         check("pass left open", false, &|cmd| {
             cmd.begin_render_pass(&RenderPassDesc {
-                color: &[clear_attachment(target)],
+                color: &[clear_attachment(tex)],
                 depth: None,
             });
         });
@@ -2009,9 +2036,9 @@ mod tests {
             return;
         };
         let device = vulkan(&dev);
-        let (a, ta) = render_target(device, Format::Rgba8Unorm, 2, 2);
-        let (b, tb) = render_target(device, Format::Rgba8Unorm, 4, 4);
-        let color = [clear_attachment(ta), clear_attachment(tb)];
+        let a = render_target(device, Format::Rgba8Unorm, 2, 2);
+        let b = render_target(device, Format::Rgba8Unorm, 4, 4);
+        let color = [clear_attachment(a), clear_attachment(b)];
         let mut cmd = device.create_command_list().unwrap();
         cmd.begin_render_pass(&RenderPassDesc {
             color: &color,
@@ -2029,8 +2056,8 @@ mod tests {
             return;
         };
         let device = vulkan(&dev);
-        let (tex, target) = render_target(device, Format::Rgba8Unorm, 2, 2);
-        let color = [clear_attachment(target)];
+        let tex = render_target(device, Format::Rgba8Unorm, 2, 2);
+        let color = [clear_attachment(tex)];
         let desc = RenderPassDesc {
             color: &color,
             depth: None,
@@ -2043,97 +2070,48 @@ mod tests {
         device.destroy_texture(tex);
     }
 
-    fn clear_pass(
-        device: &VulkanDevice,
-        target: TargetHandle,
-        load: LoadOp,
-        sample_after: bool,
-    ) -> VulkanCommandList {
+    fn clear_pass(device: &VulkanDevice, target: TextureHandle, load: LoadOp) -> VulkanCommandList {
         let mut cmd = device.create_command_list().unwrap();
-        let color = [ColorAttachment {
-            target,
-            load,
-            store: true,
-            sample_after,
-        }];
         cmd.begin_render_pass(&RenderPassDesc {
-            color: &color,
+            color: &[ColorAttachment {
+                target: target.into(),
+                load,
+                store: true,
+            }],
             depth: None,
         });
         cmd.end_render_pass();
         cmd
     }
 
-    fn tracked_layout(device: &VulkanDevice, target: TargetHandle) -> vk::ImageLayout {
-        device
-            .render_targets
-            .lock()
-            .unwrap()
-            .get(target)
-            .unwrap()
-            .layout
-    }
-
-    fn resting_layout(device: &VulkanDevice, target: TargetHandle) -> vk::ImageLayout {
-        device
-            .render_targets
-            .lock()
-            .unwrap()
-            .get(target)
-            .unwrap()
-            .resting
-    }
-
-    /// A list that is dropped leaves the shared layout alone, so the next pass transitions from
-    /// the layout the image really has.
     #[test]
-    fn dropped_list_leaves_the_tracked_layout() {
+    fn a_dropped_list_leaves_no_trace_on_its_target() {
         let Some(dev) = try_graphics_device() else {
             return;
         };
         let device = vulkan(&dev);
         let format = Format::Rgba8Unorm;
-        let (tex, target) = render_target(device, format, 2, 2);
-        drop(clear_pass(
-            device,
-            target,
-            LoadOp::Clear([1.0, 0.0, 0.0, 1.0]),
-            false,
-        ));
-        assert_eq!(tracked_layout(device, target), vk::ImageLayout::UNDEFINED);
+        let tex = render_target(device, format, 2, 2);
+        drop(clear_pass(device, tex, LoadOp::Clear([1.0, 0.0, 0.0, 1.0])));
         device
-            .run_list(clear_pass(device, target, LoadOp::Clear(CLEAR), true))
+            .run_list(clear_pass(device, tex, LoadOp::Clear(CLEAR)))
             .unwrap();
-        assert_eq!(
-            tracked_layout(device, target),
-            resting_layout(device, target)
-        );
         assert_texels(format, &read_texels(device, tex, format, 2, 2), &[CLEAR; 4]);
         device.destroy_texture(tex);
     }
 
-    /// Lists recorded A then B and submitted B then A: A gets a fix-up from B's layout to the one
-    /// it assumed, and the shared layout ends as A's.
     #[test]
-    fn lists_submitted_out_of_record_order_fix_up_layouts() {
+    fn lists_run_in_submit_order_whatever_order_they_were_recorded_in() {
         let Some(dev) = try_graphics_device() else {
             return;
         };
         let device = vulkan(&dev);
         let format = Format::Rgba8Unorm;
-        let (tex, target) = render_target(device, format, 2, 2);
-        let a = clear_pass(device, target, LoadOp::Clear(CLEAR), true);
-        let b = clear_pass(device, target, LoadOp::Clear([0.0, 1.0, 0.0, 1.0]), false);
+        let tex = render_target(device, format, 2, 2);
+        let a = clear_pass(device, tex, LoadOp::Clear(CLEAR));
+        let b = clear_pass(device, tex, LoadOp::Clear([0.0, 1.0, 0.0, 1.0]));
         device.run_list(b).unwrap();
-        assert_eq!(
-            tracked_layout(device, target),
-            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
-        );
         device.run_list(a).unwrap();
-        assert_eq!(
-            tracked_layout(device, target),
-            resting_layout(device, target)
-        );
         assert_texels(format, &read_texels(device, tex, format, 2, 2), &[CLEAR; 4]);
         device.destroy_texture(tex);
     }
@@ -2160,17 +2138,278 @@ mod tests {
                 array_layers: 1,
             })
             .unwrap();
-        let target = device.register_color_target(tex).unwrap();
-        let a = clear_pass(device, target, LoadOp::Clear(CLEAR), false);
-        let b = clear_pass(device, target, LoadOp::Load, true);
+        let a = clear_pass(device, tex, LoadOp::Clear(CLEAR));
+        let b = clear_pass(device, tex, LoadOp::Load);
         device.run_list(a).unwrap();
         device.run_list(b).unwrap();
         assert_texels(format, &read_texels(device, tex, format, 2, 2), &[CLEAR; 4]);
         device.destroy_texture(tex);
     }
 
-    /// A pass into a never-uploaded target still reads back: it marks the texture as holding
-    /// texels, so the copy does not start from `UNDEFINED`.
+    #[test]
+    fn passes_draw_into_one_level_of_one_layer() {
+        let Some(dev) = try_graphics_device() else {
+            return;
+        };
+        let device = vulkan(&dev);
+        let format = Format::Rgba8Unorm;
+        let tex = device
+            .create_texture(TextureDesc {
+                width: 4,
+                height: 4,
+                format,
+                usage: TextureUsage::RENDER_TARGET | TextureUsage::TRANSFER_SRC,
+                mip_levels: 2,
+                array_layers: 2,
+                ..tex_desc(TexDim::D2)
+            })
+            .unwrap();
+        let parts = [
+            (0, 0, [1.0, 0.0, 0.0, 1.0]),
+            (1, 0, [0.0, 1.0, 0.0, 1.0]),
+            (0, 1, [0.0, 0.0, 1.0, 1.0]),
+            (1, 1, [1.0, 1.0, 0.0, 1.0]),
+        ];
+        let mut list = device.create_command_list().unwrap();
+        for (level, layer, color) in parts {
+            list.begin_render_pass(&RenderPassDesc {
+                color: &[ColorAttachment {
+                    target: Target::texture(tex, level, layer),
+                    load: LoadOp::Clear(color),
+                    store: true,
+                }],
+                depth: None,
+            });
+            list.end_render_pass();
+        }
+        device.run_list(list).unwrap();
+        for (mip_level, layer, color) in parts {
+            let side = 4 >> mip_level;
+            let row = side * 4;
+            let out = device
+                .create_buffer(rw_desc(u64::from(row * side)))
+                .unwrap();
+            let region = TextureRegion {
+                mip_level,
+                layer,
+                ..TextureRegion::rect(0, 0, side, side)
+            };
+            let copied = device
+                .copy_texture_region_to_buffer(tex, region, out, 0, row)
+                .unwrap();
+            device.wait(copied, Duration::from_secs(5)).unwrap();
+            let raw = device.read_buffer(out, 0, u64::from(row * side)).unwrap();
+            let got: Vec<_> = raw
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|t| decode(format, t))
+                .collect();
+            assert_texels(format, &got, &vec![color; (side * side) as usize]);
+            device.destroy_buffer(out);
+        }
+        device.destroy_texture(tex);
+    }
+
+    /// Each pass samples what the one before it drew, in one list.
+    #[test]
+    fn a_pass_samples_what_an_earlier_pass_drew() {
+        let Some(dev) = try_graphics_device() else {
+            return;
+        };
+        let device = vulkan(&dev);
+        let format = Format::Rgba8Unorm;
+        let made = [(); 2].map(|_| {
+            device
+                .create_texture(TextureDesc {
+                    width: 2,
+                    height: 2,
+                    format,
+                    usage: TextureUsage::RENDER_TARGET
+                        | TextureUsage::SAMPLED
+                        | TextureUsage::TRANSFER_SRC,
+                    ..tex_desc(TexDim::D2)
+                })
+                .unwrap()
+        });
+        let sampler = device.create_sampler(SamplerDesc::default()).unwrap();
+        let slots = made.map(|tex| device.bind_texture(tex, sampler).unwrap());
+        let pipeline = quad_pipeline(device, &SAMPLE_FS, format, None);
+        let mut list = device.create_command_list().unwrap();
+        let pass = |target: TextureHandle, color| {
+            [ColorAttachment {
+                target: target.into(),
+                load: LoadOp::Clear(color),
+                store: true,
+            }]
+        };
+        list.begin_render_pass(&RenderPassDesc {
+            color: &pass(made[0], CLEAR),
+            depth: None,
+        });
+        list.end_render_pass();
+        // there and back, so the first one is drawn again after it was sampled
+        for (from, to) in [(0, 1), (1, 0)] {
+            list.begin_render_pass(&RenderPassDesc {
+                color: &pass(made[to], [0.0; 4]),
+                depth: None,
+            });
+            list.set_pipeline(pipeline);
+            list.set_viewport_scissor(ViewportScissor {
+                viewport: Viewport {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 2.0,
+                    height: 2.0,
+                    min_depth: 0.0,
+                    max_depth: 1.0,
+                },
+                scissor: None,
+            });
+            list.bind(Bindings {
+                textures: &[slots[from]],
+                scalars: &[Scalar::U32(slots[from])],
+                ..Default::default()
+            });
+            list.draw(0..6, 0..1);
+            list.end_render_pass();
+        }
+        device.run_list(list).unwrap();
+        for tex in made {
+            assert_texels(format, &read_texels(device, tex, format, 2, 2), &[CLEAR; 4]);
+        }
+        device.destroy_pipeline(pipeline);
+        device.destroy_sampler(sampler);
+        for tex in made {
+            device.destroy_texture(tex);
+        }
+    }
+
+    #[test]
+    fn a_pass_samples_another_level_of_its_target() {
+        const LEVEL_FS: zengpu_shader::ZslShader = zengpu_shader::zsl_shader!(
+            push P { slot: u32, level: f32 }
+            fragment fs(@location(0) uv: f32x2, tex: textures, p: P) -> f32x4 {
+                tex[p.slot].sample_level(uv, p.level)
+            }
+        );
+        let Some(dev) = try_graphics_device() else {
+            return;
+        };
+        let device = vulkan(&dev);
+        let format = Format::Rgba8Unorm;
+        let tex = device
+            .create_texture(TextureDesc {
+                width: 8,
+                height: 8,
+                format,
+                usage: TextureUsage::RENDER_TARGET
+                    | TextureUsage::SAMPLED
+                    | TextureUsage::TRANSFER_SRC,
+                mip_levels: 3,
+                ..tex_desc(TexDim::D2)
+            })
+            .unwrap();
+        let sampler = device.create_sampler(SamplerDesc::default()).unwrap();
+        let slot = device.bind_texture(tex, sampler).unwrap();
+        let pipeline = quad_pipeline(device, &LEVEL_FS, format, None);
+        let mut list = device.create_command_list().unwrap();
+        for level in 0..3u8 {
+            let side = f32::from(8u8 >> level);
+            list.begin_render_pass(&RenderPassDesc {
+                color: &[ColorAttachment {
+                    target: Target::texture(tex, u32::from(level), 0),
+                    load: LoadOp::Clear(if level == 0 { CLEAR } else { [0.0; 4] }),
+                    store: true,
+                }],
+                depth: None,
+            });
+            if level > 0 {
+                list.set_pipeline(pipeline);
+                list.set_viewport_scissor(ViewportScissor {
+                    viewport: Viewport {
+                        x: 0.0,
+                        y: 0.0,
+                        width: side,
+                        height: side,
+                        min_depth: 0.0,
+                        max_depth: 1.0,
+                    },
+                    scissor: None,
+                });
+                list.bind(Bindings {
+                    scalars: &[Scalar::U32(slot), Scalar::F32(f32::from(level - 1))],
+                    ..Default::default()
+                });
+                list.draw(0..6, 0..1);
+            }
+            list.end_render_pass();
+        }
+        device.run_list(list).unwrap();
+        let out = device.create_buffer(rw_desc(16)).unwrap();
+        let region = TextureRegion {
+            mip_level: 2,
+            ..TextureRegion::rect(0, 0, 2, 2)
+        };
+        let copied = device
+            .copy_texture_region_to_buffer(tex, region, out, 0, 8)
+            .unwrap();
+        device.wait(copied, Duration::from_secs(5)).unwrap();
+        let raw = device.read_buffer(out, 0, 16).unwrap();
+        let got: Vec<_> = raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|t| decode(format, t))
+            .collect();
+        assert_texels(format, &got, &[CLEAR; 4]);
+        device.destroy_buffer(out);
+        device.destroy_pipeline(pipeline);
+        device.destroy_sampler(sampler);
+        device.destroy_texture(tex);
+    }
+
+    #[test]
+    fn a_target_that_can_not_be_drawn_into_fails_the_list() {
+        let Some(dev) = try_graphics_device() else {
+            return;
+        };
+        let device = vulkan(&dev);
+        let color = render_target(device, Format::Rgba8Unorm, 2, 2);
+        let plain = device.create_texture(tex_desc(TexDim::D2)).unwrap();
+        let gone = render_target(device, Format::Rgba8Unorm, 2, 2);
+        device.destroy_texture(gone);
+        let fails = |what: &str, color: &[Target], depth: Option<Target>| {
+            let color: Vec<_> = color
+                .iter()
+                .map(|&target| ColorAttachment {
+                    target,
+                    load: LoadOp::Clear(CLEAR),
+                    store: true,
+                })
+                .collect();
+            let mut list = device.create_command_list().unwrap();
+            list.begin_render_pass(&RenderPassDesc {
+                color: &color,
+                depth: depth.map(|target| zengpu_hal::DepthAttachment {
+                    target,
+                    load: LoadOp::clear_depth(1.0),
+                    store: true,
+                }),
+            });
+            list.end_render_pass();
+            assert!(device.run_list(list).is_err(), "{what}");
+        };
+        fails("no RENDER_TARGET", &[plain.into()], None);
+        fails("destroyed", &[gone.into()], None);
+        fails("no such level", &[Target::texture(color, 1, 0)], None);
+        fails("no such layer", &[Target::texture(color, 0, 1)], None);
+        fails("the same one twice", &[color.into(), color.into()], None);
+        fails("color as depth", &[], Some(color.into()));
+        device.destroy_texture(color);
+        device.destroy_texture(plain);
+    }
+
     /// One indirect call with two draws, the second from instance 1: each instance covers its
     /// half of the target, so both halves show only if both draws ran from their own instance.
     #[test]
@@ -2198,7 +2437,7 @@ mod tests {
             return;
         }
         let format = Format::Rgba8Unorm;
-        let (tex, target) = render_target(device, format, 2, 2);
+        let tex = render_target(device, format, 2, 2);
         let vs = device.create_shader(HALF_VS.spirv_desc().unwrap()).unwrap();
         let fs = device.create_shader(RED_FS.spirv_desc().unwrap()).unwrap();
         let pipeline = device
@@ -2237,10 +2476,9 @@ mod tests {
         let mut cmd = device.create_command_list().unwrap();
         cmd.begin_render_pass(&RenderPassDesc {
             color: &[ColorAttachment {
-                target,
+                target: tex.into(),
                 load: LoadOp::clear_rgb(0.0, 0.0, 0.0),
                 store: true,
-                sample_after: true,
             }],
             depth: None,
         });
@@ -2350,14 +2588,13 @@ mod tests {
         let draws = upload(&le(&[6, 1, 0, 0, 0, 6, 1, 0, 0, 0]), BufferUsage::INDIRECT);
         for (count, want) in [(0u32, [0.0, 0.0, 0.0, 1.0]), (1, [1.0, 0.0, 0.0, 1.0])] {
             let counts = upload(&le(&[count]), BufferUsage::INDIRECT);
-            let (tex, target) = render_target(device, format, 2, 2);
+            let tex = render_target(device, format, 2, 2);
             let mut cmd = device.create_command_list().unwrap();
             cmd.begin_render_pass(&RenderPassDesc {
                 color: &[ColorAttachment {
-                    target,
+                    target: tex.into(),
                     load: LoadOp::clear_rgb(0.0, 0.0, 0.0),
                     store: true,
-                    sample_after: true,
                 }],
                 depth: None,
             });
@@ -2409,7 +2646,7 @@ mod tests {
         };
         let device = vulkan(&dev);
         let format = Format::Rgba8Unorm;
-        let (tex, target) = render_target(device, format, 2, 2);
+        let tex = render_target(device, format, 2, 2);
         let attrs = [VertexAttribute {
             location: 0,
             offset: 0,
@@ -2468,10 +2705,9 @@ mod tests {
         let mut cmd = device.create_command_list().unwrap();
         cmd.begin_render_pass(&RenderPassDesc {
             color: &[ColorAttachment {
-                target,
+                target: tex.into(),
                 load: LoadOp::clear_rgb(0.0, 0.0, 0.0),
                 store: true,
-                sample_after: true,
             }],
             depth: None,
         });
@@ -2511,7 +2747,7 @@ mod tests {
         inputs: &[BufferHandle],
     ) -> Vec<u32> {
         let format = Format::Rgba8Unorm;
-        let (tex, target) = render_target(dev, format, 4, 4);
+        let tex = render_target(dev, format, 4, 4);
         let pipeline = quad_pipeline(dev, fs, format, None);
         let counter = dev
             .create_buffer(BufferDesc {
@@ -2525,10 +2761,9 @@ mod tests {
         slots.extend(inputs.iter().map(|b| b.index()));
         let mut cmd = dev.create_command_list().unwrap();
         let color = [ColorAttachment {
-            target,
+            target: tex.into(),
             load: LoadOp::clear_rgb(0.0, 0.0, 0.0),
             store: true,
-            sample_after: false,
         }];
         cmd.begin_render_pass(&RenderPassDesc {
             color: &color,
@@ -2637,7 +2872,7 @@ mod tests {
         draws: &[(f32, u32, u32)],
     ) -> Vec<u64> {
         let format = Format::Rgba8Unorm;
-        let (tex, target) = render_target(dev, format, 4, 4);
+        let tex = render_target(dev, format, 4, 4);
         let pipeline = quad_pipeline(dev, fs, format, None);
         let vis = dev
             .create_buffer(BufferDesc {
@@ -2649,10 +2884,9 @@ mod tests {
         dev.write_buffer(vis, 0, &[0; 16 * 8]).unwrap();
         let mut cmd = dev.create_command_list().unwrap();
         let color = [ColorAttachment {
-            target,
+            target: tex.into(),
             load: LoadOp::clear_rgb(0.0, 0.0, 0.0),
             store: true,
-            sample_after: false,
         }];
         cmd.begin_render_pass(&RenderPassDesc {
             color: &color,
@@ -3095,15 +3329,14 @@ mod tests {
         after: impl FnOnce(),
     ) -> Result<()> {
         let format = Format::Rgba8Unorm;
-        let (out, target) = render_target(device, format, 2, 2);
+        let out = render_target(device, format, 2, 2);
         let pipeline = quad_pipeline(device, &HALF_RED_FS, format, None);
         let mut cmd = device.create_command_list().unwrap();
         cmd.begin_render_pass(&RenderPassDesc {
             color: &[ColorAttachment {
-                target,
+                target: out.into(),
                 load: LoadOp::Clear([0.0; 4]),
                 store: true,
-                sample_after: true,
             }],
             depth: None,
         });
@@ -3161,14 +3394,13 @@ mod tests {
         };
         let device = vulkan(&dev);
         let format = Format::Rgba8Unorm;
-        let pass = |target, load| {
+        let pass = |target: TextureHandle, load| {
             let mut cmd = device.create_command_list().unwrap();
             cmd.begin_render_pass(&RenderPassDesc {
                 color: &[ColorAttachment {
-                    target,
+                    target: target.into(),
                     load,
                     store: true,
-                    sample_after: true,
                 }],
                 depth: None,
             });
@@ -3176,14 +3408,14 @@ mod tests {
             device.run_list(cmd).unwrap();
         };
 
-        let offscreen = OffscreenTarget::new(device, format, 2, 2).unwrap();
-        pass(offscreen.target_handle(), LoadOp::Clear(CLEAR));
-        let got = read_texels(device, offscreen.texture_handle(), format, 2, 2);
+        let drawn = render_target(device, format, 2, 2);
+        pass(drawn, LoadOp::Clear(CLEAR));
+        let got = read_texels(device, drawn, format, 2, 2);
         assert_texels(format, &got, &[CLEAR; 4]);
-        pass(offscreen.target_handle(), LoadOp::Load);
-        let got = read_texels(device, offscreen.texture_handle(), format, 2, 2);
+        pass(drawn, LoadOp::Load);
+        let got = read_texels(device, drawn, format, 2, 2);
         assert_texels(format, &got, &[CLEAR; 4]);
-        drop(offscreen);
+        device.destroy_texture(drawn);
 
         let tex = device
             .create_texture(TextureDesc {
@@ -3200,12 +3432,10 @@ mod tests {
                 array_layers: 1,
             })
             .unwrap();
-        let target = device.register_color_target(tex).unwrap();
         device.upload_texture_data(tex, &[255u8; 16]).unwrap();
-        pass(target, LoadOp::Load);
+        pass(tex, LoadOp::Load);
         let got = read_texels(device, tex, format, 2, 2);
         assert_texels(format, &got, &[[1.0; 4]; 4]);
-        device.unregister_render_target(target);
         device.destroy_texture(tex);
     }
 
@@ -3245,7 +3475,6 @@ mod tests {
                 array_layers: 1,
             })
             .unwrap();
-        let target = device.register_depth_texture(depth).unwrap();
         let sampler = device
             .create_sampler(SamplerDesc {
                 min_filter: FilterMode::Nearest,
@@ -3255,7 +3484,7 @@ mod tests {
             })
             .unwrap();
         let slot = device.bind_texture(depth, sampler).unwrap();
-        let (out, out_target) = render_target(device, Format::Rgba32Float, 2, 1);
+        let out = render_target(device, Format::Rgba32Float, 2, 1);
         let pipeline = quad_pipeline(device, &SAMPLE_FS, Format::Rgba32Float, None);
         // the second frame draws over a texture the first one sampled
         for value in [0.25_f32, 0.75] {
@@ -3263,7 +3492,7 @@ mod tests {
             cmd.begin_render_pass(&RenderPassDesc {
                 color: &[],
                 depth: Some(zengpu_hal::DepthAttachment {
-                    target,
+                    target: depth.into(),
                     load: LoadOp::clear_depth(value),
                     store: true,
                 }),
@@ -3272,7 +3501,7 @@ mod tests {
             device.run_list(cmd).unwrap();
             draw_quad(
                 device,
-                out_target,
+                out,
                 LoadOp::Clear([0.0; 4]),
                 pipeline,
                 &[Scalar::U32(slot)],
@@ -3283,26 +3512,9 @@ mod tests {
                 assert!((texel[0] - value).abs() < 1e-6, "{texel:?} for {value}");
             }
         }
-        // a color texture or a depth one that can not be sampled is refused
-        let plain = device
-            .create_texture(TextureDesc {
-                format: Format::Depth32Float,
-                usage: TextureUsage::RENDER_TARGET,
-                width: 2,
-                height: 1,
-                depth: 1,
-                samples: 1,
-                dimension: TexDim::D2,
-                mip_levels: 1,
-                array_layers: 1,
-            })
-            .unwrap();
-        assert!(device.register_depth_texture(plain).is_none());
-        assert!(device.register_depth_texture(out).is_none());
         device.destroy_pipeline(pipeline);
         device.destroy_texture(out);
         device.destroy_sampler(sampler);
-        device.destroy_texture(plain);
         device.destroy_texture(depth);
     }
 
@@ -3365,8 +3577,7 @@ mod tests {
                 array_layers: 1,
             })
             .unwrap();
-        let target = device.register_depth_texture(depth).unwrap();
-        let (dummy, dummy_target) = render_target(device, Format::Rgba32Float, 2, 2);
+        let dummy = render_target(device, Format::Rgba32Float, 2, 2);
         let pipeline = depth_pipeline(device);
         let texels = [(0, 0, 0.2_f32), (1, 0, 0.4), (0, 1, 0.6), (1, 1, 0.8)];
         for (i, &(x, y, z)) in texels.iter().enumerate() {
@@ -3378,13 +3589,12 @@ mod tests {
             let mut cmd = device.create_command_list().unwrap();
             cmd.begin_render_pass(&RenderPassDesc {
                 color: &[ColorAttachment {
-                    target: dummy_target,
+                    target: dummy.into(),
                     load: LoadOp::Load,
                     store: true,
-                    sample_after: false,
                 }],
                 depth: Some(zengpu_hal::DepthAttachment {
-                    target,
+                    target: depth.into(),
                     load,
                     store: true,
                 }),
@@ -3422,8 +3632,8 @@ mod tests {
             })
             .unwrap();
         let slot = device.bind_texture(depth, sampler).unwrap();
-        let (centres, centre_target) = render_target(device, Format::Rgba32Float, 2, 2);
-        let (middle, middle_target) = render_target(device, Format::Rgba32Float, 1, 1);
+        let centres = render_target(device, Format::Rgba32Float, 2, 2);
+        let middle = render_target(device, Format::Rgba32Float, 1, 1);
         let fs = quad_pipeline(device, &COMPARE_FS, Format::Rgba32Float, None);
         let cases = [
             (0.1_f32, [1.0_f32, 1.0, 1.0, 1.0], 1.0_f32),
@@ -3434,7 +3644,7 @@ mod tests {
             let scalars = [Scalar::U32(slot), Scalar::F32(dref)];
             draw_quad(
                 device,
-                centre_target,
+                centres,
                 LoadOp::Clear([0.0; 4]),
                 fs,
                 &scalars,
@@ -3449,7 +3659,7 @@ mod tests {
             }
             draw_quad(
                 device,
-                middle_target,
+                middle,
                 LoadOp::Clear([0.0; 4]),
                 fs,
                 &scalars,
@@ -3465,10 +3675,6 @@ mod tests {
 
         device.destroy_pipeline(fs);
         device.destroy_pipeline(pipeline);
-        device.unregister_render_target(centre_target);
-        device.unregister_render_target(middle_target);
-        device.unregister_render_target(dummy_target);
-        device.unregister_render_target(target);
         device.destroy_texture(centres);
         device.destroy_texture(middle);
         device.destroy_texture(dummy);
@@ -3608,11 +3814,11 @@ mod tests {
             .unwrap();
         let slot = device.bind_texture(tex, sampler).unwrap();
         let out_format = Format::Rgba32Float;
-        let (out, target) = render_target(device, out_format, 2, 2);
+        let out = render_target(device, out_format, 2, 2);
         let pipeline = quad_pipeline(device, &SAMPLE_FS, out_format, None);
         draw_quad(
             device,
-            target,
+            out,
             LoadOp::Clear([0.0; 4]),
             pipeline,
             &[Scalar::U32(slot)],
@@ -3670,12 +3876,12 @@ mod tests {
             })
             .unwrap();
         let slot = device.bind_texture(src, sampler).unwrap();
-        let (out, target) = render_target(device, format, 4, 4);
+        let out = render_target(device, format, 4, 4);
         let pipeline = quad_pipeline(device, &BIAS_FS, format, None);
         for (bias, level) in [(0.0, 0), (1.0, 1), (2.0, 2)] {
             let scalars = [Scalar::U32(slot), Scalar::F32(bias)];
             let load = LoadOp::Clear([0.0; 4]);
-            draw_quad(device, target, load, pipeline, &scalars, (4, 4));
+            draw_quad(device, out, load, pipeline, &scalars, (4, 4));
             let want = levels[level].map(|c| f32::from(c) / 255.0);
             assert_texels(format, &read_texels(device, out, format, 4, 4), &[want; 16]);
         }
@@ -3720,7 +3926,6 @@ mod tests {
                 ..tex_desc(TexDim::D2)
             })
             .unwrap();
-        let target = device.register_color_target(tex).unwrap();
         let shader = device.create_shader(DOUBLE.spirv_desc().unwrap()).unwrap();
         let double = device
             .create_compute_pipeline(ComputePipelineDesc {
@@ -3744,10 +3949,9 @@ mod tests {
             let mut list = device.create_command_list().unwrap();
             let pass = |load| {
                 [ColorAttachment {
-                    target,
+                    target: tex.into(),
                     load,
                     store: true,
-                    sample_after: true,
                 }]
             };
             list.begin_render_pass(&RenderPassDesc {
@@ -3792,11 +3996,11 @@ mod tests {
     fn sample_centre(device: &VulkanDevice, src: TextureHandle, sampler: SamplerHandle) -> f32 {
         let slot = device.bind_texture(src, sampler).unwrap();
         let out_format = Format::Rgba32Float;
-        let (out, target) = render_target(device, out_format, 1, 1);
+        let out = render_target(device, out_format, 1, 1);
         let pipeline = quad_pipeline(device, &SAMPLE_FS, out_format, None);
         draw_quad(
             device,
-            target,
+            out,
             LoadOp::Clear([0.0; 4]),
             pipeline,
             &[Scalar::U32(slot)],
@@ -4732,7 +4936,7 @@ mod tests {
         };
         let device = vulkan(&dev);
         let format = Format::Rgba32Float;
-        let (out, target) = render_target(device, format, 2, 2);
+        let out = render_target(device, format, 2, 2);
         let pipeline = quad_pipeline(device, &LOOK_FS, format, None);
         let sampler = device.create_sampler(SamplerDesc::default()).unwrap();
         // large ones, their memory goes back to the driver
@@ -4754,7 +4958,7 @@ mod tests {
             // a buffer is its slot behind the scalars
             let slots = [Scalar::U32(was), Scalar::U32(gone.index())];
             let load = LoadOp::Clear([0.5; 4]);
-            draw_quad(device, target, load, pipeline, &slots, (2, 2));
+            draw_quad(device, out, load, pipeline, &slots, (2, 2));
             read_texels(device, out, format, 2, 2)
         };
         assert_texels(format, &look(), &[[1.0; 4]; 4]);
@@ -5476,15 +5680,14 @@ mod tests {
             })
             .unwrap();
         let slot = device.bind_texture(src_tex, sampler).unwrap();
-        let (target_tex, target) = render_target(device, Format::Rgba8Unorm, w, h);
+        let target = render_target(device, Format::Rgba8Unorm, w, h);
         let pipeline = quad_pipeline(device, &SAMPLE_FS, Format::Rgba8Unorm, None);
         let ms = median_ms(WARM, REPS, || {
             let mut cmd = device.create_command_list().unwrap();
             let color = [ColorAttachment {
-                target,
+                target: target.into(),
                 load: LoadOp::Clear([0.0; 4]),
                 store: true,
-                sample_after: true,
             }];
             cmd.begin_render_pass(&RenderPassDesc {
                 color: &color,
@@ -5527,7 +5730,7 @@ mod tests {
         });
         out.push(("image copy to buffer 2048^2 rgba8".to_string(), ms));
         device.destroy_buffer(readback);
-        device.destroy_texture(target_tex);
+        device.destroy_texture(target);
         device.destroy_texture(src_tex);
         device.destroy_sampler(sampler);
 
@@ -5891,7 +6094,6 @@ mod tests {
                 array_layers: 1,
             })
             .unwrap();
-        let target = dev.register_depth_texture(depth).unwrap();
         let sampler = dev.create_sampler(SamplerDesc::default()).unwrap();
         let slot = dev.bind_texture(depth, sampler).unwrap();
         let readable = |size| {
@@ -5915,7 +6117,7 @@ mod tests {
         list.begin_render_pass(&RenderPassDesc {
             color: &[],
             depth: Some(zengpu_hal::DepthAttachment {
-                target,
+                target: depth.into(),
                 load: LoadOp::clear_depth(0.375),
                 store: true,
             }),
@@ -6485,6 +6687,48 @@ mod tests {
         dev.destroy_buffer(dst);
         dev.destroy_pipeline(pipeline);
         dev.destroy_shader(shader);
+    }
+
+    /// The first use of a new image is on the compute queue.
+    #[test]
+    fn the_compute_queue_stores_to_a_new_image() {
+        use zengpu_shader::{ZslShader, zsl_shader};
+
+        const FILL: ZslShader = zsl_shader!(
+            @workgroup_size(8, 8)
+            kernel fill(dst: image, id: global_id) {
+                dst.store(id.x, id.y, 0.0, 1.0, 0.0, 1.0)
+            }
+        );
+        let Some((dev, _guard)) = try_async_device(false) else {
+            return;
+        };
+        if dev.limits().max_storage_textures == 0 {
+            return;
+        }
+        let fill = FILL.compute_pipeline(&dev).unwrap();
+        let image = dev
+            .create_texture(TextureDesc {
+                usage: TextureUsage::STORAGE | TextureUsage::TRANSFER_SRC,
+                ..tex_desc(TexDim::D2)
+            })
+            .unwrap();
+        let images = [image.index()];
+        let op = Op::Dispatch(DispatchOp {
+            pipeline: fill,
+            bindings: Bindings {
+                images: &images,
+                ..Default::default()
+            },
+            grid: [1, 1, 1],
+        });
+        let filled = dev.submit(Queue::Compute, &[op], &[]).unwrap();
+        dev.wait(filled, Duration::from_secs(5)).unwrap();
+        let format = Format::Rgba8Unorm;
+        let got = read_texels(&dev, image, format, 8, 8);
+        assert_texels(format, &got, &[[0.0, 1.0, 0.0, 1.0]; 64]);
+        dev.destroy_texture(image);
+        dev.destroy_pipeline(fill);
     }
 
     #[test]

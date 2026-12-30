@@ -6,12 +6,13 @@ use std::sync::{Arc, Mutex};
 
 use ash::vk;
 use zengpu_hal::{
-    Acquire, Frame, GpuError, Point, Result, SlotMap, Surface, SurfaceConfig, SurfaceError,
+    Acquire, Frame, GpuError, Point, Result, SlotMap, Surface, SurfaceConfig, SurfaceError, Target,
     TargetHandle, UsageError, WindowHandles, marker,
 };
 
+use crate::barrier;
 use crate::command_list::{COLOR_SUBRESOURCE, VulkanCommandList};
-use crate::device::{Lane, Queues, VulkanDevice, VulkanDeviceInner, VulkanRenderTarget};
+use crate::device::{FrameImage, Lane, Queues, VulkanDevice, VulkanDeviceInner};
 use crate::swapchain::{BeginFrame, Swapchain};
 
 /// Frames in flight. Three slots absorb one slow frame and bound the latency.
@@ -35,8 +36,8 @@ struct FrameToken {
 static NEXT_SURFACE_ID: AtomicU64 = AtomicU64::new(1);
 
 impl Frame for VulkanFrame {
-    fn target(&self) -> TargetHandle {
-        self.target
+    fn target(&self) -> Target {
+        Target::Frame(self.target)
     }
 }
 
@@ -44,7 +45,7 @@ impl Frame for VulkanFrame {
 pub struct VulkanSurface {
     inner: Arc<VulkanDeviceInner>,
     swapchain: Swapchain,
-    render_targets: Arc<Mutex<SlotMap<marker::RenderTarget, VulkanRenderTarget>>>,
+    frames: Arc<Mutex<SlotMap<marker::RenderTarget, FrameImage>>>,
     queues: Arc<Queues>,
     /// One render-target handle per swapchain image, rebuilt on resize/recreate.
     targets: Mutex<Vec<TargetHandle>>,
@@ -66,7 +67,7 @@ impl VulkanSurface {
         let surface = Self {
             inner: Arc::clone(&device.inner),
             swapchain,
-            render_targets: Arc::clone(&device.render_targets),
+            frames: Arc::clone(&device.frames),
             queues: Arc::clone(&device.queues),
             targets: Mutex::new(Vec::new()),
             outstanding: Mutex::new(None),
@@ -84,23 +85,19 @@ impl VulkanSurface {
         self.generation.fetch_add(1, Ordering::AcqRel);
         let images = self.swapchain.images();
         let image_views = self.swapchain.image_views();
-        let format = self.swapchain.raw_format();
         let extent = self.swapchain.raw_extent();
 
-        let mut render_targets = self.render_targets.lock().unwrap();
+        let mut frames = self.frames.lock().unwrap();
         let mut targets = self.targets.lock().unwrap();
         for handle in targets.drain(..) {
-            render_targets.remove(handle);
+            frames.remove(handle);
         }
         for (&image, &view) in images.iter().zip(&image_views) {
-            targets.push(render_targets.insert(VulkanRenderTarget {
+            targets.push(frames.insert(FrameImage {
                 image,
                 view,
-                format,
                 extent,
                 layout: vk::ImageLayout::UNDEFINED,
-                resting: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                texture: None,
             }));
         }
     }
@@ -114,34 +111,22 @@ impl VulkanSurface {
         };
         let target = self.targets.lock().unwrap()[index as usize];
         let cmd = self.queues.record(Lane::Main, |dev, cmd| {
-            if let Some(rt) = self.render_targets.lock().unwrap().get_mut(target) {
-                // the dropped recording never ran, so whatever layout it noted is not the image's
-                let barrier = vk::ImageMemoryBarrier {
-                    old_layout: vk::ImageLayout::UNDEFINED,
-                    new_layout: vk::ImageLayout::PRESENT_SRC_KHR,
-                    image: rt.image,
-                    subresource_range: COLOR_SUBRESOURCE,
-                    src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
-                    dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
-                    ..Default::default()
-                };
-                rt.layout = vk::ImageLayout::PRESENT_SRC_KHR;
-                unsafe {
-                    dev.cmd_pipeline_barrier(
-                        cmd,
-                        vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-                        vk::PipelineStageFlags::BOTTOM_OF_PIPE,
-                        vk::DependencyFlags::empty(),
-                        &[],
-                        &[],
-                        &[barrier],
-                    );
-                }
+            if let Some(rt) = self.frames.lock().unwrap().get_mut(target) {
+                let shown = vk::ImageLayout::PRESENT_SRC_KHR;
+                let none = vk::AccessFlags::empty();
+                let (from, to) = (vk::ImageLayout::UNDEFINED, shown);
+                let change = barrier::image(rt.image, COLOR_SUBRESOURCE, (from, to), none, none);
+                rt.layout = shown;
+                let (drawn, end) = (
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                    vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                );
+                unsafe { barrier::submit(dev, cmd, drawn, end, &[], &[], &[change]) };
             }
             Ok(())
         })?;
         let handoff = Some(self.swapchain.handoff(current, index));
-        let point = self.queues.submit(Lane::Main, &[cmd], &[], handoff)?;
+        let point = self.queues.submit(Lane::Main, cmd, &[], handoff)?;
         self.outstanding.lock().unwrap().take();
         if self.swapchain.show(current, index, point)? {
             self.rebuild_targets();
@@ -247,9 +232,9 @@ impl Drop for VulkanSurface {
     fn drop(&mut self) {
         // a dropped frame still holds an image and a signaled semaphore
         let _ = self.recover_dropped();
-        let mut render_targets = self.render_targets.lock().unwrap();
+        let mut frames = self.frames.lock().unwrap();
         for handle in self.targets.lock().unwrap().drain(..) {
-            render_targets.remove(handle);
+            frames.remove(handle);
         }
     }
 }
@@ -352,7 +337,6 @@ mod tests {
                         target: frame.target(),
                         load: LoadOp::Clear([0.0, 0.0, 0.0, 1.0]),
                         store: true,
-                        sample_after: false,
                     }],
                     depth: None,
                 });
@@ -398,7 +382,6 @@ mod tests {
                 target: frame.target(),
                 load: LoadOp::Clear([0.0, 0.0, 0.0, 1.0]),
                 store: true,
-                sample_after: false,
             }],
             depth: None,
         });
@@ -460,7 +443,6 @@ mod tests {
                     target: frame.target(),
                     load: LoadOp::Clear([0.0, 0.0, 0.0, 1.0]),
                     store: true,
-                    sample_after: false,
                 }],
                 depth: None,
             });
@@ -536,7 +518,6 @@ mod tests {
                     target: frame.target(),
                     load: LoadOp::Clear([0.0, 0.0, 0.0, 1.0]),
                     store: true,
-                    sample_after: false,
                 }],
                 depth: None,
             });

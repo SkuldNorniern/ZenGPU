@@ -5,7 +5,7 @@
 //! overflow pool. `queue_texture_writes` shares one submit among writes until a flush. Each copy
 //! ends with a barrier for whatever reads next.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::mem;
 use std::ptr::copy_nonoverlapping;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -17,7 +17,7 @@ use zengpu_hal::{
 };
 
 use super::{VulkanDevice, VulkanTexture};
-use crate::barrier;
+use crate::barrier::{self, At, Batch, ImageRules, Part};
 
 /// Ring starts at this size and doubles up to `RING_MAX`.
 const RING_START: u64 = 4 << 20;
@@ -212,25 +212,11 @@ const QUEUE_FLUSH_BYTES: u64 = 32 << 20;
 const PENDING: u64 = u64::MAX;
 
 struct Placed {
-    image: vk::Image,
-    resting: vk::ImageLayout,
+    part: Part,
     region: TextureRegion,
     format: Format,
-    was_ready: bool,
     offset: u64,
     row_texels: u32,
-}
-
-/// A batch can initialize several regions of the same mip/layer. Only its first
-/// write may discard undefined contents; later writes must preserve earlier ones.
-fn batch_write_ready(
-    initialized: &mut HashSet<(vk::Image, u32, u32)>,
-    image: vk::Image,
-    region: TextureRegion,
-    was_ready: bool,
-) -> bool {
-    let first = initialized.insert((image, region.mip_level, region.layer));
-    was_ready || !first
 }
 
 impl VulkanDevice {
@@ -304,11 +290,7 @@ impl VulkanDevice {
         } else {
             self.staging.lock().unwrap().settle(staging, base, last);
         }
-        let point = submitted?;
-        for write in writes {
-            self.mark_ready(write.texture, write.region);
-        }
-        Ok(point)
+        submitted
     }
 
     /// Copies `writes` into staging now and records them at the next flush.
@@ -384,10 +366,8 @@ impl VulkanDevice {
         if queued.groups.is_empty() {
             return Ok(Point::DONE);
         }
-        let mut initialized = HashSet::new();
         let mut recorded: Vec<(vk::Buffer, Vec<Placed>)> = Vec::with_capacity(queued.groups.len());
         let mut uses = Vec::with_capacity(queued.groups.len());
-        let mut done = Vec::new();
         for group in &queued.groups {
             let Ok(staging_vk) = self.vk_buffer(group.staging) else {
                 continue;
@@ -396,30 +376,22 @@ impl VulkanDevice {
             let mut placed = Vec::with_capacity(group.items.len());
             for &(texture, region, offset) in &group.items {
                 // A texture destroyed since it was queued has nothing left to write.
-                let (Ok(format), Ok((image, resting))) =
-                    (self.texture_format(texture), self.image_of(texture))
+                let (Ok(format), Ok(part)) =
+                    (self.texture_format(texture), self.part_of(texture, region))
                 else {
                     continue;
                 };
                 placed.push(Placed {
-                    image,
-                    resting,
+                    part,
                     region,
                     format,
-                    was_ready: batch_write_ready(
-                        &mut initialized,
-                        image,
-                        region,
-                        self.is_ready(texture, region),
-                    ),
                     offset,
                     row_texels: packed_row_texels(format, region.width),
                 });
-                done.push((texture, region));
             }
             recorded.push((staging_vk, placed));
         }
-        let graphics = self.inner.graphics;
+        let rules = self.inner.image_rules;
         self.staging
             .lock()
             .unwrap()
@@ -427,7 +399,7 @@ impl VulkanDevice {
             .fetch_add(1, Ordering::Relaxed);
         let submitted = self.submit_transfer(&uses, |dev, cmd| {
             for (buffer, placed) in &recorded {
-                record_buffer_to_images(dev, cmd, *buffer, placed, graphics);
+                record_buffer_to_images(dev, cmd, *buffer, placed, rules);
             }
             Ok(())
         });
@@ -435,11 +407,7 @@ impl VulkanDevice {
         for group in &queued.groups {
             self.settle_staging(group.staging, group.base, group.own_buffer, last);
         }
-        let point = submitted?;
-        for (texture, region) in done {
-            self.mark_ready(texture, region);
-        }
-        Ok(point)
+        submitted
     }
 
     fn fill_and_submit(
@@ -449,37 +417,28 @@ impl VulkanDevice {
         (staging, base): (BufferHandle, u64),
     ) -> Result<Point> {
         let mut placed = Vec::with_capacity(writes.len());
-        let mut initialized = HashSet::with_capacity(writes.len());
         let mut at = base;
         for (write, size) in writes.iter().zip(sizes) {
             self.copy_rows_into(staging, at, write)?;
             let format = self.texture_format(write.texture)?;
-            let (image, resting) = self.image_of(write.texture)?;
             placed.push(Placed {
-                image,
-                resting,
+                part: self.part_of(write.texture, write.region)?,
                 region: write.region,
                 format,
-                was_ready: batch_write_ready(
-                    &mut initialized,
-                    image,
-                    write.region,
-                    self.is_ready(write.texture, write.region),
-                ),
                 offset: at,
                 row_texels: packed_row_texels(format, write.region.width),
             });
             at += size.next_multiple_of(RING_ALIGN);
         }
         let staging_vk = self.vk_buffer(staging)?;
-        let graphics = self.inner.graphics;
+        let rules = self.inner.image_rules;
         self.staging
             .lock()
             .unwrap()
             .submits
             .fetch_add(1, Ordering::Relaxed);
         self.submit_transfer(&[staging.index()], |dev, cmd| {
-            record_buffer_to_images(dev, cmd, staging_vk, &placed, graphics);
+            record_buffer_to_images(dev, cmd, staging_vk, &placed, rules);
             Ok(())
         })
     }
@@ -499,19 +458,17 @@ impl VulkanDevice {
         let row_texels = rows_in_texels(format, bytes_per_row, region.width)?;
         let span = span_bytes(format, region, bytes_per_row);
         self.check_buffer(buffer, offset, span, BufferUsage::TRANSFER_SRC)?;
-        let (image, resting) = self.image_of(texture)?;
         let placed = [Placed {
-            image,
-            resting,
+            part: self.part_of(texture, region)?,
             region,
             format,
-            was_ready: self.is_ready(texture, region),
             offset,
             row_texels,
         }];
         let vk_buffer = self.vk_buffer(buffer)?;
-        let graphics = self.inner.graphics;
-        let point = self.submit_transfer(&[buffer.index()], |dev, cmd| {
+        let rules = self.inner.image_rules;
+        self.submit_transfer(&[buffer.index()], |dev, cmd| {
+            // earlier writers of the source range are unknown here
             let staged = barrier::buffer(
                 vk_buffer,
                 offset,
@@ -519,23 +476,15 @@ impl VulkanDevice {
                 vk::AccessFlags::MEMORY_WRITE,
                 vk::AccessFlags::TRANSFER_READ,
             );
-            // Earlier writers of the source range are unknown here, so the source stage stays broad.
-            unsafe {
-                barrier::submit(
-                    dev,
-                    cmd,
-                    vk::PipelineStageFlags::ALL_COMMANDS,
-                    vk::PipelineStageFlags::TRANSFER,
-                    &[],
-                    &[staged],
-                    &[],
-                );
-            }
-            record_buffer_to_images(dev, cmd, vk_buffer, &placed, graphics);
+            let (all, copy) = (
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::PipelineStageFlags::TRANSFER,
+            );
+            let batch = Batch::new(rules).buffer(staged, all, copy);
+            unsafe { batch.record(dev, cmd) };
+            record_buffer_to_images(dev, cmd, vk_buffer, &placed, rules);
             Ok(())
-        })?;
-        self.mark_ready(texture, region);
-        Ok(point)
+        })
     }
 
     pub(crate) fn copy_texture_region_to_buffer_impl(
@@ -553,50 +502,12 @@ impl VulkanDevice {
         let row_texels = rows_in_texels(format, bytes_per_row, region.width)?;
         let span = span_bytes(format, region, bytes_per_row);
         self.check_buffer(buffer, offset, span, BufferUsage::TRANSFER_DST)?;
-        let (image, resting) = self.image_of(texture)?;
-        let was_ready = self.is_ready(texture, region);
+        let part = self.part_of(texture, region)?;
         let vk_buffer = self.vk_buffer(buffer)?;
-        let graphics = self.inner.graphics;
-        let point = self.submit_transfer(&[buffer.index()], |dev, cmd| {
-            let from = if was_ready {
-                resting
-            } else {
-                vk::ImageLayout::UNDEFINED
-            };
-            image_barrier(
-                dev,
-                cmd,
-                image,
-                subresource(region, format),
-                (from, vk::ImageLayout::TRANSFER_SRC_OPTIMAL),
-                (
-                    vk::PipelineStageFlags::ALL_COMMANDS,
-                    vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
-                ),
-                (
-                    vk::PipelineStageFlags::TRANSFER,
-                    vk::AccessFlags::TRANSFER_READ,
-                ),
-            );
-            unsafe {
-                dev.cmd_copy_image_to_buffer(
-                    cmd,
-                    image,
-                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    vk_buffer,
-                    &[buffer_image_copy(region, format, offset, row_texels)],
-                );
-            }
-            // One call for the image back to its resting layout and the host read of the copy.
-            let (image_users, image_access) = barrier::image_users(graphics);
-            let (buffer_users, _) = barrier::buffer_users(graphics);
-            let back = barrier::image(
-                image,
-                subresource(region, format),
-                (vk::ImageLayout::TRANSFER_SRC_OPTIMAL, resting),
-                vk::AccessFlags::TRANSFER_READ,
-                image_access,
-            );
+        let rules = self.inner.image_rules;
+        self.submit_transfer(&[buffer.index()], |dev, cmd| {
+            let begin = Batch::new(rules).image(part, At::Rest, At::CopyFrom);
+            let (users, _) = barrier::buffer_users(rules.graphics);
             let host = barrier::buffer(
                 vk_buffer,
                 offset,
@@ -604,21 +515,26 @@ impl VulkanDevice {
                 vk::AccessFlags::TRANSFER_WRITE,
                 vk::AccessFlags::HOST_READ | vk::AccessFlags::MEMORY_READ,
             );
-            unsafe {
-                barrier::submit(
-                    dev,
-                    cmd,
+            let end = Batch::new(rules)
+                .image(part, At::CopyFrom, At::Rest)
+                .buffer(
+                    host,
                     vk::PipelineStageFlags::TRANSFER,
-                    image_users | buffer_users | vk::PipelineStageFlags::HOST,
-                    &[],
-                    &[host],
-                    &[back],
+                    users | vk::PipelineStageFlags::HOST,
                 );
+            unsafe {
+                begin.record(dev, cmd);
+                dev.cmd_copy_image_to_buffer(
+                    cmd,
+                    part.image,
+                    rules.copy_from,
+                    vk_buffer,
+                    &[buffer_image_copy(region, format, offset, row_texels)],
+                );
+                end.record(dev, cmd);
             }
             Ok(())
-        })?;
-        self.mark_ready(texture, region);
-        Ok(point)
+        })
     }
 
     /// Copies layers `0..layers` of every mip the two share, on the device. Growing a layered
@@ -631,7 +547,7 @@ impl VulkanDevice {
     ) -> Result<Point> {
         self.flush_queued_writes()?;
         let invalid = |msg: String| GpuError::InvalidUsage(UsageError::BindingMismatch(msg));
-        let (src_image, src_resting, dst_image, dst_resting, format, extent, mips) = {
+        let (from, to, copies) = {
             let textures = self.textures.lock().unwrap();
             let s = textures.get(src).ok_or_else(stale_texture)?;
             let d = textures.get(dst).ok_or_else(stale_texture)?;
@@ -663,54 +579,10 @@ impl VulkanDevice {
                 )));
             }
             let mips = s.mip_levels.min(d.mip_levels);
-            if !(0..layers).all(|l| (0..mips).all(|m| s.is_ready(m, l))) {
-                return Err(invalid("the source layers hold no texels yet".into()));
-            }
-            (
-                s.image,
-                s.resting,
-                d.image,
-                d.resting,
-                s.hal_format,
-                s.extent,
-                mips,
-            )
-        };
-        let aspect = copy_aspect(format);
-        let range = vk::ImageSubresourceRange {
-            aspect_mask: aspect,
-            base_mip_level: 0,
-            level_count: mips,
-            base_array_layer: 0,
-            layer_count: layers,
-        };
-        let graphics = self.inner.graphics;
-        let point = self.submit_transfer(&[], |dev, cmd| {
-            let wide = vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE;
-            let before = [
-                barrier::image(
-                    src_image,
-                    range,
-                    (src_resting, vk::ImageLayout::TRANSFER_SRC_OPTIMAL),
-                    wide,
-                    vk::AccessFlags::TRANSFER_READ,
-                ),
-                // Every copied subresource is overwritten, so what it held does not matter.
-                barrier::image(
-                    dst_image,
-                    range,
-                    (
-                        vk::ImageLayout::UNDEFINED,
-                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    ),
-                    wide,
-                    vk::AccessFlags::TRANSFER_WRITE,
-                ),
-            ];
             let copies: Vec<vk::ImageCopy> = (0..mips)
                 .map(|mip| {
                     let level = vk::ImageSubresourceLayers {
-                        aspect_mask: aspect,
+                        aspect_mask: s.aspects,
                         mip_level: mip,
                         base_array_layer: 0,
                         layer_count: layers,
@@ -718,75 +590,43 @@ impl VulkanDevice {
                     vk::ImageCopy {
                         src_subresource: level,
                         dst_subresource: level,
-                        extent: vk::Extent3D {
-                            width: extent.width.checked_shr(mip).unwrap_or(0).max(1),
-                            height: extent.height.checked_shr(mip).unwrap_or(0).max(1),
-                            depth: 1,
-                        },
+                        extent: s.level_extent(mip),
                         ..Default::default()
                     }
                 })
                 .collect();
-            let (users, access) = barrier::image_users(graphics);
-            let after = [
-                barrier::image(
-                    src_image,
-                    range,
-                    (vk::ImageLayout::TRANSFER_SRC_OPTIMAL, src_resting),
-                    vk::AccessFlags::TRANSFER_READ,
-                    access,
-                ),
-                barrier::image(
-                    dst_image,
-                    range,
-                    (vk::ImageLayout::TRANSFER_DST_OPTIMAL, dst_resting),
-                    vk::AccessFlags::TRANSFER_WRITE,
-                    access,
-                ),
-            ];
+            (
+                s.part(0..mips, 0..layers),
+                d.part(0..mips, 0..layers),
+                copies,
+            )
+        };
+        let rules = self.inner.image_rules;
+        self.submit_transfer(&[], |dev, cmd| {
+            let begin = Batch::new(rules).image(from, At::Rest, At::CopyFrom).image(
+                to,
+                At::Dropped,
+                At::CopyTo,
+            );
+            let end = Batch::new(rules).image(from, At::CopyFrom, At::Rest).image(
+                to,
+                At::CopyTo,
+                At::Rest,
+            );
             unsafe {
-                barrier::submit(
-                    dev,
-                    cmd,
-                    vk::PipelineStageFlags::ALL_COMMANDS,
-                    vk::PipelineStageFlags::TRANSFER,
-                    &[],
-                    &[],
-                    &before,
-                );
+                begin.record(dev, cmd);
                 dev.cmd_copy_image(
                     cmd,
-                    src_image,
-                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    dst_image,
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    from.image,
+                    rules.copy_from,
+                    to.image,
+                    rules.copy_to,
                     &copies,
                 );
-                barrier::submit(
-                    dev,
-                    cmd,
-                    vk::PipelineStageFlags::TRANSFER,
-                    users,
-                    &[],
-                    &[],
-                    &after,
-                );
+                end.record(dev, cmd);
             }
             Ok(())
-        })?;
-        for layer in 0..layers {
-            for mip in 0..mips {
-                self.mark_ready(
-                    dst,
-                    TextureRegion {
-                        mip_level: mip,
-                        layer,
-                        ..TextureRegion::rect(0, 0, 1, 1)
-                    },
-                );
-            }
-        }
-        Ok(point)
+        })
     }
 
     /// Bytes a write takes in staging, rows packed.
@@ -869,27 +709,12 @@ impl VulkanDevice {
             .ok_or_else(stale_texture)
     }
 
-    fn image_of(&self, texture: TextureHandle) -> Result<(vk::Image, vk::ImageLayout)> {
+    /// The level and layer `region` is in.
+    fn part_of(&self, texture: TextureHandle, region: TextureRegion) -> Result<Part> {
         let textures = self.textures.lock().unwrap();
-        textures
-            .get(texture)
-            .map(|tex| (tex.image, tex.resting))
-            .ok_or_else(stale_texture)
-    }
-
-    /// Whether the region holds texels: a partial write must keep the rest.
-    fn is_ready(&self, texture: TextureHandle, region: TextureRegion) -> bool {
-        let textures = self.textures.lock().unwrap();
-        textures
-            .get(texture)
-            .is_some_and(|tex| tex.is_ready(region.mip_level, region.layer))
-    }
-
-    pub(super) fn mark_ready(&self, texture: TextureHandle, region: TextureRegion) {
-        let mut textures = self.textures.lock().unwrap();
-        if let Some(tex) = textures.get_mut(texture) {
-            tex.mark_ready(region.mip_level, region.layer);
-        }
+        let tex = textures.get(texture).ok_or_else(stale_texture)?;
+        let (level, layer) = (region.mip_level, region.layer);
+        Ok(tex.part(level..level + 1, layer..layer + 1))
     }
 
     /// Room for `len` bytes: in the ring, an idle overflow buffer, or a new allocation.
@@ -996,7 +821,7 @@ impl VulkanDevice {
         Ok(())
     }
 
-    fn vk_buffer(&self, buffer: BufferHandle) -> Result<vk::Buffer> {
+    pub(super) fn vk_buffer(&self, buffer: BufferHandle) -> Result<vk::Buffer> {
         let buffers = self.buffers.lock().unwrap();
         buffers
             .get(buffer)
@@ -1112,16 +937,6 @@ pub(super) fn copy_aspect(format: Format) -> vk::ImageAspectFlags {
     }
 }
 
-pub(super) fn subresource(region: TextureRegion, format: Format) -> vk::ImageSubresourceRange {
-    vk::ImageSubresourceRange {
-        aspect_mask: copy_aspect(format),
-        base_mip_level: region.mip_level,
-        level_count: 1,
-        base_array_layer: region.layer,
-        layer_count: 1,
-    }
-}
-
 pub(super) fn buffer_image_copy(
     region: TextureRegion,
     format: Format,
@@ -1151,82 +966,63 @@ pub(super) fn buffer_image_copy(
     }
 }
 
-/// Layout change for `range`. `src_stage` and `src_access` cover the work before it. Its users
-/// after it come from the `barrier` scope.
-fn image_barrier(
-    dev: &Device,
-    cmd: vk::CommandBuffer,
-    image: vk::Image,
-    range: vk::ImageSubresourceRange,
-    layouts: (vk::ImageLayout, vk::ImageLayout),
-    (src_stage, src_access): (vk::PipelineStageFlags, vk::AccessFlags),
-    (dst_stage, dst_access): (vk::PipelineStageFlags, vk::AccessFlags),
-) {
-    let change = barrier::image(image, range, layouts, src_access, dst_access);
-    unsafe {
-        barrier::submit(dev, cmd, src_stage, dst_stage, &[], &[], &[change]);
-    }
-}
-
-/// Copies each span of `buffer` into its image region. Keeps texels around it if the subresource
-/// had some.
+/// Copies each span of `buffer` into its image region, all beside each other. Regions that share
+/// texels go in order instead.
 fn record_buffer_to_images(
     dev: &Device,
     cmd: vk::CommandBuffer,
     buffer: vk::Buffer,
     placed: &[Placed],
-    graphics: bool,
+    rules: ImageRules,
 ) {
-    for p in placed {
-        let from = if p.was_ready {
-            p.resting
-        } else {
-            vk::ImageLayout::UNDEFINED
-        };
-        image_barrier(
-            dev,
-            cmd,
-            p.image,
-            subresource(p.region, p.format),
-            (from, vk::ImageLayout::TRANSFER_DST_OPTIMAL),
-            (
-                vk::PipelineStageFlags::ALL_COMMANDS,
-                vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
-            ),
-            (
-                vk::PipelineStageFlags::TRANSFER,
-                vk::AccessFlags::TRANSFER_WRITE,
-            ),
-        );
-        unsafe {
-            dev.cmd_copy_buffer_to_image(
-                cmd,
-                buffer,
-                p.image,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                &[buffer_image_copy(
-                    p.region,
-                    p.format,
-                    p.offset,
-                    p.row_texels,
-                )],
-            );
+    let mut rest = placed;
+    while !rest.is_empty() {
+        let (now, later) = rest.split_at(apart(rest));
+        rest = later;
+        let mut seen = HashSet::new();
+        let (mut begin, mut end) = (Batch::new(rules), Batch::new(rules));
+        let mut copies: Vec<(vk::Image, Vec<vk::BufferImageCopy>)> = Vec::new();
+        for p in now {
+            if seen.insert(p.subresource()) {
+                begin = begin.image(p.part, At::Rest, At::CopyTo);
+                end = end.image(p.part, At::CopyTo, At::Rest);
+            }
+            let copy = buffer_image_copy(p.region, p.format, p.offset, p.row_texels);
+            match copies.last_mut() {
+                Some((image, copies)) if *image == p.part.image => copies.push(copy),
+                _ => copies.push((p.part.image, vec![copy])),
+            }
         }
-        let back = (vk::ImageLayout::TRANSFER_DST_OPTIMAL, p.resting);
-        let (users, access) = barrier::image_users(graphics);
-        image_barrier(
-            dev,
-            cmd,
-            p.image,
-            subresource(p.region, p.format),
-            back,
-            (
-                vk::PipelineStageFlags::TRANSFER,
-                vk::AccessFlags::TRANSFER_WRITE,
-            ),
-            (users, access),
-        );
+        unsafe {
+            begin.record(dev, cmd);
+            for (image, copies) in &copies {
+                dev.cmd_copy_buffer_to_image(cmd, buffer, *image, rules.copy_to, copies);
+            }
+            end.record(dev, cmd);
+        }
     }
+}
+
+impl Placed {
+    fn subresource(&self) -> (vk::Image, u32, u32) {
+        (self.part.image, self.region.mip_level, self.region.layer)
+    }
+}
+
+/// How many of `placed`, from the first on, share no texels with each other.
+fn apart(placed: &[Placed]) -> usize {
+    let mut taken: HashMap<_, Vec<TextureRegion>> = HashMap::new();
+    let meet = |a: &TextureRegion, b: &TextureRegion| {
+        let along = |a, len_a, b, len_b| a < b + len_b && b < a + len_a;
+        along(a.x, a.width, b.x, b.width) && along(a.y, a.height, b.y, b.height)
+    };
+    let shares = placed.iter().position(|p| {
+        let earlier = taken.entry(p.subresource()).or_default();
+        let shares = earlier.iter().any(|region| meet(region, &p.region));
+        earlier.push(p.region);
+        shares
+    });
+    shares.unwrap_or(placed.len())
 }
 
 #[cfg(test)]
@@ -1251,39 +1047,32 @@ mod tests {
     }
 
     #[test]
-    fn only_the_first_write_to_a_fresh_subresource_discards_contents() {
-        let mut initialized = HashSet::new();
-        let image = vk::Image::null();
+    fn writes_go_together_until_two_share_texels() {
+        let place = |region: TextureRegion| Placed {
+            part: Part {
+                image: vk::Image::null(),
+                range: vk::ImageSubresourceRange::default(),
+                rest: vk::ImageLayout::GENERAL,
+            },
+            region,
+            format: Format::Rgba8Unorm,
+            offset: 0,
+            row_texels: 0,
+        };
         let base = TextureRegion::rect(0, 0, 2, 2);
-        assert!(!batch_write_ready(&mut initialized, image, base, false));
-        let other_region = TextureRegion::rect(2, 0, 2, 2);
-        assert!(batch_write_ready(
-            &mut initialized,
-            image,
-            other_region,
-            false
-        ));
-        assert!(!batch_write_ready(
-            &mut initialized,
-            image,
+        let writes = [
+            base,
+            TextureRegion::rect(2, 0, 2, 2),
+            TextureRegion { layer: 1, ..base },
             TextureRegion {
                 mip_level: 1,
                 ..base
             },
-            false
-        ));
-        assert!(!batch_write_ready(
-            &mut initialized,
-            image,
-            TextureRegion { layer: 1, ..base },
-            false
-        ));
-        assert!(batch_write_ready(
-            &mut initialized,
-            image,
-            TextureRegion { layer: 2, ..base },
-            true
-        ));
+            TextureRegion::rect(1, 1, 2, 2),
+        ];
+        let writes = writes.map(place);
+        assert_eq!(apart(&writes), 4);
+        assert_eq!(apart(&writes[..3]), 3);
     }
 
     #[test]

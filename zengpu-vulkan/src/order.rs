@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use ash::{Device, khr, vk};
 
-use crate::barrier;
+use crate::barrier::{self, ImageRules, Part};
 
 /// Where a step touches memory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -13,8 +13,8 @@ pub(crate) enum Scope {
     Transfer,
     /// Counts of an indirect dispatch. Never writes.
     Indirect,
-    /// Everything a render pass does with buffers and sampled textures. Attachments have their own
-    /// layout barriers.
+    /// Everything a render pass does with buffers and sampled textures. What it draws into is
+    /// [`Drawn`].
     Draw,
 }
 
@@ -80,6 +80,87 @@ pub(crate) struct Use {
     pub write: bool,
 }
 
+/// What a pass draws into.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Drawn {
+    pub part: Part,
+    pub surface: Surface,
+    /// Shaders may read it once the pass has ended.
+    pub read: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Surface {
+    Color,
+    Depth,
+    /// Color of a swapchain image, which only passes and the screen use.
+    Frame,
+}
+
+impl Drawn {
+    fn is(&self, other: &Self) -> bool {
+        let place = |part: &Part| {
+            let range = part.range;
+            (part.image, range.base_mip_level, range.base_array_layer)
+        };
+        place(&self.part) == place(&other.part)
+    }
+
+    pub(crate) fn layout(&self, rules: &ImageRules) -> vk::ImageLayout {
+        match self.surface {
+            // shaders may read other parts of it during the pass
+            _ if self.part.rest == vk::ImageLayout::GENERAL => vk::ImageLayout::GENERAL,
+            Surface::Depth => rules.depth,
+            _ => rules.color,
+        }
+    }
+
+    /// The pass itself. A load reads the target, a store writes it.
+    fn pass(&self) -> Side {
+        use vk::{AccessFlags as Access, PipelineStageFlags as Stage};
+        match self.surface {
+            Surface::Depth => (
+                Stage::EARLY_FRAGMENT_TESTS | Stage::LATE_FRAGMENT_TESTS,
+                Access::DEPTH_STENCIL_ATTACHMENT_READ | Access::DEPTH_STENCIL_ATTACHMENT_WRITE,
+            ),
+            _ => (
+                Stage::COLOR_ATTACHMENT_OUTPUT,
+                Access::COLOR_ATTACHMENT_READ | Access::COLOR_ATTACHMENT_WRITE,
+            ),
+        }
+    }
+
+    /// Who may use it outside passes.
+    fn others(&self) -> Side {
+        match self.surface {
+            // where a frame waits for its image; the screen has its own semaphore
+            Surface::Frame => (
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                vk::AccessFlags::empty(),
+            ),
+            _ => barrier::image_users(true),
+        }
+    }
+
+    fn change(&self, layouts: (vk::ImageLayout, vk::ImageLayout), from: Side, to: Side) -> Move {
+        // reads leave nothing to hand on
+        let wrote = from.1
+            & !(vk::AccessFlags::MEMORY_READ
+                | vk::AccessFlags::COLOR_ATTACHMENT_READ
+                | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ);
+        Move {
+            image: barrier::image(self.part.image, self.part.range, layouts, wrote, to.1),
+            stages: [from.0, to.0],
+        }
+    }
+}
+
+/// A layout change and the stages it is between.
+pub(crate) struct Move {
+    image: vk::ImageMemoryBarrier<'static>,
+    stages: [vk::PipelineStageFlags; 2],
+}
+
 /// The last step that wrote or read something, by scope. Steps count from 1.
 #[derive(Debug, Clone, Copy, Default)]
 struct Touch {
@@ -111,6 +192,8 @@ pub(crate) struct Order {
     waited: [[u32; SCOPES]; SCOPES],
     /// Earlier submissions may still draw from what this one writes.
     unopened: bool,
+    /// What earlier passes drew into and is not back at rest.
+    drawn: Vec<Drawn>,
 }
 
 /// What has to finish before a step, as scope bits for each scope that waits.
@@ -183,6 +266,46 @@ impl Order {
         waits
     }
 
+    /// Starts a pass that draws into `targets`, each with the layout it has if this is its first
+    /// use here. What it does not draw into goes to rest, as its shaders may read it.
+    pub(crate) fn draw(
+        &mut self,
+        rules: &ImageRules,
+        targets: &[(Drawn, vk::ImageLayout)],
+    ) -> Vec<Move> {
+        let drawn = |one: &Drawn| targets.iter().any(|(target, _)| target.is(one));
+        let mut moves = self.rest(rules, |one| one.read && !drawn(one));
+        for (target, found) in targets {
+            let layout = target.layout(rules);
+            moves.push(if self.drawn.iter().any(|one| one.is(target)) {
+                target.change((layout, layout), target.pass(), target.pass())
+            } else {
+                self.drawn.push(*target);
+                target.change((*found, layout), target.others(), target.pass())
+            });
+        }
+        moves
+    }
+
+    /// Puts everything a shader may read to rest, before a dispatch.
+    pub(crate) fn rest_readable(&mut self, rules: &ImageRules) -> Vec<Move> {
+        self.rest(rules, |one| one.read)
+    }
+
+    /// Puts everything to rest, at the end of the command buffer.
+    pub(crate) fn rest_all(&mut self, rules: &ImageRules) -> Vec<Move> {
+        self.rest(rules, |_| true)
+    }
+
+    fn rest(&mut self, rules: &ImageRules, goes: impl Fn(&Drawn) -> bool) -> Vec<Move> {
+        let back = self.drawn.extract_if(.., |one| goes(one));
+        back.map(|one| {
+            let layouts = (one.layout(rules), one.part.rest);
+            one.change(layouts, one.pass(), one.others())
+        })
+        .collect()
+    }
+
     /// Notes what the step started last did.
     pub(crate) fn note(&mut self, uses: &[Use]) {
         for used in uses {
@@ -224,7 +347,7 @@ impl Order {
 }
 
 impl Waits {
-    /// Records the barriers, none when nothing has to wait.
+    /// Records the barriers with the layout changes `moves`, none when nothing has to wait.
     ///
     /// # Safety
     /// `cmd` must be recording on `dev`, outside a render pass.
@@ -233,10 +356,8 @@ impl Waits {
         dev: &Device,
         sync2: Option<&khr::synchronization2::Device>,
         cmd: vk::CommandBuffer,
+        moves: &[Move],
     ) {
-        if *self == Self::default() {
-            return;
-        }
         let mut barriers = [vk::MemoryBarrier2::default(); SCOPES + 1];
         let mut count = 0;
         let mut add = |barrier| {
@@ -284,7 +405,27 @@ impl Waits {
             };
             add(memory(from, (to.stages(), access)));
         }
-        unsafe { record(dev, sync2, cmd, &barriers[..count]) };
+        unsafe { record(dev, sync2, cmd, &barriers[..count], moves) };
+    }
+}
+
+impl Move {
+    fn sync2(&self) -> vk::ImageMemoryBarrier2<'static> {
+        let flags = memory(
+            (self.stages[0], self.image.src_access_mask),
+            (self.stages[1], self.image.dst_access_mask),
+        );
+        vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(flags.src_stage_mask)
+            .src_access_mask(flags.src_access_mask)
+            .dst_stage_mask(flags.dst_stage_mask)
+            .dst_access_mask(flags.dst_access_mask)
+            .old_layout(self.image.old_layout)
+            .new_layout(self.image.new_layout)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(self.image.image)
+            .subresource_range(self.image.subresource_range)
     }
 }
 
@@ -299,7 +440,7 @@ fn memory(from: Side, to: Side) -> vk::MemoryBarrier2<'static> {
         .dst_access_mask(vk::AccessFlags2::from_raw(to.1.as_raw().into()))
 }
 
-/// Records `barriers` in one call. Without `sync2` the stages of all of them merge.
+/// Records `barriers` and `moves` in one call, or nothing. Without `sync2` the stages of all of them merge.
 ///
 /// # Safety
 /// `cmd` must be recording on `dev`, outside a render pass. Every flag must be one the old barriers
@@ -309,9 +450,16 @@ pub(crate) unsafe fn record(
     sync2: Option<&khr::synchronization2::Device>,
     cmd: vk::CommandBuffer,
     barriers: &[vk::MemoryBarrier2<'_>],
+    moves: &[Move],
 ) {
+    if barriers.is_empty() && moves.is_empty() {
+        return;
+    }
     if let Some(sync2) = sync2 {
-        let info = vk::DependencyInfo::default().memory_barriers(barriers);
+        let images: Vec<_> = moves.iter().map(Move::sync2).collect();
+        let info = vk::DependencyInfo::default()
+            .memory_barriers(barriers)
+            .image_memory_barriers(&images);
         unsafe { sync2.cmd_pipeline_barrier2(cmd, &info) };
         return;
     }
@@ -325,8 +473,18 @@ pub(crate) unsafe fn record(
         merged.dst_access_mask |=
             vk::AccessFlags::from_raw(barrier.dst_access_mask.as_raw() as u32);
     }
-    let none = vk::DependencyFlags::empty();
-    unsafe { dev.cmd_pipeline_barrier(cmd, stages[0], stages[1], none, &[merged], &[], &[]) };
+    for one in moves {
+        stages[0] |= one.stages[0];
+        stages[1] |= one.stages[1];
+    }
+    let images: Vec<_> = moves.iter().map(|one| one.image).collect();
+    let merged = [merged];
+    let merged = if barriers.is_empty() {
+        &[]
+    } else {
+        &merged[..]
+    };
+    unsafe { barrier::submit(dev, cmd, stages[0], stages[1], merged, &[], &images) };
 }
 
 #[cfg(test)]

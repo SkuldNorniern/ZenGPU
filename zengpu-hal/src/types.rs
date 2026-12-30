@@ -213,8 +213,7 @@ pub struct TextureUsage(u32);
 
 impl TextureUsage {
     pub const SAMPLED: Self = Self(1 << 0);
-    /// Stored to by compute. With `RENDER_TARGET` too, end a pass drawn into it with
-    /// `ColorAttachment::sample_after` before a kernel uses it.
+    /// Stored to by compute.
     pub const STORAGE: Self = Self(1 << 1);
     pub const RENDER_TARGET: Self = Self(1 << 2);
     pub const DEPTH_STENCIL: Self = Self(1 << 3);

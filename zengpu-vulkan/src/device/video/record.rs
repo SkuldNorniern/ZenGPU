@@ -3,6 +3,7 @@
 use super::session::Pictures;
 use super::upload::Upload;
 use super::*;
+use crate::barrier::Batch;
 use std::marker::PhantomData;
 
 const ANY: vk::PipelineStageFlags = vk::PipelineStageFlags::ALL_COMMANDS;
@@ -50,9 +51,7 @@ pub(super) struct Picture<'a> {
 
 /// A texture a picture is copied to.
 pub(super) struct Target {
-    pub(super) handle: TextureHandle,
-    image: vk::Image,
-    resting: vk::ImageLayout,
+    part: Part,
     extent: vk::Extent2D,
 }
 
@@ -194,9 +193,7 @@ impl VulkanDevice {
                 )));
             }
             Ok(Target {
-                handle,
-                image: texture.image,
-                resting: texture.resting,
+                part: texture.part(0..1, 0..1),
                 extent,
             })
         };
@@ -219,84 +216,38 @@ impl VulkanDevice {
         self.flush_queued_writes()?;
         self.reap()?;
         let (source, layer) = session.output(slot);
-        let range = source.layers(layer, 1);
-        let (users, access) = barrier::image_users(self.inner.graphics);
-        let (from, to) = (
-            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-        );
-        let (read, write) = (
-            vk::AccessFlags::TRANSFER_READ,
-            vk::AccessFlags::TRANSFER_WRITE,
-        );
+        let source = Part {
+            image: source.image,
+            range: source.layers(layer, 1),
+            rest: source.layout,
+        };
+        let rules = self.inner.image_rules;
         let cmd = self.queues.record(Lane::Main, |dev, cmd| {
-            let undefined = vk::ImageLayout::UNDEFINED;
-            let mut before = vec![barrier::image(
-                source.image,
-                range,
-                (source.layout, from),
-                ALL_ACCESS,
-                read,
-            )];
-            let mut back = vec![barrier::image(
-                source.image,
-                range,
-                (from, source.layout),
-                read,
-                access,
-            )];
+            let mut begin = Batch::new(rules).image(source, At::Rest, At::CopyFrom);
+            let mut end = Batch::new(rules).image(source, At::CopyFrom, At::Rest);
             for target in targets {
-                let (image, all) = (target.image, COLOR_SUBRESOURCE);
-                before.push(barrier::image(
-                    image,
-                    all,
-                    (undefined, to),
-                    ALL_ACCESS,
-                    write,
-                ));
-                back.push(barrier::image(
-                    image,
-                    all,
-                    (to, target.resting),
-                    write,
-                    access,
-                ));
+                begin = begin.image(target.part, At::Dropped, At::CopyTo);
+                end = end.image(target.part, At::CopyTo, At::Rest);
             }
             unsafe {
-                barrier::submit(
-                    dev,
-                    cmd,
-                    ANY,
-                    vk::PipelineStageFlags::TRANSFER,
-                    &[],
-                    &[],
-                    &before,
-                );
+                begin.record(dev, cmd);
                 for (target, copy) in targets.iter().zip(plane_copies(targets, origin, layer)) {
-                    dev.cmd_copy_image(cmd, source.image, from, target.image, to, &[copy]);
+                    let to = target.part.image;
+                    dev.cmd_copy_image(
+                        cmd,
+                        source.image,
+                        rules.copy_from,
+                        to,
+                        rules.copy_to,
+                        &[copy],
+                    );
                 }
-                barrier::submit(
-                    dev,
-                    cmd,
-                    vk::PipelineStageFlags::TRANSFER,
-                    users,
-                    &[],
-                    &[],
-                    &back,
-                );
+                end.record(dev, cmd);
             }
             Ok(())
         })?;
         let handoff = Some(link.into());
-        let point = self.queues.submit(Lane::Main, &[cmd], &[], handoff)?;
-        for target in targets {
-            let vk::Extent2D { width, height } = target.extent;
-            self.mark_ready(
-                target.handle,
-                zengpu_hal::TextureRegion::rect(0, 0, width, height),
-            );
-        }
-        Ok(point)
+        self.queues.submit(Lane::Main, cmd, &[], handoff)
     }
 }
 

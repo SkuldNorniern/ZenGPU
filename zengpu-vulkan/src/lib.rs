@@ -7,24 +7,18 @@
 pub mod adapter;
 mod barrier;
 pub(crate) mod command_list;
-pub mod depth_target;
 pub mod device;
-pub mod frame_graph;
 pub mod instance;
 #[cfg(target_os = "macos")]
 mod metal_layer;
-pub mod offscreen;
 mod order;
 pub(crate) mod surface;
 pub mod swapchain;
 
 pub use adapter::VulkanAdapter;
 pub use command_list::VulkanCommandList;
-pub use depth_target::DepthTarget;
 pub use device::VulkanDevice;
-pub use frame_graph::{AttachmentUsage, FrameGraph, ResourceId};
 pub use instance::VulkanInstance;
-pub use offscreen::OffscreenTarget;
 pub use surface::{VulkanFrame, VulkanSurface};
 pub use swapchain::{BeginFrame, DeviceContext, Swapchain};
 

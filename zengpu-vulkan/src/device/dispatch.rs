@@ -244,7 +244,7 @@ impl VulkanDevice {
             Arc::clone(&self.queues),
             cmd,
             Arc::clone(&self.pipelines),
-            Arc::clone(&self.render_targets),
+            Arc::clone(&self.frames),
             Arc::clone(&self.textures),
             Arc::clone(&self.buffers),
             Arc::clone(&self.query_pools),

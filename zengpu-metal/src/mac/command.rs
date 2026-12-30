@@ -9,20 +9,21 @@ use std::sync::Arc;
 use metal::{
     Buffer, CommandBuffer, CommandBufferRef, ComputeCommandEncoder, MTLClearColor, MTLIndexType,
     MTLLoadAction, MTLPrimitiveType, MTLResourceUsage, MTLScissorRect, MTLStoreAction, MTLViewport,
-    RenderCommandEncoder, RenderCommandEncoderRef, RenderPassDescriptor, ResourceRef, Texture,
+    RenderCommandEncoder, RenderCommandEncoderRef, RenderPassAttachmentDescriptorRef,
+    RenderPassDescriptor, ResourceRef, Texture,
 };
 use objc::rc::autoreleasepool;
 use objc::{msg_send, sel, sel_impl};
 use zengpu_hal::{
     Bindings, BufferHandle, BufferUsage, CheckedBindings, DispatchOp, GpuError, IndexFormat,
     IndirectDispatchOp, LoadOp, PipelineHandle, Point, QueryPoolHandle, RenderCommands,
-    RenderPassDesc, Scalar, TargetHandle, TextureHandle, TextureUsage, UsageError, ViewportScissor,
+    RenderPassDesc, Scalar, Target, TextureHandle, TextureUsage, UsageError, ViewportScissor,
 };
 
 use super::compute::ResolvedDispatch;
 use super::convert;
 use super::count::{self, Clamp, DRAW_WORDS, INDEXED_WORDS};
-use super::device::{Inner, MetalPipeline, RenderPipeline, lock, stale};
+use super::device::{Inner, MetalPipeline, MetalTexture, RenderPipeline, lock, stale};
 use super::table::{
     DEPTH_TEXTURE_BUFFER_INDEX, GRAPHICS_BUFFER_INDEX, MAX_GRAPHICS_BUFFERS, MAX_VERTEX_BUFFERS,
     PUSH_BUFFER_INDEX, TEXTURE_BUFFER_INDEX, TEXTURE_IDS_BUFFER_INDEX,
@@ -66,6 +67,36 @@ pub struct MetalCommandList {
     checked_textures: HashSet<TextureHandle>,
     /// Buffer slots the list references, for the busy check once it is in flight.
     used: Vec<u32>,
+}
+
+/// One attachment of a pass.
+struct Attached {
+    target: Target,
+    tex: Texture,
+    level: u32,
+    layer: u32,
+    stencil: bool,
+}
+
+impl Attached {
+    fn size(&self) -> (u32, u32) {
+        let side = |full: u64| (full as u32 >> self.level).max(1);
+        (side(self.tex.width()), side(self.tex.height()))
+    }
+
+    fn set(&self, to: &RenderPassAttachmentDescriptorRef, load: LoadOp, store: bool) {
+        to.set_texture(Some(&self.tex));
+        to.set_level(self.level.into());
+        to.set_slice(self.layer.into());
+        to.set_load_action(load_action(load));
+        to.set_store_action(store_action(store));
+    }
+}
+
+fn unfit(what: String) -> GpuError {
+    GpuError::InvalidUsage(UsageError::BindingMismatch(format!(
+        "a pass cannot draw into {what}"
+    )))
 }
 
 /// A usage the handle at this position needs.
@@ -304,15 +335,75 @@ impl MetalCommandList {
         self.pipeline = None;
     }
 
-    /// The texture behind a target. `None` and the list failed if it is stale.
-    fn target(&mut self, handle: TargetHandle) -> Option<(Texture, zengpu_hal::Format)> {
-        let found = lock(&self.inner.targets).and_then(|targets| {
-            targets
-                .get(handle)
-                .map(|t| (t.tex.clone(), t.format))
-                .ok_or_else(|| stale(handle, &targets))
-        });
-        found.map_err(|error| self.fail(error)).ok()
+    /// Looks up what a pass draws into.
+    fn attach(&self, target: Target, as_depth: bool) -> Result<Attached, GpuError> {
+        let (handle, level, layer) = match target {
+            Target::Texture {
+                texture,
+                level,
+                layer,
+            } => (texture, level, layer),
+            Target::Frame(handle) if !as_depth => {
+                let frames = lock(&self.inner.frames)?;
+                let tex = frames.get(handle).ok_or_else(|| stale(handle, &frames))?;
+                return Ok(Attached {
+                    target,
+                    tex: tex.clone(),
+                    level: 0,
+                    layer: 0,
+                    stencil: false,
+                });
+            }
+            _ => return Err(unfit("a frame as depth".into())),
+        };
+        let textures = lock(&self.inner.textures)?;
+        let MetalTexture { tex, desc, .. } = textures
+            .get(handle)
+            .ok_or_else(|| stale(handle, &textures))?;
+        let drawable = desc.usage.contains(TextureUsage::RENDER_TARGET)
+            || (as_depth && desc.usage.contains(TextureUsage::DEPTH_STENCIL));
+        require(drawable, "pass target", "RENDER_TARGET")?;
+        if desc.format.is_depth_stencil() != as_depth {
+            let place = if as_depth { "depth" } else { "color" };
+            return Err(unfit(format!("{:?} as {place}", desc.format)));
+        }
+        let (levels, layers) = (tex.mipmap_level_count() as u32, desc.array_layers.max(1));
+        if tex.depth() > 1 || level >= levels || layer >= layers {
+            return Err(unfit(format!(
+                "level {level} of layer {layer} of a texture with {levels} levels, {layers} layers \
+                 and depth {}",
+                tex.depth()
+            )));
+        }
+        Ok(Attached {
+            target,
+            tex: tex.clone(),
+            level,
+            layer,
+            stencil: convert::has_stencil(desc.format),
+        })
+    }
+
+    /// All attachments of a pass, color first, and their size.
+    fn attach_all(
+        &self,
+        desc: &RenderPassDesc<'_>,
+    ) -> Result<(Vec<Attached>, (u32, u32)), GpuError> {
+        let recording = |what: &str| GpuError::InvalidUsage(UsageError::Recording(what.into()));
+        let mut all: Vec<Attached> = Vec::with_capacity(desc.color.len() + 1);
+        let color = desc.color.iter().map(|a| (a.target, false));
+        for (target, as_depth) in color.chain(desc.depth.map(|a| (a.target, true))) {
+            let next = self.attach(target, as_depth)?;
+            if all.iter().any(|other| other.size() != next.size()) {
+                return Err(recording("render pass attachments differ in size"));
+            }
+            if all.iter().any(|other| other.target == target) {
+                return Err(recording("a render pass draws into the same target twice"));
+            }
+            all.push(next);
+        }
+        let size = all.first().map(Attached::size).unwrap_or_default();
+        Ok((all, size))
     }
 
     /// Storage buffers of a draw, one slot each from `GRAPHICS_BUFFER_INDEX` for both stages.
@@ -565,18 +656,17 @@ impl RenderCommands for MetalCommandList {
         }
         self.end_compute();
         self.split_after_compute();
+        let (attached, extent) = match self.attach_all(desc) {
+            Ok(found) => found,
+            Err(error) => return self.fail(error),
+        };
         let rpd = RenderPassDescriptor::new();
-        let mut extent = None;
-        for (i, att) in desc.color.iter().enumerate() {
-            let Some((tex, _)) = self.target(att.target) else {
-                return;
-            };
+        for (i, (att, to)) in desc.color.iter().zip(&attached).enumerate() {
             let Some(ca) = rpd.color_attachments().object_at(i as u64) else {
                 self.misplaced("too many color attachments");
                 return;
             };
-            ca.set_texture(Some(&tex));
-            ca.set_load_action(load_action(att.load));
+            to.set(ca, att.load, att.store);
             if let LoadOp::Clear([r, g, b, a]) = att.load {
                 ca.set_clear_color(MTLClearColor::new(
                     f64::from(r),
@@ -585,41 +675,23 @@ impl RenderCommands for MetalCommandList {
                     f64::from(a),
                 ));
             }
-            ca.set_store_action(store_action(att.store));
-            let size = (tex.width() as u32, tex.height() as u32);
-            if *extent.get_or_insert(size) != size {
-                self.misplaced("render pass attachments differ in size");
-                return;
-            }
         }
-        if let Some(depth) = desc.depth {
-            let Some((tex, format)) = self.target(depth.target) else {
-                return;
-            };
+        if let Some((depth, to)) = desc.depth.zip(attached.last()) {
             if let Some(da) = rpd.depth_attachment() {
-                da.set_texture(Some(&tex));
-                da.set_load_action(load_action(depth.load));
+                to.set(da, depth.load, depth.store);
                 if let LoadOp::Clear([d, ..]) = depth.load {
                     da.set_clear_depth(f64::from(d));
                 }
-                da.set_store_action(store_action(depth.store));
             }
-            if convert::has_stencil(format)
+            if to.stencil
                 && let Some(sa) = rpd.stencil_attachment()
             {
-                sa.set_texture(Some(&tex));
-                sa.set_load_action(load_action(depth.load));
+                to.set(sa, depth.load, depth.store);
                 sa.set_clear_stencil(0);
-                sa.set_store_action(store_action(depth.store));
-            }
-            let size = (tex.width() as u32, tex.height() as u32);
-            if *extent.get_or_insert(size) != size {
-                self.misplaced("render pass attachments differ in size");
-                return;
             }
         }
         let Some(cmd) = self.cmd.as_ref() else { return };
-        self.extent = extent.unwrap_or((0, 0));
+        self.extent = extent;
 
         let resident = self
             .inner

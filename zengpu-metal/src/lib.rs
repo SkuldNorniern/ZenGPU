@@ -12,8 +12,7 @@ mod mac;
 mod transfer;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub use mac::{
-    DepthTarget, MetalAdapter, MetalCommandList, MetalDevice, MetalFrame, MetalInstance,
-    MetalSurface, OffscreenTarget,
+    MetalAdapter, MetalCommandList, MetalDevice, MetalFrame, MetalInstance, MetalSurface,
 };
 
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
@@ -1346,9 +1345,9 @@ mod graphics_tests {
         ColorTargetState, CompareFn, CullMode, DepthAttachment, DepthState, DeviceRequest,
         FilterMode, Format, FrontFace, GpuDevice, GraphicsDevice, GraphicsPipelineDesc,
         IndexFormat, LoadOp, MemoryUsage, PipelineHandle, PrimitiveTopology, RasterState,
-        RenderCommands, RenderPassDesc, SamplerDesc, Scalar, ShaderDesc, StepMode, TargetHandle,
-        TexDim, TextureDesc, TextureHandle, TextureUsage, VertexAttribute, VertexFormat,
-        VertexLayout, Viewport, ViewportScissor,
+        RenderCommands, RenderPassDesc, SamplerDesc, Scalar, ShaderDesc, StepMode, Target, TexDim,
+        TextureDesc, TextureHandle, TextureUsage, VertexAttribute, VertexFormat, VertexLayout,
+        Viewport, ViewportScissor,
     };
     use zengpu_shader::{ZslShader, zsl_shader};
 
@@ -1396,12 +1395,10 @@ mod graphics_tests {
         .expect("texture")
     }
 
-    fn color_target(dev: &MetalDevice, w: u32, h: u32) -> (TextureHandle, TargetHandle) {
+    fn color_target(dev: &MetalDevice, w: u32, h: u32) -> TextureHandle {
         let usage =
             TextureUsage::RENDER_TARGET | TextureUsage::SAMPLED | TextureUsage::TRANSFER_SRC;
-        let tex = texture(dev, Format::Rgba8Unorm, w, h, usage);
-        let target = dev.register_color_target(tex).expect("target");
-        (tex, target)
+        texture(dev, Format::Rgba8Unorm, w, h, usage)
     }
 
     #[test]
@@ -1629,21 +1626,12 @@ mod graphics_tests {
         p
     }
 
-    fn pass<'a>(
-        target: TargetHandle,
-        load: LoadOp,
-        depth: Option<DepthAttachment>,
-        color: &'a mut [ColorAttachment; 1],
-    ) -> RenderPassDesc<'a> {
-        color[0] = ColorAttachment {
-            target,
+    /// The base level of `texture`, filled by `load` and kept.
+    fn fill(texture: TextureHandle, load: LoadOp) -> ColorAttachment {
+        ColorAttachment {
+            target: texture.into(),
             load,
             store: true,
-            sample_after: false,
-        };
-        RenderPassDesc {
-            color: &color[..],
-            depth,
         }
     }
 
@@ -1684,22 +1672,14 @@ mod graphics_tests {
             return;
         }
         let pool = dev.create_query_pool(2).expect("pool");
-        let (_tex, target) = color_target(&dev, 4, 4);
+        let tex = color_target(&dev, 4, 4);
         let p = pipeline(&dev, &FULL_RED_VS, &RED_FS, &[], None, None);
         let mut cmd = dev.create_command_list().expect("list");
         cmd.write_timestamp(pool, 0);
-        let mut color = [ColorAttachment {
-            target,
-            load: LoadOp::DontCare,
-            store: true,
-            sample_after: false,
-        }];
-        cmd.begin_render_pass(&pass(
-            target,
-            LoadOp::clear_rgb(0.0, 0.0, 0.0),
-            None,
-            &mut color,
-        ));
+        cmd.begin_render_pass(&RenderPassDesc {
+            color: &[fill(tex, LoadOp::clear_rgb(0.0, 0.0, 0.0))],
+            depth: None,
+        });
         cmd.set_pipeline(p);
         cmd.set_viewport_scissor(viewport(4, 4));
         cmd.draw(0..3, 0..1);
@@ -1757,7 +1737,7 @@ mod graphics_tests {
             bytes(&[6u32, 1, 0, 0, 0, 6, 1, 6, 0, 0]),
             BufferUsage::INDIRECT,
         );
-        let (tex, target) = color_target(&dev, 4, 4);
+        let tex = color_target(&dev, 4, 4);
         for indexed_draw in [false, true] {
             for (count, left, right) in [
                 (0u32, false, false),
@@ -1767,18 +1747,10 @@ mod graphics_tests {
             ] {
                 let counts = buffer(&dev, bytes(&[count]), BufferUsage::INDIRECT);
                 let mut cmd = dev.create_command_list().expect("list");
-                let mut color = [ColorAttachment {
-                    target,
-                    load: LoadOp::DontCare,
-                    store: true,
-                    sample_after: false,
-                }];
-                cmd.begin_render_pass(&pass(
-                    target,
-                    LoadOp::clear_rgb(0.0, 0.0, 0.0),
-                    None,
-                    &mut color,
-                ));
+                cmd.begin_render_pass(&RenderPassDesc {
+                    color: &[fill(tex, LoadOp::clear_rgb(0.0, 0.0, 0.0))],
+                    depth: None,
+                });
                 cmd.set_pipeline(p);
                 cmd.set_viewport_scissor(viewport(4, 4));
                 cmd.set_vertex_buffer(0, vertices, 0);
@@ -1818,7 +1790,7 @@ mod graphics_tests {
             }
         );
         let Some(dev) = open() else { return };
-        let (_tex, target) = color_target(&dev, 4, 4);
+        let tex = color_target(&dev, 4, 4);
         let p = pipeline(&dev, &FULL_VS, &COUNT_FS, &[], None, None);
         let hits = buffer(
             &dev,
@@ -1826,18 +1798,10 @@ mod graphics_tests {
             BufferUsage::STORAGE | BufferUsage::READBACK,
         );
         let mut cmd = dev.create_command_list().expect("list");
-        let mut color = [ColorAttachment {
-            target,
-            load: LoadOp::DontCare,
-            store: true,
-            sample_after: false,
-        }];
-        cmd.begin_render_pass(&pass(
-            target,
-            LoadOp::clear_rgb(0.0, 0.0, 0.0),
-            None,
-            &mut color,
-        ));
+        cmd.begin_render_pass(&RenderPassDesc {
+            color: &[fill(tex, LoadOp::clear_rgb(0.0, 0.0, 0.0))],
+            depth: None,
+        });
         cmd.set_pipeline(p);
         cmd.set_viewport_scissor(viewport(4, 4));
         cmd.bind(Bindings {
@@ -1868,7 +1832,7 @@ mod graphics_tests {
             }
         );
         let Some(dev) = open() else { return };
-        let (tex, target) = color_target(&dev, 4, 4);
+        let tex = color_target(&dev, 4, 4);
         let p = pipeline(&dev, &FROM_BUFFER_VS, &TINT_FS, &[], None, None);
         let corners: [f32; 12] = [
             -1.0, -1.0, 1.0, -1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, 1.0, 1.0,
@@ -1881,18 +1845,10 @@ mod graphics_tests {
             BufferUsage::STORAGE | BufferUsage::READBACK,
         );
         let mut cmd = dev.create_command_list().expect("list");
-        let mut color = [ColorAttachment {
-            target,
-            load: LoadOp::DontCare,
-            store: true,
-            sample_after: false,
-        }];
-        cmd.begin_render_pass(&pass(
-            target,
-            LoadOp::clear_rgb(0.0, 0.0, 0.0),
-            None,
-            &mut color,
-        ));
+        cmd.begin_render_pass(&RenderPassDesc {
+            color: &[fill(tex, LoadOp::clear_rgb(0.0, 0.0, 0.0))],
+            depth: None,
+        });
         cmd.set_pipeline(p);
         cmd.set_viewport_scissor(viewport(4, 4));
         cmd.bind(Bindings {
@@ -1926,7 +1882,7 @@ mod graphics_tests {
             }
         );
         let Some(dev) = open() else { return };
-        let (tex, target) = color_target(&dev, 4, 4);
+        let tex = color_target(&dev, 4, 4);
         for (front_face, want) in [(FrontFace::Ccw, RED), (FrontFace::Cw, BLACK)] {
             let raster = RasterState {
                 cull: CullMode::Back,
@@ -1935,18 +1891,10 @@ mod graphics_tests {
             };
             let p = raster_pipeline(&dev, &COUNTER_CLOCKWISE, &RED_FS, &[], None, None, raster);
             let mut cmd = dev.create_command_list().expect("list");
-            let mut color = [ColorAttachment {
-                target,
-                load: LoadOp::DontCare,
-                store: true,
-                sample_after: false,
-            }];
-            cmd.begin_render_pass(&pass(
-                target,
-                LoadOp::clear_rgb(0.0, 0.0, 0.0),
-                None,
-                &mut color,
-            ));
+            cmd.begin_render_pass(&RenderPassDesc {
+                color: &[fill(tex, LoadOp::clear_rgb(0.0, 0.0, 0.0))],
+                depth: None,
+            });
             cmd.set_pipeline(p);
             cmd.set_viewport_scissor(viewport(4, 4));
             cmd.draw(0..3, 0..1);
@@ -1966,21 +1914,13 @@ mod graphics_tests {
             }
         );
         let Some(dev) = open() else { return };
-        let (tex, target) = color_target(&dev, 4, 4);
+        let tex = color_target(&dev, 4, 4);
         let p = pipeline(&dev, &TOP_HALF, &RED_FS, &[], None, None);
         let mut cmd = dev.create_command_list().expect("list");
-        let mut color = [ColorAttachment {
-            target,
-            load: LoadOp::DontCare,
-            store: true,
-            sample_after: false,
-        }];
-        cmd.begin_render_pass(&pass(
-            target,
-            LoadOp::clear_rgb(0.0, 0.0, 0.0),
-            None,
-            &mut color,
-        ));
+        cmd.begin_render_pass(&RenderPassDesc {
+            color: &[fill(tex, LoadOp::clear_rgb(0.0, 0.0, 0.0))],
+            depth: None,
+        });
         cmd.set_pipeline(p);
         cmd.set_viewport_scissor(viewport(4, 4));
         cmd.draw(0..6, 0..1);
@@ -1997,23 +1937,15 @@ mod graphics_tests {
     #[test]
     fn a_stale_pipeline_fails_the_submit() {
         let Some(dev) = open() else { return };
-        let (tex, target) = color_target(&dev, 4, 4);
+        let tex = color_target(&dev, 4, 4);
         let p = pipeline(&dev, &FULL_RED_VS, &RED_FS, &[], None, None);
         let gone = pipeline(&dev, &FULL_RED_VS, &RED_FS, &[], None, None);
         dev.destroy_pipeline(gone);
         let mut cmd = dev.create_command_list().expect("list");
-        let mut color = [ColorAttachment {
-            target,
-            load: LoadOp::DontCare,
-            store: true,
-            sample_after: false,
-        }];
-        cmd.begin_render_pass(&pass(
-            target,
-            LoadOp::clear_rgb(0.0, 0.0, 0.0),
-            None,
-            &mut color,
-        ));
+        cmd.begin_render_pass(&RenderPassDesc {
+            color: &[fill(tex, LoadOp::clear_rgb(0.0, 0.0, 0.0))],
+            depth: None,
+        });
         cmd.set_pipeline(p);
         cmd.set_pipeline(gone);
         cmd.set_viewport_scissor(viewport(4, 4));
@@ -2029,7 +1961,7 @@ mod graphics_tests {
         use zengpu_hal::{CheckedBindings, GpuError, UsageError};
 
         let Some(dev) = open() else { return };
-        let (_tex, target) = color_target(&dev, 4, 4);
+        let tex = color_target(&dev, 4, 4);
         let p = pipeline(&dev, &FULL_RED_VS, &RED_FS, &[], None, None);
         let storage = || {
             dev.create_buffer(BufferDesc {
@@ -2041,18 +1973,10 @@ mod graphics_tests {
         };
         let submit = |bindings: &CheckedBindings, after: &dyn Fn()| {
             let mut cmd = dev.create_command_list().expect("list");
-            let mut color = [ColorAttachment {
-                target,
-                load: LoadOp::DontCare,
-                store: true,
-                sample_after: false,
-            }];
-            cmd.begin_render_pass(&pass(
-                target,
-                LoadOp::clear_rgb(0.0, 0.0, 0.0),
-                None,
-                &mut color,
-            ));
+            cmd.begin_render_pass(&RenderPassDesc {
+                color: &[fill(tex, LoadOp::clear_rgb(0.0, 0.0, 0.0))],
+                depth: None,
+            });
             cmd.set_pipeline(p);
             cmd.set_viewport_scissor(viewport(4, 4));
             cmd.bind_checked(bindings);
@@ -2122,21 +2046,13 @@ mod graphics_tests {
             .expect("sampler");
         let slot = dev.bind_texture(src, sampler).expect("slot");
 
-        let (tex, target) = color_target(&dev, 2, 2);
+        let tex = color_target(&dev, 2, 2);
         let p = pipeline(&dev, &QUAD_VS, &SAMPLE_FS, &[], None, None);
         let mut cmd = dev.create_command_list().expect("list");
-        let mut color = [ColorAttachment {
-            target,
-            load: LoadOp::DontCare,
-            store: true,
-            sample_after: false,
-        }];
-        cmd.begin_render_pass(&pass(
-            target,
-            LoadOp::clear_rgb(0.0, 0.0, 0.0),
-            None,
-            &mut color,
-        ));
+        cmd.begin_render_pass(&RenderPassDesc {
+            color: &[fill(tex, LoadOp::clear_rgb(0.0, 0.0, 0.0))],
+            depth: None,
+        });
         cmd.set_pipeline(p);
         cmd.set_viewport_scissor(viewport(2, 2));
         cmd.bind(Bindings {
@@ -2180,21 +2096,13 @@ mod graphics_tests {
             .expect("upload");
         let sampler = dev.create_sampler(SamplerDesc::default()).expect("sampler");
         let slot = dev.bind_texture(src, sampler).expect("slot");
-        let (tex, target) = color_target(&dev, 2, 2);
+        let tex = color_target(&dev, 2, 2);
         let p = pipeline(&dev, &QUAD_VS, &TINTED_FS, &[], None, None);
         let mut cmd = dev.create_command_list().expect("list");
-        let mut color = [ColorAttachment {
-            target,
-            load: LoadOp::DontCare,
-            store: true,
-            sample_after: false,
-        }];
-        cmd.begin_render_pass(&pass(
-            target,
-            LoadOp::clear_rgb(0.0, 0.0, 0.0),
-            None,
-            &mut color,
-        ));
+        cmd.begin_render_pass(&RenderPassDesc {
+            color: &[fill(tex, LoadOp::clear_rgb(0.0, 0.0, 0.0))],
+            depth: None,
+        });
         cmd.set_pipeline(p);
         cmd.set_viewport_scissor(viewport(2, 2));
         cmd.bind(Bindings {
@@ -2247,21 +2155,13 @@ mod graphics_tests {
         let sampler = dev.create_sampler(SamplerDesc::default()).expect("sampler");
         let slot = dev.bind_texture(src, sampler).expect("slot");
         assert!(slot >= 16);
-        let (tex, target) = color_target(&dev, 2, 2);
+        let tex = color_target(&dev, 2, 2);
         let p = pipeline(&dev, &QUAD_VS, &TINTED_FS, &[], None, None);
         let mut cmd = dev.create_command_list().expect("list");
-        let mut color = [ColorAttachment {
-            target,
-            load: LoadOp::DontCare,
-            store: true,
-            sample_after: false,
-        }];
-        cmd.begin_render_pass(&pass(
-            target,
-            LoadOp::clear_rgb(0.0, 0.0, 0.0),
-            None,
-            &mut color,
-        ));
+        cmd.begin_render_pass(&RenderPassDesc {
+            color: &[fill(tex, LoadOp::clear_rgb(0.0, 0.0, 0.0))],
+            depth: None,
+        });
         cmd.set_pipeline(p);
         cmd.set_viewport_scissor(viewport(2, 2));
         cmd.bind(Bindings {
@@ -2290,7 +2190,7 @@ mod graphics_tests {
             }
         );
         let Some(dev) = open() else { return };
-        let (tex, target) = color_target(&dev, 4, 2);
+        let tex = color_target(&dev, 4, 2);
         let attrs = [VertexAttribute {
             location: 0,
             offset: 0,
@@ -2305,18 +2205,10 @@ mod graphics_tests {
         let lefts = buffer(&dev, bytes(&[-1.0f32, 0.0]), BufferUsage::VERTEX);
         let indices = buffer(&dev, bytes(&[0u32, 1, 2, 3, 4, 5]), BufferUsage::INDEX);
         let mut cmd = dev.create_command_list().expect("list");
-        let mut color = [ColorAttachment {
-            target,
-            load: LoadOp::DontCare,
-            store: true,
-            sample_after: false,
-        }];
-        cmd.begin_render_pass(&pass(
-            target,
-            LoadOp::clear_rgb(0.0, 0.0, 0.0),
-            None,
-            &mut color,
-        ));
+        cmd.begin_render_pass(&RenderPassDesc {
+            color: &[fill(tex, LoadOp::clear_rgb(0.0, 0.0, 0.0))],
+            depth: None,
+        });
         cmd.set_pipeline(p);
         cmd.set_viewport_scissor(viewport(4, 2));
         cmd.set_vertex_buffer(0, lefts, 0);
@@ -2339,7 +2231,7 @@ mod graphics_tests {
             fragment fs() -> f32x4 { f32x4(1.0, 0.0, 0.0, 0.5) }
         );
         let Some(dev) = open() else { return };
-        let (tex, target) = color_target(&dev, 2, 2);
+        let tex = color_target(&dev, 2, 2);
         let p = pipeline(
             &dev,
             &FULL_VS,
@@ -2349,18 +2241,10 @@ mod graphics_tests {
             None,
         );
         let mut cmd = dev.create_command_list().expect("list");
-        let mut color = [ColorAttachment {
-            target,
-            load: LoadOp::DontCare,
-            store: true,
-            sample_after: false,
-        }];
-        cmd.begin_render_pass(&pass(
-            target,
-            LoadOp::clear_rgb(0.0, 0.0, 1.0),
-            None,
-            &mut color,
-        ));
+        cmd.begin_render_pass(&RenderPassDesc {
+            color: &[fill(tex, LoadOp::clear_rgb(0.0, 0.0, 1.0))],
+            depth: None,
+        });
         cmd.set_pipeline(p);
         cmd.set_viewport_scissor(viewport(2, 2));
         cmd.draw(0..6, 0..1);
@@ -2387,9 +2271,14 @@ mod graphics_tests {
             fragment fs(@location(0) c: f32x4) -> f32x4 { c }
         );
         let Some(dev) = open() else { return };
-        let (tex, target) = color_target(&dev, 2, 2);
-        let depth_buffer = dev.create_depth_target(2, 2).expect("depth buffer");
-        let depth_target = dev.register_depth_target(&depth_buffer);
+        let tex = color_target(&dev, 2, 2);
+        let depth_buffer = texture(
+            &dev,
+            Format::Depth32Float,
+            2,
+            2,
+            TextureUsage::DEPTH_STENCIL,
+        );
         let depth = DepthState {
             test: true,
             write: true,
@@ -2397,23 +2286,15 @@ mod graphics_tests {
         };
         let p = pipeline(&dev, &DEPTH_VS, &COLOR_FS, &[], None, Some(depth));
         let mut cmd = dev.create_command_list().expect("list");
-        let mut color = [ColorAttachment {
-            target,
-            load: LoadOp::DontCare,
-            store: true,
-            sample_after: false,
-        }];
         let depth_att = DepthAttachment {
-            target: depth_target,
+            target: depth_buffer.into(),
             load: LoadOp::clear_depth(1.0),
             store: false,
         };
-        cmd.begin_render_pass(&pass(
-            target,
-            LoadOp::clear_rgb(0.0, 0.0, 0.0),
-            Some(depth_att),
-            &mut color,
-        ));
+        cmd.begin_render_pass(&RenderPassDesc {
+            color: &[fill(tex, LoadOp::clear_rgb(0.0, 0.0, 0.0))],
+            depth: Some(depth_att),
+        });
         cmd.set_pipeline(p);
         cmd.set_viewport_scissor(viewport(2, 2));
         for (z, rgb) in [
@@ -2468,12 +2349,11 @@ mod graphics_tests {
             4,
             TextureUsage::RENDER_TARGET | TextureUsage::SAMPLED,
         );
-        let depth_target = dev.register_depth_texture(depth).expect("depth target");
         let mut cmd = dev.create_command_list().expect("list");
         cmd.begin_render_pass(&RenderPassDesc {
             color: &[],
             depth: Some(DepthAttachment {
-                target: depth_target,
+                target: depth.into(),
                 load: LoadOp::clear_depth(0.5),
                 store: true,
             }),
@@ -2488,22 +2368,14 @@ mod graphics_tests {
             })
             .expect("sampler");
         let slot = dev.bind_texture(depth, sampler).expect("depth slot");
-        let (tex, target) = color_target(&dev, 4, 4);
+        let tex = color_target(&dev, 4, 4);
         let p = pipeline(&dev, &QUAD_VS, &COMPARE_FS, &[], None, None);
         for (dref, want) in [(0.1_f32, RED), (0.9, BLACK)] {
             let mut cmd = dev.create_command_list().expect("list");
-            let mut color = [ColorAttachment {
-                target,
-                load: LoadOp::DontCare,
-                store: true,
-                sample_after: false,
-            }];
-            cmd.begin_render_pass(&pass(
-                target,
-                LoadOp::clear_rgb(0.0, 0.0, 0.0),
-                None,
-                &mut color,
-            ));
+            cmd.begin_render_pass(&RenderPassDesc {
+                color: &[fill(tex, LoadOp::clear_rgb(0.0, 0.0, 0.0))],
+                depth: None,
+            });
             cmd.set_pipeline(p);
             cmd.set_viewport_scissor(viewport(4, 4));
             cmd.bind(Bindings {
@@ -2520,29 +2392,162 @@ mod graphics_tests {
     }
 
     #[test]
-    fn depth_texture_registers_only_when_drawable_and_sampled() {
+    fn a_target_that_can_not_be_drawn_into_fails_the_list() {
         let Some(dev) = open() else { return };
         let both = TextureUsage::RENDER_TARGET | TextureUsage::SAMPLED;
+        let color = color_target(&dev, 2, 2);
         let depth = texture(&dev, Format::Depth32Float, 2, 2, both);
-        let target = dev.register_depth_texture(depth).expect("depth target");
-        let mut cmd = dev.create_command_list().expect("list");
-        cmd.begin_render_pass(&RenderPassDesc {
-            color: &[],
-            depth: Some(DepthAttachment {
-                target,
-                load: LoadOp::clear_depth(0.5),
-                store: true,
-            }),
-        });
-        cmd.end_render_pass();
-        dev.run_list(cmd).expect("submit");
-        let color = texture(&dev, Format::Rgba8Unorm, 2, 2, both);
-        assert!(dev.register_depth_texture(color).is_none());
-        let drawn = TextureUsage::RENDER_TARGET;
-        let unsampled = texture(&dev, Format::Depth32Float, 2, 2, drawn);
-        assert!(dev.register_depth_texture(unsampled).is_none());
-        dev.destroy_texture(depth);
-        assert!(dev.register_depth_texture(depth).is_none());
+        let plain = texture(&dev, Format::Rgba8Unorm, 2, 2, TextureUsage::SAMPLED);
+        let gone = color_target(&dev, 2, 2);
+        dev.destroy_texture(gone);
+        let submit = |color: &[Target], depth: Option<Target>| {
+            let color: Vec<_> = color
+                .iter()
+                .map(|&target| ColorAttachment {
+                    target,
+                    load: LoadOp::clear_rgb(0.0, 0.0, 0.0),
+                    store: true,
+                })
+                .collect();
+            let mut list = dev.create_command_list().expect("list");
+            list.begin_render_pass(&RenderPassDesc {
+                color: &color,
+                depth: depth.map(|target| DepthAttachment {
+                    target,
+                    load: LoadOp::clear_depth(1.0),
+                    store: true,
+                }),
+            });
+            list.end_render_pass();
+            dev.run_list(list)
+        };
+        submit(&[color.into()], Some(depth.into())).expect("both fit");
+        for (what, color, depth) in [
+            ("no RENDER_TARGET", vec![plain.into()], None),
+            ("destroyed", vec![gone.into()], None),
+            ("no such level", vec![Target::texture(color, 1, 0)], None),
+            ("no such layer", vec![Target::texture(color, 0, 1)], None),
+            ("the same one twice", vec![color.into(), color.into()], None),
+            ("depth as color", vec![depth.into()], None),
+            ("color as depth", vec![], Some(color.into())),
+        ] {
+            assert!(submit(&color, depth).is_err(), "{what}");
+        }
+    }
+
+    fn part_texture(dev: &MetalDevice, mip_levels: u32, array_layers: u32) -> TextureHandle {
+        dev.create_texture(TextureDesc {
+            width: 8,
+            height: 8,
+            depth: 1,
+            format: Format::Rgba8Unorm,
+            usage: TextureUsage::RENDER_TARGET | TextureUsage::SAMPLED | TextureUsage::TRANSFER_SRC,
+            samples: 1,
+            dimension: TexDim::D2,
+            mip_levels,
+            array_layers,
+        })
+        .expect("texture")
+    }
+
+    /// Texels of one level of one layer of a [`part_texture`].
+    fn part_pixels(dev: &MetalDevice, tex: TextureHandle, level: u32, layer: u32) -> Vec<[u8; 4]> {
+        use std::time::Duration;
+        use zengpu_hal::TextureRegion;
+        let side = 8 >> level;
+        let len = u64::from(side * side * 4);
+        let out = buffer(
+            dev,
+            &vec![0; len as usize],
+            BufferUsage::READBACK | BufferUsage::TRANSFER_DST,
+        );
+        let region = TextureRegion {
+            mip_level: level,
+            layer,
+            ..TextureRegion::rect(0, 0, side, side)
+        };
+        let copied = dev
+            .copy_texture_region_to_buffer(tex, region, out, 0, side * 4)
+            .expect("copy");
+        dev.wait(copied, Duration::from_secs(5)).expect("wait");
+        let raw = dev.read_buffer(out, 0, len).expect("read");
+        raw.as_chunks::<4>().0.to_vec()
+    }
+
+    #[test]
+    fn passes_draw_into_one_level_of_one_layer() {
+        let Some(dev) = open() else { return };
+        let tex = part_texture(&dev, 2, 2);
+        let parts = [
+            (0, 0, [255, 0, 0, 255]),
+            (1, 0, [0, 255, 0, 255]),
+            (0, 1, [0, 0, 255, 255]),
+            (1, 1, [255, 255, 0, 255]),
+        ];
+        let mut list = dev.create_command_list().expect("list");
+        for (level, layer, [r, g, b, _]) in parts {
+            let [r, g, b] = [r, g, b].map(|c: u8| f32::from(c) / 255.0);
+            list.begin_render_pass(&RenderPassDesc {
+                color: &[ColorAttachment {
+                    target: Target::texture(tex, level, layer),
+                    load: LoadOp::clear_rgb(r, g, b),
+                    store: true,
+                }],
+                depth: None,
+            });
+            list.end_render_pass();
+        }
+        dev.run_list(list).expect("submit");
+        for (level, layer, want) in parts {
+            let got = part_pixels(&dev, tex, level, layer);
+            assert!(got.iter().all(|px| *px == want), "{level} {layer}: {got:?}");
+        }
+    }
+
+    #[test]
+    fn a_pass_samples_another_level_of_its_target() {
+        const QUAD_VS: ZslShader = zsl_shader!(
+            vertex vs(vi: vertex_index) -> (f32x4, f32x2) {
+                let corner = f32x2(f32((26 >> vi) & 1), f32((52 >> vi) & 1))
+                (f32x4(corner * f32x2(2.0, -2.0) + f32x2(-1.0, 1.0), 0.0, 1.0), corner)
+            }
+        );
+        const LEVEL_FS: ZslShader = zsl_shader!(
+            push P { slot: u32, level: f32 }
+            fragment fs(@location(0) uv: f32x2, tex: textures, p: P) -> f32x4 {
+                tex[p.slot].sample_level(uv, p.level)
+            }
+        );
+        let Some(dev) = open() else { return };
+        let tex = part_texture(&dev, 3, 1);
+        let sampler = dev.create_sampler(SamplerDesc::default()).expect("sampler");
+        let slot = dev.bind_texture(tex, sampler).expect("slot");
+        let p = pipeline(&dev, &QUAD_VS, &LEVEL_FS, &[], None, None);
+        let mut list = dev.create_command_list().expect("list");
+        for level in 0..3u32 {
+            let red = if level == 0 { 1.0 } else { 0.0 };
+            list.begin_render_pass(&RenderPassDesc {
+                color: &[ColorAttachment {
+                    target: Target::texture(tex, level, 0),
+                    load: LoadOp::clear_rgb(red, 0.0, 0.0),
+                    store: true,
+                }],
+                depth: None,
+            });
+            if level > 0 {
+                list.set_pipeline(p);
+                list.set_viewport_scissor(viewport(8 >> level, 8 >> level));
+                list.bind(Bindings {
+                    textures: &[slot],
+                    scalars: &[Scalar::U32(slot), Scalar::F32((level - 1) as f32)],
+                    ..Default::default()
+                });
+                list.draw(0..6, 0..1);
+            }
+            list.end_render_pass();
+        }
+        dev.run_list(list).expect("submit");
+        assert_eq!(part_pixels(&dev, tex, 2, 0), [RED; 4]);
     }
 
     /// Metal twin of zengpu-vulkan's `compute_chains_texture_passes_in_one_submission`.
@@ -2744,7 +2749,6 @@ mod graphics_tests {
         let count = kernel(&dev, &COUNT);
         let usage = TextureUsage::SAMPLED | TextureUsage::RENDER_TARGET;
         let depth = texture(&dev, Format::Depth32Float, 2, 1, usage);
-        let target = dev.register_depth_texture(depth).expect("depth target");
         let sampler = dev.create_sampler(SamplerDesc::default()).expect("sampler");
         let slot = dev.bind_texture(depth, sampler).expect("slot");
         let readable = BufferUsage::STORAGE | BufferUsage::READBACK;
@@ -2756,7 +2760,7 @@ mod graphics_tests {
         list.begin_render_pass(&RenderPassDesc {
             color: &[],
             depth: Some(DepthAttachment {
-                target,
+                target: depth.into(),
                 load: LoadOp::clear_depth(0.375),
                 store: true,
             }),
@@ -2804,29 +2808,26 @@ mod graphics_tests {
         let counts = buffer(&dev, &[0; 4], usage);
         let targets = [color_target(&dev, 2, 2), color_target(&dev, 2, 2)];
         let mut list = dev.create_command_list().expect("list");
-        for ((_, target), count) in targets.into_iter().zip([1, 0]) {
+        for (tex, count) in targets.into_iter().zip([1, 0]) {
             let bindings = Bindings {
                 buffers: &[args.index(), counts.index()],
                 scalars: &[Scalar::U32(count)],
                 ..Default::default()
             };
             list.dispatch(write, bindings, [1, 1, 1]);
-            let mut color = [ColorAttachment {
-                target,
-                load: LoadOp::DontCare,
-                store: true,
-                sample_after: false,
-            }];
             let clear = LoadOp::clear_rgb(0.0, 0.0, 0.0);
-            list.begin_render_pass(&pass(target, clear, None, &mut color));
+            list.begin_render_pass(&RenderPassDesc {
+                color: &[fill(tex, clear)],
+                depth: None,
+            });
             list.set_pipeline(draw);
             list.set_viewport_scissor(viewport(2, 2));
             list.draw_indirect_count(args, 0, counts, 0, 1, 0);
             list.end_render_pass();
         }
         dev.run_list(list).expect("submit");
-        assert_eq!(pixels(&dev, targets[0].0, 2, 2), [RED; 4]);
-        assert_eq!(pixels(&dev, targets[1].0, 2, 2), [BLACK; 4]);
+        assert_eq!(pixels(&dev, targets[0], 2, 2), [RED; 4]);
+        assert_eq!(pixels(&dev, targets[1], 2, 2), [BLACK; 4]);
     }
 
     #[test]
@@ -2877,18 +2878,15 @@ mod graphics_tests {
             })
             .expect("sampler");
         let slot = dev.bind_texture(src, sampler).expect("slot");
-        let (out, target) = color_target(&dev, 4, 4);
+        let tex = color_target(&dev, 4, 4);
         let draw = pipeline(&dev, &QUAD_VS, &BIAS_FS, &[], None, None);
         for (bias, want) in [(0.0, RED), (1.0, BLACK)] {
             let mut list = dev.create_command_list().expect("list");
-            let mut color = [ColorAttachment {
-                target,
-                load: LoadOp::DontCare,
-                store: true,
-                sample_after: false,
-            }];
             let clear = LoadOp::clear_rgb(0.0, 1.0, 0.0);
-            list.begin_render_pass(&pass(target, clear, None, &mut color));
+            list.begin_render_pass(&RenderPassDesc {
+                color: &[fill(tex, clear)],
+                depth: None,
+            });
             list.set_pipeline(draw);
             list.set_viewport_scissor(viewport(4, 4));
             list.bind(Bindings {
@@ -2899,7 +2897,7 @@ mod graphics_tests {
             list.draw(0..6, 0..1);
             list.end_render_pass();
             dev.run_list(list).expect("submit");
-            assert_eq!(pixels(&dev, out, 4, 4), [want; 16], "bias {bias}");
+            assert_eq!(pixels(&dev, tex, 4, 4), [want; 16], "bias {bias}");
         }
     }
 

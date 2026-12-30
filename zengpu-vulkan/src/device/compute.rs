@@ -330,7 +330,7 @@ impl VulkanDevice {
             let mut bound = vk::Pipeline::null();
             unsafe {
                 for (waits, op) in &resolved {
-                    waits.record(dev, sync2, cmd);
+                    waits.record(dev, sync2, cmd, &[]);
                     match op {
                         ResolvedOp::Copy {
                             src,
@@ -401,12 +401,12 @@ impl VulkanDevice {
                     }
                 }
                 if let Some(barrier) = order.close(graphics) {
-                    order::record(dev, sync2, cmd, &[barrier]);
+                    order::record(dev, sync2, cmd, &[barrier], &[]);
                 }
             }
             Ok(())
         })?;
-        let point = self.queues.submit(lane, &[cmd], waits, None)?;
+        let point = self.queues.submit(lane, cmd, waits, None)?;
         self.queues.mark_used(&buffer_uses(ops), point);
         Ok(point)
     }

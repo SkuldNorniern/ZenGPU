@@ -15,7 +15,7 @@ use zengpu_hal::{
     VertexLayout,
 };
 use zengpu_shader::{ZslShader, zsl_shader};
-use zengpu_vulkan::{DepthTarget, OffscreenTarget, VulkanInstance};
+use zengpu_vulkan::VulkanInstance;
 
 const VS: ZslShader = zsl_shader!(
     push P { model: mat4x4<f32>, view_proj: mat4x4<f32> }
@@ -65,11 +65,6 @@ fn main() {
     let device = adapter
         .open_headless(DeviceRequest::default())
         .expect("device");
-
-    let (w, h) = (256u32, 256u32);
-    let _offscreen = OffscreenTarget::new(&device, Format::Rgba8Unorm, w, h).expect("offscreen");
-    let depth = DepthTarget::new(&device.context(), w, h).expect("depth");
-    let _depth_handle = device.register_depth_target(&depth);
 
     eprintln!("repro: create shaders (glslang SPIR-V)");
     let vs = device
