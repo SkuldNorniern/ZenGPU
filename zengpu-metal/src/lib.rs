@@ -2743,7 +2743,6 @@ mod graphics_tests {
             }
         );
         let Some(dev) = open() else { return };
-        assert!(dev.compute_in_command_lists());
         let read = kernel(&dev, &READ_DEPTH);
         let write = kernel(&dev, &WRITE_ARGS);
         let count = kernel(&dev, &COUNT);

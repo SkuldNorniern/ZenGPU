@@ -334,10 +334,6 @@ impl GraphicsDevice for MetalDevice {
         Ok(timestamps::read(pool))
     }
 
-    fn compute_in_command_lists(&self) -> bool {
-        true
-    }
-
     fn supports_dual_source_blending(&self) -> bool {
         true
     }

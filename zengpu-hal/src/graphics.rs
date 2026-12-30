@@ -133,12 +133,6 @@ pub trait GraphicsDevice: crate::GpuDevice {
 
     /// `fillModeNonSolid` support. Pipeline creation fails for a non-solid fill when `false`.
     fn supports_non_solid_fill(&self) -> bool;
-
-    /// Whether command lists record compute dispatches between render passes. Without it
-    /// [`RenderCommands::dispatch`] and [`RenderCommands::dispatch_indirect`] fail the list.
-    fn compute_in_command_lists(&self) -> bool {
-        false
-    }
 }
 
 pub enum Acquire<F> {
@@ -283,20 +277,16 @@ pub trait RenderCommands {
     fn end_render_pass(&mut self);
 
     /// A compute dispatch between render passes, never inside one. Earlier commands' writes are
-    /// seen, later draws, dispatches and indirect reads see its writes. Fails the list where the
-    /// device has no `compute_in_command_lists`.
-    ///
-    /// The default records nothing, for lists outside ZenGPU. ZenGPU's own lists fail.
-    fn dispatch(&mut self, _pipeline: PipelineHandle, _bindings: Bindings<'_>, _grid: [u32; 3]) {}
+    /// seen, later draws, dispatches and indirect reads see its writes.
+    fn dispatch(&mut self, pipeline: PipelineHandle, bindings: Bindings<'_>, grid: [u32; 3]);
 
     /// As [`Self::dispatch`], with group counts as three `u32` at `offset` in `args`, a buffer
     /// with `INDIRECT` usage.
     fn dispatch_indirect(
         &mut self,
-        _pipeline: PipelineHandle,
-        _bindings: Bindings<'_>,
-        _args: BufferHandle,
-        _offset: u64,
-    ) {
-    }
+        pipeline: PipelineHandle,
+        bindings: Bindings<'_>,
+        args: BufferHandle,
+        offset: u64,
+    );
 }

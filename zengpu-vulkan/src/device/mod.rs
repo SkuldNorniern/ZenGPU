@@ -6066,7 +6066,6 @@ mod tests {
             return;
         };
         let dev = vulkan(&device);
-        assert!(dev.compute_in_command_lists());
         let pipeline = |zsl: &ZslShader| {
             let shader = dev.create_shader(zsl.spirv_desc().unwrap()).unwrap();
             dev.create_compute_pipeline(ComputePipelineDesc {
