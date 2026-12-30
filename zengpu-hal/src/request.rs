@@ -41,13 +41,17 @@ pub struct UploadStats {
     pub submits: u64,
     /// Staging buffers allocated for texture and async buffer writes.
     pub staging_buffers: u64,
+    /// `write_buffer` calls that had to wait for work still using the buffer. Not zero in a frame
+    /// loop means a stall: write to a buffer of another frame, or use `submit_write_buffer`.
+    pub write_waits: u64,
 }
 
 impl UploadStats {
-    pub fn new(submits: u64, staging_buffers: u64) -> Self {
+    pub fn new(submits: u64, staging_buffers: u64, write_waits: u64) -> Self {
         Self {
             submits,
             staging_buffers,
+            write_waits,
         }
     }
 }

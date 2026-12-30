@@ -178,25 +178,26 @@ impl VulkanDevice {
     }
 
     /// Waits for the async work that uses buffer slot `index`. What is left runs on the main
-    /// queue, so a copy submitted there follows it. Takes table locks.
-    pub(super) fn wait_async_use(&self, index: u32) -> Result<()> {
+    /// queue, so a copy submitted there follows it. Takes table locks. True if there was some.
+    pub(super) fn wait_async_use(&self, index: u32) -> Result<bool> {
         if self.inner.async_lane.is_none() || self.points.last(Queue::Compute) == Point::DONE {
-            return Ok(());
+            return Ok(false);
         }
         let used = self.lifetime.lock().unwrap().last_use(index);
         if let Some(serial) = used
             && let Some(point) = self.point_before(Lane::Async, serial)?
         {
             self.wait_point(point, Duration::MAX)?;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 
     /// Waits for all work that uses buffer slot `index`, so the host may touch its memory. Takes
-    /// table locks.
-    pub(super) fn wait_use(&self, index: u32) -> Result<()> {
+    /// table locks. True if there was some.
+    pub(super) fn wait_use(&self, index: u32) -> Result<bool> {
         if !self.slot_busy(index) {
-            return Ok(());
+            return Ok(false);
         }
         self.wait_async_use(index)?;
         let used = self.lifetime.lock().unwrap().last_use(index);
@@ -209,7 +210,7 @@ impl VulkanDevice {
             // used by a list or a frame, which have no point: they end before this does
             self.one_shot_submit(|_, _| Ok(()))?;
         }
-        Ok(())
+        Ok(true)
     }
 
     /// For a device with no work left running: settles all, reached or not.

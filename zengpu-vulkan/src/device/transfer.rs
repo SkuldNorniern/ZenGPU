@@ -274,6 +274,7 @@ impl VulkanDevice {
         zengpu_hal::UploadStats::new(
             ring.submits.load(Ordering::Relaxed),
             ring.created.load(Ordering::Relaxed),
+            self.write_waits.load(Ordering::Relaxed),
         )
     }
 

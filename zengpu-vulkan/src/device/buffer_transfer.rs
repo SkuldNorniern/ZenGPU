@@ -71,8 +71,8 @@ fn copy_span(offset: u64, len: u64, size: u64) -> Result<(u64, u64, usize)> {
 impl VulkanDevice {
     /// Holds a blocking read or write back until the work that uses `buffer` is done. Mapped
     /// memory is touched right after. Other memory goes through a copy on the main queue, which
-    /// follows what runs there without a wait.
-    pub(super) fn settle_host_access(&self, buffer: BufferHandle) -> Result<()> {
+    /// follows what runs there without a wait. True if it waited.
+    pub(super) fn settle_host_access(&self, buffer: BufferHandle) -> Result<bool> {
         let mapped = {
             let buffers = self.buffers.lock().unwrap();
             let buffer = buffers.get(buffer).ok_or_else(|| stale(buffer, &buffers))?;

@@ -648,6 +648,7 @@ impl VulkanDevice {
             flushing: Mutex::new(()),
             image_memory: Mutex::default(),
             buffer_memory: Mutex::default(),
+            write_waits: AtomicU64::new(0),
             transfer_slots: Mutex::new(None),
             failed_raw: Mutex::new(Vec::new()),
             in_flight: Mutex::new(Vec::new()),

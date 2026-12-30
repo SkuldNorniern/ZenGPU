@@ -321,7 +321,9 @@ impl GpuDevice for VulkanDevice {
     }
 
     fn write_buffer(&self, buffer: BufferHandle, offset: u64, data: &[u8]) -> Result<()> {
-        self.settle_host_access(buffer)?;
+        if self.settle_host_access(buffer)? {
+            self.write_waits.fetch_add(1, Ordering::Relaxed);
+        }
         let buffers = self.buffers.lock().unwrap();
         self.recover_raw_waits()?;
         let buf = buffers.get(buffer).ok_or_else(|| stale(buffer, &buffers))?;

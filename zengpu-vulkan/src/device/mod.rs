@@ -426,6 +426,8 @@ pub struct VulkanDevice {
     flushing: Mutex<()>,
     image_memory: Mutex<memory::Pool>,
     buffer_memory: Mutex<memory::Pool>,
+    /// See `UploadStats::write_waits`.
+    write_waits: AtomicU64,
     transfer_slots: Mutex<Option<dispatch::TransferSlots>>,
     /// Raw synchronous waits can fail without proving the GPU finished. Retain
     /// their fence/command buffer and block host access until a retry completes.
@@ -3018,6 +3020,41 @@ mod tests {
         device.wait_serial(serial).unwrap();
         assert_eq!(device.read_buffer(vertex, 0, 16).unwrap(), data);
         device.destroy_buffer(vertex);
+    }
+
+    #[test]
+    fn only_writes_that_wait_are_counted() {
+        let Some(dev) = try_device() else { return };
+        let device = vulkan(&dev);
+        let buffer = |size, memory| {
+            let usage =
+                BufferUsage::READBACK | BufferUsage::TRANSFER_SRC | BufferUsage::TRANSFER_DST;
+            let desc = BufferDesc {
+                size,
+                usage,
+                memory,
+            };
+            device.create_buffer(desc).unwrap()
+        };
+        let copy = |src, dst, len| Op::Copy(zengpu_hal::BufferCopyOp::new(src, dst, len));
+        let small = buffer(16, MemoryUsage::Upload);
+        let copied = buffer(16, MemoryUsage::Readback);
+        let [a, b] = [(); 2].map(|()| buffer(64 << 20, MemoryUsage::GpuOnly));
+        device.write_buffer(small, 0, &[1; 16]).unwrap();
+        assert_eq!(device.upload_stats().write_waits, 0);
+
+        // long copies keep `small` in use, its own copy runs last
+        let mut ops = vec![copy(a, b, 64 << 20); 200];
+        ops.push(copy(small, copied, 16));
+        device.submit(Queue::Main, &ops, &[]).unwrap();
+        device.write_buffer(small, 0, &[2; 16]).unwrap();
+        assert_eq!(device.upload_stats().write_waits, 1);
+        assert_eq!(device.read_buffer(copied, 0, 16).unwrap(), [1; 16]);
+        device.write_buffer(small, 0, &[3; 16]).unwrap();
+        assert_eq!(device.upload_stats().write_waits, 1);
+        for buffer in [small, copied, a, b] {
+            device.destroy_buffer(buffer);
+        }
     }
 
     /// A list dropped without a submit gives its buffer back, so no new command pool is made.
