@@ -1008,12 +1008,22 @@ impl SpvBuilder {
         id
     }
 
-    pub fn op_image_sample_implicit_lod(&mut self, ty: Id, image: Id, coord: Id) -> Id {
+    pub fn op_image_sample_implicit_lod(
+        &mut self,
+        ty: Id,
+        image: Id,
+        coord: Id,
+        bias: Option<Id>,
+    ) -> Id {
         let id = self.fresh_id();
+        let mut operands = vec![ty.0, id.0, image.0, coord.0];
+        if let Some(bias) = bias {
+            operands.extend([0x1, bias.0]);
+        }
         emit(
             &mut self.functions,
             op::IMAGE_SAMPLE_IMPLICIT_LOD,
-            &[ty.0, id.0, image.0, coord.0],
+            &operands,
         );
         id
     }

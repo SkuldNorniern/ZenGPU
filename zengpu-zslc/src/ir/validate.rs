@@ -144,11 +144,11 @@ fn check_expr(
             check_expr(uv, ctx, types, bool_id)?;
             check_expr(depth, ctx, types, bool_id)
         }
-        IrExpr::Sample { index, uv, lod } => {
+        IrExpr::Sample { index, uv, level } => {
             check_expr(index, ctx, types, bool_id)?;
             check_expr(uv, ctx, types, bool_id)?;
-            match lod {
-                Some(lod) => check_expr(lod, ctx, types, bool_id),
+            match level.expr() {
+                Some(level) => check_expr(level, ctx, types, bool_id),
                 None => Ok(()),
             }
         }

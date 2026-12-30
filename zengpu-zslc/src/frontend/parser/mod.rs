@@ -70,7 +70,7 @@ use std::rc::Rc;
 use crate::frontend::lex::{Tok, Token, lex};
 use crate::frontend::params;
 use crate::ir::arena::TypeArena;
-use crate::ir::node::{AtomicOp, BuiltinFn, FragSrc, IrBinOp, IrExpr, IrStmt, TexelOp};
+use crate::ir::node::{AtomicOp, BuiltinFn, FragSrc, IrBinOp, IrExpr, IrStmt, MipLevel, TexelOp};
 
 use crate::ir::typeck::{
     StorageElem, frag_parts, i8_type, private_array, storage_byte_size, storage_elem,

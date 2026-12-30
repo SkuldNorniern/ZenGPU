@@ -348,10 +348,10 @@ fn expr(e: &mut IrExpr, map: &HashMap<String, String>) {
         IrExpr::ArrayLit(args) | IrExpr::Construct { args, .. } | IrExpr::Builtin { args, .. } => {
             args.iter_mut().for_each(|a| expr(a, map));
         }
-        IrExpr::Sample { index, uv, lod } => {
+        IrExpr::Sample { index, uv, level } => {
             expr(index, map);
             expr(uv, map);
-            if let Some(l) = lod {
+            if let Some(l) = level.expr_mut() {
                 expr(l, map);
             }
         }

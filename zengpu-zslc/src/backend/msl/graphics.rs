@@ -18,7 +18,7 @@ use crate::backend::msl::compute::{
 };
 use crate::backend::msl::{ENTRY, MslShader};
 use crate::frontend::diagnostic::{Diagnostic, DiagnosticCode};
-use crate::ir::node::{BuiltinFn, IrBinOp, IrExpr, IrStmt};
+use crate::ir::node::{BuiltinFn, IrBinOp, IrExpr, IrStmt, MipLevel};
 use crate::ir::types::{ArrayLen, FloatFormat, IntWidth, Signedness, Type};
 use crate::ir::{GfxBuiltin, GfxSlot, GraphicsModule};
 
@@ -310,18 +310,22 @@ fn depth_abi(s: &mut String) {
 fn texture_abi(s: &mut String) {
     s.push_str("#ifdef ZSL_METAL_TIER1\n");
     s.push_str("struct ZslTextureTable {\n    array<texture2d<float>, 16> tex [[id(0)]];\n    array<sampler, 16> smp [[id(16)]];\n};\n");
-    for (suffix, lod) in [("", false), ("_lod", true)] {
-        let extra = if lod { ", float lod" } else { "" };
+    // `metal::` keeps a shader's own `level` or `bias` out of the way
+    for (suffix, option) in [("", ""), ("_lod", "level"), ("_bias", "bias")] {
+        let (extra, option) = if option.is_empty() {
+            ("", String::new())
+        } else {
+            (", float amount", format!(", metal::{option}(amount)"))
+        };
         let _ = writeln!(
             s,
             "inline float4 zsl_sample{suffix}(constant ZslTextureTable& t, constant uint* ids, uint slot, float2 uv{extra}) {{"
         );
         // Constant resource indices also work on devices without resource-array indexing.
         for i in 0..16 {
-            let level = if lod { ", level(lod)" } else { "" };
             let _ = writeln!(
                 s,
-                "    if (ids[{i}] == slot) return t.tex[{i}].sample(t.smp[{i}], uv{level});"
+                "    if (ids[{i}] == slot) return t.tex[{i}].sample(t.smp[{i}], uv{option});"
             );
         }
         s.push_str("    return float4(0.0);\n}\n");
@@ -329,10 +333,12 @@ fn texture_abi(s: &mut String) {
     s.push_str("#define ZSL_TEXTURE_ARGS(B) constant ZslTextureTable& zsl_textures [[buffer(B)]], constant uint* zsl_texture_ids [[buffer(18)]]\n");
     s.push_str("#define ZSL_SAMPLE(I, UV) zsl_sample(zsl_textures, zsl_texture_ids, (I), (UV))\n");
     s.push_str("#define ZSL_SAMPLE_LOD(I, UV, L) zsl_sample_lod(zsl_textures, zsl_texture_ids, (I), (UV), (L))\n");
+    s.push_str("#define ZSL_SAMPLE_BIAS(I, UV, B) zsl_sample_bias(zsl_textures, zsl_texture_ids, (I), (UV), (B))\n");
     s.push_str("#else\nstruct ZslTexture {\n    texture2d<float> tex;\n    sampler smp;\n};\n");
     s.push_str("#define ZSL_TEXTURE_ARGS(B) const device ZslTexture* zsl_textures [[buffer(B)]]\n");
     s.push_str("#define ZSL_SAMPLE(I, UV) zsl_textures[I].tex.sample(zsl_textures[I].smp, (UV))\n");
-    s.push_str("#define ZSL_SAMPLE_LOD(I, UV, L) zsl_textures[I].tex.sample(zsl_textures[I].smp, (UV), level(L))\n#endif\n\n");
+    s.push_str("#define ZSL_SAMPLE_LOD(I, UV, L) zsl_textures[I].tex.sample(zsl_textures[I].smp, (UV), metal::level(L))\n");
+    s.push_str("#define ZSL_SAMPLE_BIAS(I, UV, B) zsl_textures[I].tex.sample(zsl_textures[I].smp, (UV), metal::bias(B))\n#endif\n\n");
 }
 
 struct Ctx<'a> {
@@ -513,13 +519,18 @@ fn emit_expr(ctx: &Ctx<'_>, expr: &IrExpr) -> Result<String, Diagnostic> {
                 "MSL graphics backend: texture and image params are compute-only",
             ));
         }
-        IrExpr::Sample { index, uv, lod } => {
+        IrExpr::Sample { index, uv, level } => {
             let index = emit_expr(ctx, index)?;
             let uv = emit_expr(ctx, uv)?;
-            match lod {
-                Some(lod) => format!("ZSL_SAMPLE_LOD({index}, {uv}, {})", emit_expr(ctx, lod)?),
-                None if ctx.is_fragment => format!("ZSL_SAMPLE({index}, {uv})"),
-                None => format!("ZSL_SAMPLE_LOD({index}, {uv}, 0.0)"),
+            match level {
+                MipLevel::Exact(lod) => {
+                    format!("ZSL_SAMPLE_LOD({index}, {uv}, {})", emit_expr(ctx, lod)?)
+                }
+                MipLevel::Bias(bias) => {
+                    format!("ZSL_SAMPLE_BIAS({index}, {uv}, {})", emit_expr(ctx, bias)?)
+                }
+                MipLevel::Auto if ctx.is_fragment => format!("ZSL_SAMPLE({index}, {uv})"),
+                MipLevel::Auto => format!("ZSL_SAMPLE_LOD({index}, {uv}, 0.0)"),
             }
         }
         IrExpr::SampleCompare { index, uv, depth } => {

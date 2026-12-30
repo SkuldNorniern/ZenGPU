@@ -104,10 +104,10 @@ pub(super) fn rename_expr(expr: &IrExpr, map: &HashMap<String, String>) -> IrExp
             uv: Box::new(rename_expr(uv, map)),
             depth: Box::new(rename_expr(depth, map)),
         },
-        IrExpr::Sample { index, uv, lod } => IrExpr::Sample {
+        IrExpr::Sample { index, uv, level } => IrExpr::Sample {
             index: Box::new(rename_expr(index, map)),
             uv: Box::new(rename_expr(uv, map)),
-            lod: lod.as_ref().map(|l| Box::new(rename_expr(l, map))),
+            level: level.map(|l| rename_expr(l, map)),
         },
         IrExpr::Construct { ty, dim, args } => IrExpr::Construct {
             ty: *ty,
@@ -298,12 +298,10 @@ pub(super) fn resolve_construct_types_expr(expr: &IrExpr, types: &mut TypeArena)
             uv: Box::new(resolve_construct_types_expr(uv, types)),
             depth: Box::new(resolve_construct_types_expr(depth, types)),
         },
-        IrExpr::Sample { index, uv, lod } => IrExpr::Sample {
+        IrExpr::Sample { index, uv, level } => IrExpr::Sample {
             index: Box::new(resolve_construct_types_expr(index, types)),
             uv: Box::new(resolve_construct_types_expr(uv, types)),
-            lod: lod
-                .as_ref()
-                .map(|l| Box::new(resolve_construct_types_expr(l, types))),
+            level: level.map(|l| resolve_construct_types_expr(l, types)),
         },
         IrExpr::Construct { ty, dim, args } => IrExpr::Construct {
             ty: Some(ty.unwrap_or_else(|| types.vec_id(*dim))),

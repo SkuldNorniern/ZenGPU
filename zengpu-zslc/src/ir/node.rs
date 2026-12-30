@@ -3,6 +3,40 @@
 
 use crate::ir::types::TypeId;
 
+/// How a texture sample picks its mip level.
+#[derive(Debug, Clone)]
+pub enum MipLevel {
+    /// From the coordinate's change between pixels. Level 0 in a vertex shader.
+    Auto,
+    /// As `Auto`, moved by this many levels. Fragment only.
+    Bias(Box<IrExpr>),
+    Exact(Box<IrExpr>),
+}
+
+impl MipLevel {
+    pub fn expr(&self) -> Option<&IrExpr> {
+        match self {
+            Self::Auto => None,
+            Self::Bias(e) | Self::Exact(e) => Some(e),
+        }
+    }
+
+    pub fn expr_mut(&mut self) -> Option<&mut IrExpr> {
+        match self {
+            Self::Auto => None,
+            Self::Bias(e) | Self::Exact(e) => Some(e),
+        }
+    }
+
+    pub(crate) fn map(&self, f: impl FnOnce(&IrExpr) -> IrExpr) -> Self {
+        match self {
+            Self::Auto => Self::Auto,
+            Self::Bias(e) => Self::Bias(Box::new(f(e))),
+            Self::Exact(e) => Self::Exact(Box::new(f(e))),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum IrExpr {
@@ -60,7 +94,7 @@ pub enum IrExpr {
     Sample {
         index: Box<IrExpr>,
         uv: Box<IrExpr>,
-        lod: Option<Box<IrExpr>>,
+        level: MipLevel,
     },
     /// Hardware depth comparison at mip 0, filtered like `Sample`, giving `f32`. The slot's
     /// sampler must be a comparison sampler. Graphics only.
@@ -566,10 +600,10 @@ fn expr_uses_subgroup_query(expr: &IrExpr) -> bool {
             args.iter().any(expr_uses_subgroup_query)
         }
         IrExpr::Index { index, .. } => expr_uses_subgroup_query(index),
-        IrExpr::Sample { index, uv, lod } => {
+        IrExpr::Sample { index, uv, level } => {
             expr_uses_subgroup_query(index)
                 || expr_uses_subgroup_query(uv)
-                || lod.as_deref().is_some_and(expr_uses_subgroup_query)
+                || level.expr().is_some_and(expr_uses_subgroup_query)
         }
         IrExpr::SampleCompare { index, uv, depth } => {
             expr_uses_subgroup_query(index)
@@ -683,10 +717,10 @@ fn expr_uses_workgroup_reduce(expr: &IrExpr) -> bool {
             args.iter().any(expr_uses_workgroup_reduce)
         }
         IrExpr::Index { index, .. } => expr_uses_workgroup_reduce(index),
-        IrExpr::Sample { index, uv, lod } => {
+        IrExpr::Sample { index, uv, level } => {
             expr_uses_workgroup_reduce(index)
                 || expr_uses_workgroup_reduce(uv)
-                || lod.as_deref().is_some_and(expr_uses_workgroup_reduce)
+                || level.expr().is_some_and(expr_uses_workgroup_reduce)
         }
         IrExpr::SampleCompare { index, uv, depth } => {
             expr_uses_workgroup_reduce(index)
@@ -875,14 +909,14 @@ fn expr_uses_subgroup_collectives(expr: &IrExpr) -> (bool, bool, bool, bool, boo
             );
             merge_subgroup_collective_uses(uses, expr_uses_subgroup_collectives(depth))
         }
-        IrExpr::Sample { index, uv, lod } => {
+        IrExpr::Sample { index, uv, level } => {
             let uses = merge_subgroup_collective_uses(
                 expr_uses_subgroup_collectives(index),
                 expr_uses_subgroup_collectives(uv),
             );
-            match lod {
-                Some(lod) => {
-                    merge_subgroup_collective_uses(uses, expr_uses_subgroup_collectives(lod))
+            match level.expr() {
+                Some(level) => {
+                    merge_subgroup_collective_uses(uses, expr_uses_subgroup_collectives(level))
                 }
                 None => uses,
             }
@@ -1038,10 +1072,10 @@ fn expr_any(expr: &IrExpr, pred: &impl Fn(&IrExpr) -> bool) -> bool {
         | IrExpr::ArrayLit(args)
         | IrExpr::Builtin { args, .. }
         | IrExpr::Texel { args, .. } => args.iter().any(|a| expr_any(a, pred)),
-        IrExpr::Sample { index, uv, lod } => {
+        IrExpr::Sample { index, uv, level } => {
             expr_any(index, pred)
                 || expr_any(uv, pred)
-                || lod.as_deref().is_some_and(|l| expr_any(l, pred))
+                || level.expr().is_some_and(|l| expr_any(l, pred))
         }
         IrExpr::SampleCompare { index, uv, depth } => {
             expr_any(index, pred) || expr_any(uv, pred) || expr_any(depth, pred)

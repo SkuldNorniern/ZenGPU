@@ -96,12 +96,10 @@ fn expr_contains_subgroup_collective(expr: &IrExpr) -> bool {
                 || expr_contains_subgroup_collective(uv)
                 || expr_contains_subgroup_collective(depth)
         }
-        IrExpr::Sample { index, uv, lod } => {
+        IrExpr::Sample { index, uv, level } => {
             expr_contains_subgroup_collective(index)
                 || expr_contains_subgroup_collective(uv)
-                || lod
-                    .as_deref()
-                    .is_some_and(expr_contains_subgroup_collective)
+                || level.expr().is_some_and(expr_contains_subgroup_collective)
         }
         IrExpr::Texel { args, .. } => args.iter().any(expr_contains_subgroup_collective),
         IrExpr::FragLoad { .. } => true,

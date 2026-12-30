@@ -45,7 +45,7 @@ use crate::backend::spirv::compute::atomic_opcode;
 use crate::frontend::diagnostic::Diagnostic;
 use crate::ir::GraphicsModule;
 use crate::ir::node::FragSrc;
-use crate::ir::node::{AtomicOp, BuiltinFn, IrBinOp, IrExpr, IrStmt, stmts_use_u64};
+use crate::ir::node::{AtomicOp, BuiltinFn, IrBinOp, IrExpr, IrStmt, MipLevel, stmts_use_u64};
 use crate::ir::types::{ArrayLen, Type, TypeId};
 
 type R<T> = Result<T, String>;
@@ -1080,7 +1080,7 @@ fn lower_value(ctx: &mut Ctx<'_>, expr: &IrExpr) -> R<GVal> {
             let id = ctx.spv.op_load(elem_ty, ptr);
             Ok(GVal { id, ty: element })
         }
-        IrExpr::Sample { index, uv, lod } => {
+        IrExpr::Sample { index, uv, level } => {
             let slot = lower_expr(ctx, index)?;
             let slot = scalar_to_u32(ctx, slot);
             let uv = lower_expr(ctx, uv)?;
@@ -1099,19 +1099,25 @@ fn lower_value(ctx: &mut Ctx<'_>, expr: &IrExpr) -> R<GVal> {
             ctx.spv.decorate(ptr, deco::NON_UNIFORM, &[]);
             ctx.spv.decorate(image, deco::NON_UNIFORM, &[]);
             let t_vec4 = ctx.t_vec4;
-            let lod = match lod {
-                Some(lod) => {
-                    let lod = lower_expr(ctx, lod)?;
-                    Some(scalar_to_f32(ctx, lod))
+            let amount = match level.expr() {
+                Some(amount) => {
+                    let amount = lower_expr(ctx, amount)?;
+                    Some(scalar_to_f32(ctx, amount))
                 }
                 None if ctx.is_fragment => None,
                 None => Some(ctx.spv.constant_f32(ctx.t_f32, 0.0)),
             };
-            let id = match lod {
-                Some(lod) => ctx
+            let id = match (amount, level) {
+                (Some(bias), MipLevel::Bias(_)) => {
+                    ctx.spv
+                        .op_image_sample_implicit_lod(t_vec4, image, uv.id, Some(bias))
+                }
+                (Some(lod), _) => ctx
                     .spv
                     .op_image_sample_explicit_lod(t_vec4, image, uv.id, lod),
-                None => ctx.spv.op_image_sample_implicit_lod(t_vec4, image, uv.id),
+                (None, _) => ctx
+                    .spv
+                    .op_image_sample_implicit_lod(t_vec4, image, uv.id, None),
             };
             Ok(GVal {
                 id,
@@ -2250,6 +2256,25 @@ pub(crate) mod tests {
             }
             "#,
         ));
+    }
+
+    #[test]
+    fn sample_bias_is_for_fragments_only() {
+        validate(&lower(
+            r#"
+            push P { slot: u32, bias: f32 }
+            fragment fs(@location(0) uv: f32x2, tex: textures, arr: texture_arrays, p: P) -> f32x4 {
+                tex[p.slot].sample_bias(uv, p.bias) + arr[p.slot].sample_bias(uv, 1, -0.5)
+            }
+            "#,
+        ));
+        let err = parse_zsl(
+            "vertex vs(@location(0) uv: f32x2, tex: textures) -> f32x4 { tex[0].sample_bias(uv, 1.0) }",
+        )
+        .err()
+        .map(|e| e.msg)
+        .unwrap_or_default();
+        assert!(err.contains("needs a fragment shader"), "{err}");
     }
 
     #[test]

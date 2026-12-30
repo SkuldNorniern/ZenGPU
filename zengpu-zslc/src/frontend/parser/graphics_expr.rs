@@ -241,21 +241,28 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// `arrays` picks the texture-array table: `.sample(uv, layer)` and
-    /// `.sample_level(uv, layer, lod)`. The layer rides as the third coordinate.
+    /// `arrays` picks the texture-array table: `.sample(uv, layer)`, `.sample_bias(uv, layer, bias)`
+    /// and `.sample_level(uv, layer, lod)`. The layer rides as the third coordinate.
     fn parse_g_sample(&mut self, ctx: &GfxCtx, arrays: bool) -> Result<IrExpr, ParseError> {
         self.expect(&Tok::LBracket, "`[` to pick a texture slot")?;
         let index = self.parse_g_expr(ctx)?;
         self.expect(&Tok::RBracket, "`]`")?;
         self.expect(&Tok::Dot, "`.sample(uv)` on a texture")?;
         let method = self.ident()?;
-        let (explicit, compare) = match method.as_str() {
-            "sample" => (false, false),
-            "sample_level" => (true, false),
-            "sample_compare" => (false, true),
+        type Level = fn(Box<IrExpr>) -> MipLevel;
+        let (level, compare): (Option<Level>, bool) = match method.as_str() {
+            "sample" => (None, false),
+            "sample_bias" if !ctx.is_fragment => {
+                return self.err(
+                    "`.sample_bias` needs a fragment shader; use `.sample_level` in a vertex shader",
+                );
+            }
+            "sample_bias" => (Some(MipLevel::Bias), false),
+            "sample_level" => (Some(MipLevel::Exact), false),
+            "sample_compare" => (None, true),
             other => {
                 return self.err(format!(
-                    "unknown texture method `.{other}()`; use `.sample`, `.sample_level` or `.sample_compare`"
+                    "unknown texture method `.{other}()`; use `.sample`, `.sample_bias`, `.sample_level` or `.sample_compare`"
                 ));
             }
         };
@@ -293,18 +300,19 @@ impl<'a> Parser<'a> {
         } else {
             uv
         };
-        let lod = if explicit {
-            self.expect(&Tok::Comma, "`,` before the level")?;
-            Some(Box::new(self.parse_g_expr(ctx)?))
-        } else {
-            None
+        let level = match level {
+            Some(level) => {
+                self.expect(&Tok::Comma, "`,` before the level or bias")?;
+                level(Box::new(self.parse_g_expr(ctx)?))
+            }
+            None => MipLevel::Auto,
         };
         self.eat(&Tok::Comma);
         self.expect(&Tok::RParen, "`)`")?;
         Ok(IrExpr::Sample {
             index: Box::new(index),
             uv: Box::new(uv),
-            lod,
+            level,
         })
     }
 
