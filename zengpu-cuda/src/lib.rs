@@ -4220,13 +4220,14 @@ mod tests {
                 len: size,
             })
         };
+        let buffers = [a.index(), b.index(), output.index()];
         let ops = [
             copy_to(a),
             copy_to(b),
             Op::Dispatch(zengpu_hal::DispatchOp {
                 pipeline,
                 bindings: Bindings {
-                    buffers: &[a.index(), b.index(), output.index()],
+                    buffers: &buffers,
                     scalars: &[Scalar::U32(N as u32)],
                     textures: &[],
                     images: &[],

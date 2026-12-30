@@ -2365,11 +2365,12 @@ mod kernel_calls {
             device
                 .write_buffer(raw, 0, super::as_bytes_f32(&[0.0; 4096]))
                 .unwrap();
+            let buffers = [raw.index()];
             let start = |queue| {
                 let op = Op::Dispatch(DispatchOp {
                     pipeline: slow.pipeline(),
                     bindings: Bindings {
-                        buffers: &[raw.index()],
+                        buffers: &buffers,
                         ..Default::default()
                     },
                     grid: [64, 1, 1],

@@ -5567,6 +5567,7 @@ mod tests {
         let values: Vec<f32> = (0..N).map(|i| i as f32 - 17.0).collect();
         let bytes = unsafe { from_raw_parts(values.as_ptr() as *const u8, values.len() * 4) };
         dev.write_buffer(upload, 0, bytes).unwrap();
+        let buffers = [input.index(), output.index()];
         let ops = [
             Op::Copy(zengpu_hal::BufferCopyOp {
                 src: upload,
@@ -5578,7 +5579,7 @@ mod tests {
             Op::Dispatch(DispatchOp {
                 pipeline,
                 bindings: Bindings {
-                    buffers: &[input.index(), output.index()],
+                    buffers: &buffers,
                     textures: &[],
                     images: &[],
                     scalars: &[Scalar::U32(N)],
@@ -5808,11 +5809,12 @@ mod tests {
             })
             .unwrap();
         dev.write_buffer(counter, 0, &[0; 16]).unwrap();
+        let (written, counted) = ([args.index()], [counter.index()]);
         let ops = [
             Op::Dispatch(DispatchOp {
                 pipeline: write,
                 bindings: Bindings {
-                    buffers: &[args.index()],
+                    buffers: &written,
                     ..Default::default()
                 },
                 grid: [1, 1, 1],
@@ -5820,7 +5822,7 @@ mod tests {
             Op::DispatchIndirect(zengpu_hal::IndirectDispatchOp {
                 pipeline: count,
                 bindings: Bindings {
-                    buffers: &[counter.index()],
+                    buffers: &counted,
                     ..Default::default()
                 },
                 args,
