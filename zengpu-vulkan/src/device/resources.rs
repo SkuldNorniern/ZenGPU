@@ -60,13 +60,6 @@ impl VulkanDevice {
                     "a STORAGE texture must be 2D".into(),
                 )));
             }
-            if desc.usage.contains(TextureUsage::RENDER_TARGET)
-                || desc.usage.contains(TextureUsage::DEPTH_STENCIL)
-            {
-                return Err(GpuError::InvalidUsage(UsageError::BindingMismatch(
-                    "a STORAGE texture cannot also be drawn into".into(),
-                )));
-            }
             if self.bindless.storage_capacity == 0 {
                 return Err(GpuError::Unsupported(
                     "this device cannot store to textures from compute".into(),

@@ -832,10 +832,16 @@ impl VulkanCommandList {
         if old == new {
             return;
         }
+        // only a storage target rests in GENERAL: a kernel or a copy may have written it
+        let written = if old == vk::ImageLayout::GENERAL {
+            vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE
+        } else {
+            vk::AccessFlags::empty()
+        };
         let barrier = vk::ImageMemoryBarrier {
             old_layout: old,
             new_layout: new,
-            src_access_mask: vk::AccessFlags::empty(),
+            src_access_mask: written,
             // a LOAD op reads the target at color output
             dst_access_mask: vk::AccessFlags::COLOR_ATTACHMENT_READ
                 | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
@@ -871,13 +877,17 @@ impl VulkanCommandList {
     /// Transitions to the resting layout (`SHADER_READ_ONLY_OPTIMAL` for sampled)
     /// for `sample_after`.
     ///
-    /// Shaders and copies read it next.
+    /// Shaders and copies read it next, and kernels may write a storage target.
     fn transition_to_shader_read(&self, image: vk::Image, resting: vk::ImageLayout) {
+        let mut users = vk::AccessFlags::SHADER_READ | vk::AccessFlags::TRANSFER_READ;
+        if resting == vk::ImageLayout::GENERAL {
+            users |= vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE;
+        }
         let barrier = vk::ImageMemoryBarrier {
             old_layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
             new_layout: resting,
             src_access_mask: vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
-            dst_access_mask: vk::AccessFlags::SHADER_READ | vk::AccessFlags::TRANSFER_READ,
+            dst_access_mask: users,
             image,
             subresource_range: COLOR_SUBRESOURCE,
             src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,

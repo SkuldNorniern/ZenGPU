@@ -3684,6 +3684,169 @@ mod tests {
         device.destroy_texture(tex);
     }
 
+    /// One pixel per texel picks level 0, so a bias of one level picks level 1.
+    #[test]
+    fn a_sample_bias_moves_the_mip_level() {
+        const BIAS_FS: zengpu_shader::ZslShader = zengpu_shader::zsl_shader!(
+            push P { slot: u32, bias: f32 }
+            fragment fs(@location(0) uv: f32x2, tex: textures, p: P) -> f32x4 {
+                tex[p.slot].sample_bias(uv, p.bias)
+            }
+        );
+        let Some(dev) = try_graphics_device() else {
+            return;
+        };
+        let device = vulkan(&dev);
+        let format = Format::Rgba8Unorm;
+        let src = device
+            .create_texture(TextureDesc {
+                width: 4,
+                height: 4,
+                mip_levels: 3,
+                usage: TextureUsage::SAMPLED | TextureUsage::TRANSFER_DST,
+                ..tex_desc(TexDim::D2)
+            })
+            .unwrap();
+        let levels = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255u8]];
+        for (mip_level, texel) in (0..).zip(levels) {
+            let side = 4 >> mip_level;
+            let write = zengpu_hal::TextureWrite {
+                texture: src,
+                region: TextureRegion {
+                    mip_level,
+                    ..TextureRegion::rect(0, 0, side, side)
+                },
+                data: &texel.repeat((side * side) as usize),
+                bytes_per_row: side * 4,
+            };
+            device.write_textures(&[write]).unwrap();
+        }
+        let sampler = device
+            .create_sampler(SamplerDesc {
+                mip_filter: FilterMode::Nearest,
+                ..SamplerDesc::default()
+            })
+            .unwrap();
+        let slot = device.bind_texture(src, sampler).unwrap();
+        let (out, target) = render_target(device, format, 4, 4);
+        let pipeline = quad_pipeline(device, &BIAS_FS, format, None);
+        for (bias, level) in [(0.0, 0), (1.0, 1), (2.0, 2)] {
+            let scalars = [Scalar::U32(slot), Scalar::F32(bias)];
+            let load = LoadOp::Clear([0.0; 4]);
+            draw_quad(device, target, load, pipeline, &scalars, (4, 4));
+            let want = levels[level].map(|c| f32::from(c) / 255.0);
+            assert_texels(format, &read_texels(device, out, format, 4, 4), &[want; 16]);
+        }
+        device.destroy_pipeline(pipeline);
+        device.destroy_sampler(sampler);
+        device.destroy_texture(out);
+        device.destroy_texture(src);
+    }
+
+    /// Drawn, changed in place by a kernel and drawn over again, all in one list.
+    #[test]
+    fn a_storage_target_goes_from_pass_to_kernel_to_pass() {
+        const DOUBLE: zengpu_shader::ZslShader = zengpu_shader::zsl_shader!(
+            @workgroup_size(4, 4)
+            kernel double(img: image, id: global_id) {
+                let x = id.x
+                let y = id.y
+                img.store(x, y, img.load(x, y).r * 2.0, img.load(x, y).g * 2.0, 0.0, 1.0)
+            }
+        );
+        const ADD_FS: zengpu_shader::ZslShader = zengpu_shader::zsl_shader!(
+            fragment fs() -> f32x4 { f32x4(0.0, 0.25, 0.0, 0.0) }
+        );
+        let Some(dev) = try_graphics_device() else {
+            return;
+        };
+        let device = vulkan(&dev);
+        let format = Format::Rgba16Float;
+        let caps = device.format_caps(format);
+        if !caps.storage || !caps.render_target || device.limits().max_storage_textures == 0 {
+            return;
+        }
+        let tex = device
+            .create_texture(TextureDesc {
+                width: 4,
+                height: 4,
+                format,
+                usage: TextureUsage::STORAGE
+                    | TextureUsage::RENDER_TARGET
+                    | TextureUsage::SAMPLED
+                    | TextureUsage::TRANSFER_SRC,
+                ..tex_desc(TexDim::D2)
+            })
+            .unwrap();
+        let target = device.register_color_target(tex).unwrap();
+        let shader = device.create_shader(DOUBLE.spirv_desc().unwrap()).unwrap();
+        let double = device
+            .create_compute_pipeline(ComputePipelineDesc {
+                shader,
+                entry: "main",
+                block: [4, 4, 1],
+            })
+            .unwrap();
+        let one = zengpu_hal::BlendComponent {
+            src_factor: zengpu_hal::BlendFactor::One,
+            dst_factor: zengpu_hal::BlendFactor::One,
+            op: zengpu_hal::BlendOp::Add,
+        };
+        let add = BlendState {
+            color: one,
+            alpha: one,
+        };
+        let add = quad_pipeline(device, &ADD_FS, format, Some(add));
+        // twice: the second list finds the image as the first one left it
+        for _ in 0..2 {
+            let mut list = device.create_command_list().unwrap();
+            let pass = |load| {
+                [ColorAttachment {
+                    target,
+                    load,
+                    store: true,
+                    sample_after: true,
+                }]
+            };
+            list.begin_render_pass(&RenderPassDesc {
+                color: &pass(LoadOp::Clear([0.25, 0.125, 0.0, 1.0])),
+                depth: None,
+            });
+            list.end_render_pass();
+            let images = [tex.index()];
+            let bindings = Bindings {
+                images: &images,
+                ..Default::default()
+            };
+            list.dispatch(double, bindings, [1, 1, 1]);
+            list.begin_render_pass(&RenderPassDesc {
+                color: &pass(LoadOp::Load),
+                depth: None,
+            });
+            list.set_pipeline(add);
+            list.set_viewport_scissor(ViewportScissor {
+                viewport: Viewport {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 4.0,
+                    height: 4.0,
+                    min_depth: 0.0,
+                    max_depth: 1.0,
+                },
+                scissor: None,
+            });
+            list.draw(0..6, 0..1);
+            list.end_render_pass();
+            list.dispatch(double, bindings, [1, 1, 1]);
+            device.submit_and_wait(list).unwrap();
+            let got = read_texels(device, tex, format, 4, 4);
+            assert_texels(format, &got, &[[1.0, 1.0, 0.0, 1.0]; 16]);
+        }
+        device.destroy_pipeline(add);
+        device.destroy_pipeline(double);
+        device.destroy_texture(tex);
+    }
+
     fn sample_centre(device: &VulkanDevice, src: TextureHandle, sampler: SamplerHandle) -> f32 {
         let slot = device.bind_texture(src, sampler).unwrap();
         let out_format = Format::Rgba32Float;
@@ -6104,13 +6267,6 @@ mod tests {
             scalars: &[Scalar::U32(w), Scalar::U32(h)],
         };
         assert!(dev.dispatch(invert, not_storage, [1, 1, 1]).is_err());
-        assert!(
-            texture(
-                Format::Rgba8Unorm,
-                TextureUsage::STORAGE | TextureUsage::RENDER_TARGET
-            )
-            .is_err()
-        );
     }
 
     #[test]
