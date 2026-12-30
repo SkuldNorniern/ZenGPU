@@ -33,8 +33,9 @@ jobs:
           import json, os, subprocess
           metadata = json.loads(subprocess.check_output(["cargo", "metadata", "--no-deps", "--format-version", "1"], text=True))
           members = set(metadata["workspace_members"])
+          own_version = {"zen-window-handle"}
           expected = os.environ["RELEASE_TAG"].removeprefix("v")
-          mismatches = [f"{p['name']}={p['version']}" for p in metadata["packages"] if p["id"] in members and p["version"] != expected]
+          mismatches = [f"{p['name']}={p['version']}" for p in metadata["packages"] if p["id"] in members and p["name"] not in own_version and p["version"] != expected]
           if mismatches:
               raise SystemExit("Release tag does not match workspace versions: " + ", ".join(mismatches))
 
