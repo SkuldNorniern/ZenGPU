@@ -64,11 +64,13 @@ mod log;
     all(any(target_os = "macos", target_os = "ios"), feature = "metal")
 ))]
 pub mod native;
+mod shared;
 
 pub use adapter::Adapter;
 pub use detect::{BackendAvailability, detect_backends};
 pub use device::Device;
 pub use instance::{Instance, InstanceBuilder};
+pub use shared::{SharedFrame, SharedRing, SharedRingExport, SharedRingReader};
 
 /// The raw layer: devices as traits, plain handles, op lists.
 pub use zengpu_hal as hal;

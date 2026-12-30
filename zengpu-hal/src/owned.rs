@@ -37,6 +37,7 @@ destroy! {
     Shader => destroy_shader,
     Pipeline => destroy_pipeline,
     VideoDecoder => destroy_video_decoder,
+    SharedTimeline => destroy_shared_timeline,
 }
 
 /// Owns the resource behind a handle and destroys it on drop, so an early return leaks nothing.
