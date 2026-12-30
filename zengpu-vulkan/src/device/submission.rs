@@ -1,31 +1,39 @@
+//! The one way onto the queues. Batches, lists, frames and transfers all go through
+//! [`Queues::submit`] and end at a point. Each lane signals its timeline semaphore with the values
+//! of its points, so one counter read settles all that finished.
+
+use std::hint::spin_loop;
+use std::time::Instant;
+
 use super::*;
 
-pub(super) struct FencePool {
-    inner: Arc<VulkanDeviceInner>,
-    free: Mutex<Vec<vk::Fence>>,
-    /// Lock order: `waits`, then `free`.
-    waits: Mutex<FenceWaits>,
-}
-
-#[derive(Default)]
-struct FenceWaits {
-    waiters: usize,
-    parked: Vec<vk::Fence>,
-}
-
-pub(super) enum DeferredVulkanResource {
-    Buffer(u32, VulkanBuffer),
-    Texture(u32, VulkanTexture),
-    Sampler(u32, vk::Sampler),
-    Pipeline(u32, VulkanPipeline),
-    QueryPool(vk::QueryPool),
-}
+/// Time a wait polls before it blocks. Waking from a block costs more than most small kernels.
+const WAIT_SPIN: Duration = Duration::from_micros(100);
 
 /// Which queue work goes to. `Async` only on a GPU with a compute family of its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Lane {
     Main,
     Async,
+}
+
+impl Lane {
+    const ALL: [Self; 2] = [Self::Main, Self::Async];
+
+    /// Queue its points are on.
+    pub(super) fn queue(self) -> Queue {
+        match self {
+            Lane::Main => Queue::Main,
+            Lane::Async => Queue::Compute,
+        }
+    }
+
+    fn of(point: Point) -> Self {
+        match point.queue() {
+            Queue::Main => Lane::Main,
+            _ => Lane::Async,
+        }
+    }
 }
 
 /// Compute queue beside the main one. Its timeline carries the values of its points.
@@ -35,311 +43,403 @@ pub(crate) struct AsyncLane {
     pub timeline: vk::Semaphore,
 }
 
-/// Queue work, numbered in submission order. Serial `n` is finished once every serial up to `n`
-/// is.
-///
-/// Main-queue work finishes in order, so observing one serial finished covers the earlier main
-/// serials. Async work can finish out of order, so an open async serial holds back the count.
-#[derive(Default)]
-pub(crate) struct QueueSerials {
-    submitted: AtomicU64,
-    completed: AtomicU64,
-    open: Mutex<OpenSerials>,
+/// A place on both lanes, by point value. Lanes finish apart from each other.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Stamp {
+    pub main: u64,
+    pub compute: u64,
 }
 
-#[derive(Default)]
-pub(super) struct OpenSerials {
-    main: BTreeSet<u64>,
-    asynchronous: BTreeSet<u64>,
-}
-
-impl QueueSerials {
-    /// Numbers a main-queue submission that reached the queue. Call with the queue lock held,
-    /// right after the submit, so numbers follow queue order.
-    pub(crate) fn next(&self) -> u64 {
-        self.number(Lane::Main)
-    }
-
-    /// Numbers an async submission that reached its queue.
-    pub(crate) fn next_async(&self) -> u64 {
-        self.number(Lane::Async)
-    }
-
-    fn number(&self, lane: Lane) -> u64 {
-        let mut open = self.open.lock().unwrap();
-        let serial = self.submitted.load(Ordering::Acquire) + 1;
-        self.submitted.store(serial, Ordering::Release);
-        match lane {
-            Lane::Main => open.main.insert(serial),
-            Lane::Async => open.asynchronous.insert(serial),
-        };
-        serial
-    }
-
-    /// A main-queue serial finished. Everything earlier on the main queue did too.
-    pub(crate) fn complete(&self, serial: u64) {
-        let mut open = self.open.lock().unwrap();
-        open.main = open.main.split_off(&(serial + 1));
-        self.publish(&open);
-    }
-
-    /// An async serial finished. Only it is cleared: async work can finish out of order.
-    pub(crate) fn complete_async(&self, serial: u64) {
-        let mut open = self.open.lock().unwrap();
-        open.asynchronous.remove(&serial);
-        self.publish(&open);
-    }
-
-    /// Everything numbered up to `serial` is finished. Only for after a full device idle.
-    pub(crate) fn complete_all(&self, serial: u64) {
-        let mut open = self.open.lock().unwrap();
-        open.main = open.main.split_off(&(serial + 1));
-        open.asynchronous = open.asynchronous.split_off(&(serial + 1));
-        self.publish(&open);
-    }
-
-    fn publish(&self, open: &OpenSerials) {
-        let first_open = [open.main.first(), open.asynchronous.first()]
-            .into_iter()
-            .flatten()
-            .min();
-        let done = match first_open {
-            Some(&first) => first - 1,
-            None => self.submitted.load(Ordering::Acquire),
-        };
-        self.completed.fetch_max(done, Ordering::AcqRel);
-    }
-
-    pub(crate) fn submitted(&self) -> u64 {
-        self.submitted.load(Ordering::Acquire)
-    }
-
-    pub(crate) fn completed(&self) -> u64 {
-        self.completed.load(Ordering::Acquire)
-    }
-
-    pub(crate) fn idle(&self) -> bool {
-        self.completed() >= self.submitted()
-    }
-}
-
-/// A resource an open command list recorded against, by slot index.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum ListRef {
-    Buffer(u32),
-    Texture(u32),
-    Pipeline(u32),
-    QueryPool(u32),
-}
-
-/// Lock order: resource tables, then this. A list takes it while resolving a handle, so a
-/// destroy sees the reference or the list sees the stale handle.
-#[derive(Default)]
-pub(crate) struct VulkanLifetimeState {
-    /// Destroyed while work pending: freed when that work finishes.
-    pub(super) deferred: Vec<(u64, DeferredVulkanResource)>,
-    /// Last submission per buffer (by bindless index).
-    pub(super) buffer_use: HashMap<u32, u64>,
-    /// Open lists recording against each resource.
-    pub(super) open: HashMap<ListRef, u32>,
-    /// Destroyed while an open list references them: native object kept until the last list lets
-    /// go.
-    pub(super) held: Vec<(ListRef, DeferredVulkanResource)>,
-}
-
-impl VulkanLifetimeState {
-    /// One more open list references `key`.
-    pub(crate) fn hold(&mut self, key: ListRef) {
-        *self.open.entry(key).or_insert(0) += 1;
-    }
-
-    pub(super) fn is_open(&self, key: ListRef) -> bool {
-        self.open.contains_key(&key)
-    }
-
-    /// Keeps a destroyed resource's native object for the open lists that reference it.
-    pub(super) fn park(&mut self, key: ListRef, resource: DeferredVulkanResource) {
-        self.held.push((key, resource));
-    }
-
-    /// A list lets go of `keys`. Held resources nobody references anymore are freed by the next
-    /// garbage collection, once everything submitted so far is done.
-    pub(crate) fn release(&mut self, keys: impl IntoIterator<Item = ListRef>, submitted: u64) {
-        for key in keys {
-            let Some(count) = self.open.get_mut(&key) else {
-                continue;
-            };
-            *count -= 1;
-            if *count > 0 {
-                continue;
-            }
-            self.open.remove(&key);
-            let (free, keep): (Vec<_>, Vec<_>) = mem::take(&mut self.held)
-                .into_iter()
-                .partition(|(held, _)| *held == key);
-            self.held = keep;
-            self.deferred
-                .extend(free.into_iter().map(|(_, resource)| (submitted, resource)));
-        }
-    }
-
-    pub(super) fn buffer_busy(&self, index: u32, completed: u64) -> bool {
-        self.buffer_use
-            .get(&index)
-            .is_some_and(|serial| *serial > completed)
-    }
-
-    /// Serial of the last work that used buffer slot `index`, if it may still run.
-    pub(super) fn last_use(&self, index: u32) -> Option<u64> {
-        self.buffer_use.get(&index).copied()
-    }
-
-    /// Keeps the latest serial: lanes number submissions and record them in either order.
-    pub(crate) fn mark_used(&mut self, indices: &[u32], serial: u64) {
-        for &index in indices {
-            let last = self.buffer_use.entry(index).or_insert(serial);
-            *last = (*last).max(serial);
-        }
-    }
-
-    pub(super) fn take_ready(&mut self, completed: u64) -> Vec<DeferredVulkanResource> {
-        self.buffer_use.retain(|_, serial| *serial > completed);
-        let (ready, waiting): (Vec<_>, Vec<_>) = mem::take(&mut self.deferred)
-            .into_iter()
-            .partition(|(serial, _)| *serial <= completed);
-        self.deferred = waiting;
-        ready.into_iter().map(|(_, resource)| resource).collect()
-    }
-}
-
-impl FencePool {
-    pub(super) fn new(inner: Arc<VulkanDeviceInner>) -> Self {
-        Self {
-            inner,
-            free: Mutex::new(Vec::new()),
-            waits: Mutex::new(FenceWaits::default()),
-        }
-    }
-
-    pub(super) fn acquire(&self) -> Result<vk::Fence> {
-        let fence = self.free.lock().unwrap().pop();
-        match fence {
-            Some(fence) => {
-                unsafe {
-                    self.inner
-                        .device
-                        .reset_fences(&[fence])
-                        .map_err(|e| GpuError::Backend(format!("vkResetFences: {e}")))?;
-                }
-                Ok(fence)
-            }
-            None => unsafe {
-                self.inner
-                    .device
-                    .create_fence(&vk::FenceCreateInfo::default(), None)
-                    .map_err(|e| GpuError::Backend(format!("vkCreateFence: {e}")))
+impl Stamp {
+    pub(crate) fn of(point: Point) -> Self {
+        match Lane::of(point) {
+            Lane::Main => Self {
+                main: point.value(),
+                compute: 0,
+            },
+            Lane::Async => Self {
+                main: 0,
+                compute: point.value(),
             },
         }
     }
 
-    /// Parked while any waiter is registered, so a fence a waiter holds is never reset or reused.
-    pub(super) fn release(&self, fence: vk::Fence) {
-        let mut waits = self.waits.lock().unwrap();
-        if waits.waiters > 0 {
-            waits.parked.push(fence);
-        } else {
-            self.free.lock().unwrap().push(fence);
+    fn on(self, lane: Lane) -> u64 {
+        match lane {
+            Lane::Main => self.main,
+            Lane::Async => self.compute,
         }
     }
 
-    /// Register before copying fences out from under the lock that guards their release.
-    pub(super) fn begin_wait(&self) {
-        self.waits.lock().unwrap().waiters += 1;
+    /// The later place on each lane.
+    pub(crate) fn latest(self, other: Self) -> Self {
+        Self {
+            main: self.main.max(other.main),
+            compute: self.compute.max(other.compute),
+        }
     }
 
-    /// The last waiter out returns the parked fences.
-    pub(super) fn end_wait(&self) {
-        let mut waits = self.waits.lock().unwrap();
-        waits.waiters -= 1;
-        if waits.waiters == 0 {
-            self.free.lock().unwrap().append(&mut waits.parked);
+    pub(crate) fn reached_by(self, done: Self) -> bool {
+        self.main <= done.main && self.compute <= done.compute
+    }
+}
+
+/// Semaphores besides the lane's own that one submission waits for and signals. Values are for
+/// timeline semaphores, others ignore them.
+#[derive(Clone, Copy)]
+pub(crate) struct Handoff {
+    pub wait: (vk::Semaphore, u64),
+    pub stage: vk::PipelineStageFlags,
+    pub signal: (vk::Semaphore, u64),
+}
+
+/// Command buffers behind a point, back to their pool when it settles. Null for none.
+#[derive(Clone, Copy, Default)]
+struct Work {
+    cmds: [vk::CommandBuffer; 2],
+}
+
+impl VulkanDeviceInner {
+    /// The error of `op`. A lost device is remembered.
+    fn failed(&self, op: &str, e: vk::Result) -> GpuError {
+        if e == vk::Result::ERROR_DEVICE_LOST {
+            self.lost.store(true, Ordering::Release);
         }
+        map_vk_err(op, e)
+    }
+
+    /// The value `timeline` is at.
+    pub(super) fn reached(&self, timeline: vk::Semaphore) -> Result<u64> {
+        match unsafe { self.device.get_semaphore_counter_value(timeline) } {
+            // what a driver may report once the device is gone
+            Ok(u64::MAX) => Err(self.failed("", vk::Result::ERROR_DEVICE_LOST)),
+            Ok(value) => Ok(value),
+            Err(e) => Err(self.failed("vkGetSemaphoreCounterValue", e)),
+        }
+    }
+
+    /// Blocks until `timeline` is at `value`.
+    pub(super) fn wait_reached(
+        &self,
+        timeline: vk::Semaphore,
+        value: u64,
+        timeout: Duration,
+    ) -> Result<()> {
+        let start = Instant::now();
+        while start.elapsed() < WAIT_SPIN.min(timeout) {
+            if self.reached(timeline)? >= value {
+                return Ok(());
+            }
+            spin_loop();
+        }
+        let (semaphores, values) = ([timeline], [value]);
+        let info = vk::SemaphoreWaitInfo::default()
+            .semaphores(&semaphores)
+            .values(&values);
+        let timeout = timeout.as_nanos().min(u128::from(u64::MAX)) as u64;
+        match unsafe { self.device.wait_semaphores(&info, timeout) } {
+            Ok(()) => Ok(()),
+            Err(vk::Result::TIMEOUT) => Err(GpuError::Timeout),
+            Err(e) => Err(self.failed("vkWaitSemaphores", e)),
+        }
+    }
+}
+
+/// Both lanes: what runs on them, the command buffers for it, and what must outlive it. Takes no
+/// table lock, so it may be used with tables locked.
+pub(crate) struct Queues {
+    inner: Arc<VulkanDeviceInner>,
+    points: Timeline<Work>,
+    main_pool: CmdListPool,
+    /// Command buffers for the async queue's family.
+    async_pool: Option<CmdListPool>,
+    pub(crate) lifetime: Mutex<VulkanLifetimeState>,
+}
+
+impl Queues {
+    pub(super) fn new(inner: &Arc<VulkanDeviceInner>, async_family: Option<u32>) -> Self {
+        let pool = |family| CmdListPool::new(Arc::clone(inner), family);
+        Self {
+            inner: Arc::clone(inner),
+            points: Timeline::new(),
+            main_pool: pool(inner.queue_family),
+            async_pool: async_family.map(pool),
+            lifetime: Mutex::default(),
+        }
+    }
+
+    pub(crate) fn device(&self) -> Arc<VulkanDeviceInner> {
+        Arc::clone(&self.inner)
+    }
+
+    pub(crate) fn pool(&self, lane: Lane) -> &CmdListPool {
+        match (lane, &self.async_pool) {
+            (Lane::Async, Some(pool)) => pool,
+            _ => &self.main_pool,
+        }
+    }
+
+    /// The end of all work submitted so far. A lane with nothing open counts as 0.
+    pub(crate) fn submitted(&self) -> Stamp {
+        let [main, compute] = Lane::ALL.map(|lane| self.points.last(lane.queue()).value());
+        Stamp { main, compute }
+    }
+
+    /// How far each lane was last seen.
+    pub(crate) fn done(&self) -> Stamp {
+        let [main, compute] = Lane::ALL.map(|lane| self.points.done(lane.queue()));
+        Stamp { main, compute }
+    }
+
+    /// No work was open when last looked.
+    pub(crate) fn idle(&self) -> bool {
+        self.submitted() == Stamp::default()
+    }
+
+    /// Takes back the command buffers of `point` and all before it. True if there was open work.
+    fn settle(&self, point: Point) -> bool {
+        let work = self.points.settle(point);
+        let pool = self.pool(Lane::of(point));
+        for cmd in work.iter().flat_map(|one| one.cmds) {
+            if cmd != vk::CommandBuffer::null() {
+                pool.release(cmd);
+            }
+        }
+        !work.is_empty()
+    }
+
+    /// Settles every point the GPU has reached. True if there was one.
+    pub(crate) fn settle_reached(&self) -> Result<bool> {
+        let mut any = false;
+        for lane in Lane::ALL {
+            if self.points.last(lane.queue()) == Point::DONE {
+                continue;
+            }
+            let (_, _, timeline) = self.inner.lane(lane);
+            let reached = self.inner.reached(timeline)?;
+            any |= self.settle(self.points.at(lane.queue(), reached));
+        }
+        Ok(any)
+    }
+
+    /// For a device with no work left running: settles all, reached or not.
+    pub(super) fn settle_all(&self) {
+        for lane in Lane::ALL {
+            self.settle(self.points.last(lane.queue()));
+        }
+    }
+
+    /// Whether `point` is settled. Does not ask the GPU.
+    pub(crate) fn is_settled(&self, point: Point) -> Result<bool> {
+        Ok(self.points.find(point)?.is_none())
+    }
+
+    /// Blocks until the GPU reaches `point`. True if that settled some work.
+    pub(crate) fn wait(&self, point: Point, timeout: Duration) -> Result<bool> {
+        if self.is_settled(point)? {
+            return Ok(false);
+        }
+        let (_, _, timeline) = self.inner.lane(Lane::of(point));
+        self.inner.wait_reached(timeline, point.value(), timeout)?;
+        Ok(self.settle(point))
+    }
+
+    /// Waits for everything the device was given, on every queue.
+    pub(crate) fn wait_idle(&self) -> Result<()> {
+        // Vulkan wants every queue left alone meanwhile, so what is open under the locks is done
+        let _main = self.inner.queue_lock.lock().unwrap();
+        let _async = self
+            .inner
+            .async_lane
+            .as_ref()
+            .map(|lane| lane.lock.lock().unwrap());
+        let _video = self
+            .inner
+            .video_lane
+            .as_ref()
+            .map(|lane| lane.lock.lock().unwrap());
+        unsafe { self.inner.device.device_wait_idle() }
+            .map_err(|e| self.inner.failed("vkDeviceWaitIdle", e))?;
+        self.settle_all();
+        Ok(())
+    }
+
+    /// Work on buffer slot `index` that is still open on `lane`.
+    pub(super) fn open_use(&self, index: u32, lane: Lane) -> Option<Point> {
+        let used = self.lifetime.lock().unwrap().last_use(index).on(lane);
+        (used > self.done().on(lane)).then(|| self.points.at(lane.queue(), used))
+    }
+
+    /// Notes that the work up to `point` uses the buffer slots `uses`.
+    pub(crate) fn mark_used(&self, uses: &[u32], point: Point) {
+        if !uses.is_empty() {
+            let mut lifetime = self.lifetime.lock().unwrap();
+            lifetime.mark_used(uses, Stamp::of(point));
+        }
+    }
+
+    /// A command buffer for `lane`, filled by `record` and ended.
+    pub(crate) fn record(
+        &self,
+        lane: Lane,
+        record: impl FnOnce(&Device, vk::CommandBuffer) -> Result<()>,
+    ) -> Result<vk::CommandBuffer> {
+        let pool = self.pool(lane);
+        let cmd = pool.acquire()?;
+        let recorded = record(&self.inner.device, cmd);
+        let ended = unsafe { self.inner.device.end_command_buffer(cmd) }
+            .map_err(|e| map_vk_err("vkEndCommandBuffer", e));
+        match recorded.and(ended) {
+            Ok(()) => Ok(cmd),
+            Err(e) => {
+                pool.release(cmd);
+                Err(e)
+            }
+        }
+    }
+
+    /// Records `record` and submits it to the main queue.
+    pub(crate) fn send(
+        &self,
+        record: impl FnOnce(&Device, vk::CommandBuffer) -> Result<()>,
+    ) -> Result<Point> {
+        let cmd = self.record(Lane::Main, record)?;
+        self.submit(Lane::Main, &[cmd], &[], None)
+    }
+
+    /// [`Self::send`], then waits for it.
+    pub(crate) fn run(
+        &self,
+        record: impl FnOnce(&Device, vk::CommandBuffer) -> Result<()>,
+    ) -> Result<()> {
+        let point = self.send(record)?;
+        self.wait(point, Duration::MAX).map(drop)
+    }
+
+    /// Submits `cmds`, one or two ended buffers of the lane's pool, in order after `waits`. They go
+    /// back to the pool once the work is done, or now if the submit fails.
+    pub(crate) fn submit(
+        &self,
+        lane: Lane,
+        cmds: &[vk::CommandBuffer],
+        waits: &[Point],
+        handoff: Option<Handoff>,
+    ) -> Result<Point> {
+        let mut work = Work::default();
+        work.cmds[..cmds.len()].copy_from_slice(cmds);
+        let submitted = self.enqueue(lane, cmds, work, waits, handoff);
+        if submitted.is_err() {
+            for &cmd in cmds {
+                self.pool(lane).release(cmd);
+            }
+        }
+        submitted
+    }
+
+    /// [`Self::submit`] on the main queue for a command buffer the caller keeps.
+    pub(crate) fn submit_borrowed(
+        &self,
+        cmd: vk::CommandBuffer,
+        handoff: Option<Handoff>,
+    ) -> Result<Point> {
+        self.enqueue(Lane::Main, &[cmd], Work::default(), &[], handoff)
+    }
+
+    fn enqueue(
+        &self,
+        lane: Lane,
+        cmds: &[vk::CommandBuffer],
+        work: Work,
+        waits: &[Point],
+        handoff: Option<Handoff>,
+    ) -> Result<Point> {
+        let mut before = Vec::new();
+        let mut before_values = Vec::new();
+        let mut stages = Vec::new();
+        if let Some(Handoff { wait, stage, .. }) = handoff {
+            before.push(wait.0);
+            before_values.push(wait.1);
+            stages.push(stage);
+        }
+        for &point in waits {
+            // one queue already runs in order
+            if !self.is_settled(point)? && Lane::of(point) != lane {
+                before.push(self.inner.lane(Lane::of(point)).2);
+                before_values.push(point.value());
+                stages.push(vk::PipelineStageFlags::ALL_COMMANDS);
+            }
+        }
+        let (queue, lock, timeline) = self.inner.lane(lane);
+        // held until the point is out, so points follow queue order
+        let _queue = lock.lock().unwrap();
+        let next = self.points.next(lane.queue());
+        let (signals, values) = match handoff {
+            Some(Handoff { signal, .. }) => ([timeline, signal.0], [next, signal.1]),
+            None => ([timeline; 2], [next; 2]),
+        };
+        let count = 1 + usize::from(handoff.is_some());
+        let mut timelines = vk::TimelineSemaphoreSubmitInfo::default()
+            .wait_semaphore_values(&before_values)
+            .signal_semaphore_values(&values[..count]);
+        let info = vk::SubmitInfo::default()
+            .command_buffers(cmds)
+            .wait_semaphores(&before)
+            .wait_dst_stage_mask(&stages)
+            .signal_semaphores(&signals[..count])
+            .push_next(&mut timelines);
+        unsafe {
+            self.inner
+                .device
+                .queue_submit(queue, &[info], vk::Fence::null())
+        }
+        .map_err(|e| self.inner.failed("vkQueueSubmit", e))?;
+        Ok(self.points.push(lane.queue(), work))
+    }
+
+    /// A point no work reaches, for tests of what waits for one.
+    #[cfg(test)]
+    pub(crate) fn pretend_work(&self) -> Point {
+        self.points.push(Queue::Main, Work::default())
     }
 
     #[cfg(test)]
-    pub(super) fn parked_count(&self) -> usize {
-        self.waits.lock().unwrap().parked.len()
+    pub(crate) fn pretend_done(&self, point: Point) {
+        self.settle(point);
+    }
+
+    /// Main queue submissions not settled yet.
+    #[cfg(test)]
+    pub(crate) fn open_count(&self) -> usize {
+        self.points
+            .up_to(self.points.last(Queue::Main))
+            .unwrap()
+            .len()
     }
 }
 
-impl Drop for FencePool {
-    fn drop(&mut self) {
-        let mut free = self.free.lock().unwrap();
-        free.append(&mut self.waits.lock().unwrap().parked);
-        for fence in free.drain(..) {
-            unsafe {
-                self.inner.device.destroy_fence(fence, None);
-            }
+/// Main-queue work behind a readback, which outlives no more than the Vulkan device itself. The
+/// device settles the point on its own.
+pub(super) struct MainWork {
+    inner: Arc<VulkanDeviceInner>,
+    value: u64,
+}
+
+impl MainWork {
+    pub(super) fn new(inner: &Arc<VulkanDeviceInner>, point: Point) -> Self {
+        Self {
+            inner: Arc::clone(inner),
+            value: point.value(),
         }
     }
 }
 
-pub(super) fn destroy_deferred_vulkan(
-    inner: &VulkanDeviceInner,
-    buffers: &Mutex<SlotMap<marker::Buffer, VulkanBuffer>>,
-    textures: &Mutex<SlotMap<marker::Texture, VulkanTexture>>,
-    samplers: &Mutex<SlotMap<marker::Sampler, vk::Sampler>>,
-    pipelines: &Mutex<SlotMap<marker::Pipeline, VulkanPipeline>>,
-    (level_slots, stand_in): (&Mutex<LevelSlots>, &StandIn),
-    deferred: Vec<DeferredVulkanResource>,
-) {
-    for resource in deferred {
-        match resource {
-            DeferredVulkanResource::Buffer(index, buffer) => {
-                stand_in.replace_buffer(index, &buffer);
-                unsafe { buffer.destroy(&inner.device) };
-                buffers.lock().unwrap().release_retired(index);
-            }
-            DeferredVulkanResource::Texture(index, texture) => {
-                stand_in.replace_texture(index, &texture);
-                {
-                    let mut slots = level_slots.lock().unwrap();
-                    for level in &texture.level_views {
-                        slots.release(level.slot);
-                    }
-                }
-                unsafe { texture.destroy(&inner.device) };
-                textures.lock().unwrap().release_retired(index);
-            }
-            DeferredVulkanResource::Sampler(index, sampler) => {
-                unsafe { inner.device.destroy_sampler(sampler, None) };
-                samplers.lock().unwrap().release_retired(index);
-            }
-            DeferredVulkanResource::Pipeline(index, pipeline) => {
-                let (pipeline, layout) = pipeline.handles();
-                unsafe {
-                    inner.device.destroy_pipeline(pipeline, None);
-                    inner.device.destroy_pipeline_layout(layout, None);
-                }
-                pipelines.lock().unwrap().release_retired(index);
-            }
-            DeferredVulkanResource::QueryPool(pool) => {
-                unsafe { inner.device.destroy_query_pool(pool, None) };
-            }
-        }
+impl Pending for MainWork {
+    fn is_done(&self) -> Result<bool> {
+        Ok(self.inner.reached(self.inner.timeline)? >= self.value)
     }
-}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Submissions race on the lifetime lock, so a smaller serial can land after a larger one.
-    #[test]
-    fn last_use_keeps_the_latest_serial() {
-        let mut state = VulkanLifetimeState::default();
-        state.mark_used(&[7], 6);
-        state.mark_used(&[7], 5);
-        assert!(state.buffer_busy(7, 5), "serial 6 still pending at 5");
+    fn wait(&self, timeout: Duration) -> Result<()> {
+        self.inner
+            .wait_reached(self.inner.timeline, self.value, timeout)
     }
 }

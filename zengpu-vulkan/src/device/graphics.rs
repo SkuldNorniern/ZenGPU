@@ -381,11 +381,15 @@ impl GraphicsDevice for VulkanDevice {
         self.create_command_list_impl()
     }
 
+    fn submit_list(&self, list: Self::CommandList, waits: &[Point]) -> Result<Point> {
+        self.submit_list_impl(list, waits)
+    }
+
     fn create_query_pool(&self, count: u32) -> Result<QueryPoolHandle> {
         let handle = self.new_query_pool(count)?;
         let pool = self.query_pools.lock().unwrap().get(handle).map(|q| q.pool);
         if let Some(pool) = pool
-            && let Err(e) = self.one_shot_submit(|device, cmd| {
+            && let Err(e) = self.queues.run(|device, cmd| {
                 unsafe { device.cmd_reset_query_pool(cmd, pool, 0, count) };
                 Ok(())
             })
@@ -402,15 +406,15 @@ impl GraphicsDevice for VulkanDevice {
         let Some(query_pool) = query_pools.remove(pool) else {
             return;
         };
-        let mut lifetime = self.lifetime.lock().unwrap();
+        let mut lifetime = self.queues.lifetime.lock().unwrap();
         let key = ListRef::QueryPool(pool.index());
         if lifetime.is_open(key) {
             lifetime.park(key, DeferredVulkanResource::QueryPool(query_pool.pool));
-        } else if self.inner.serials.idle() {
+        } else if self.queues.idle() {
             unsafe { self.inner.device.destroy_query_pool(query_pool.pool, None) };
         } else {
             lifetime.deferred.push((
-                self.inner.serials.submitted(),
+                self.queues.submitted(),
                 DeferredVulkanResource::QueryPool(query_pool.pool),
             ));
         }

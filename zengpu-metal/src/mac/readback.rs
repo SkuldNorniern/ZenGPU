@@ -12,7 +12,8 @@ use zengpu_hal::{
     TextureReadback, TextureUsage, UsageError,
 };
 
-use super::device::{MetalDevice, MetalSubmission};
+use super::device::MetalDevice;
+use super::submission::MetalSubmission;
 use crate::transfer;
 
 /// Idle staging kept for the next read.
@@ -195,14 +196,17 @@ impl MetalDevice {
             }
             blit.end_encoding();
         });
-        self.inner.commit(&cmd);
+        let (_, work) = self.inner.submissions.start(vec![cmd], Vec::new(), &[])?;
         pool.submits.fetch_add(1, Ordering::Relaxed);
         let spans = sources
             .iter()
             .map(|s| (s.offset, s.layout.image_bytes as usize))
             .collect();
         Ok(Box::new(MetalTextureReadback {
-            work: MetalSubmission::new(&self.inner, vec![cmd]),
+            work: MetalSubmission {
+                inner: Arc::clone(&self.inner),
+                work,
+            },
             pool,
             buffer,
             spans,

@@ -767,7 +767,7 @@ impl VulkanDevice {
         }
     }
 
-    /// Copies the offscreen image into a host-visible buffer. Call after `submit_and_wait`.
+    /// Copies the offscreen image into a host-visible buffer. Sees all lists submitted before.
     pub fn copy_offscreen_to_buffer(
         &self,
         offscreen: &OffscreenTarget,
@@ -809,7 +809,7 @@ impl VulkanDevice {
         } else {
             layout
         };
-        self.one_shot_submit(|dev, cmd| {
+        self.queues.run(|dev, cmd| {
             let to_transfer = vk::ImageMemoryBarrier {
                 old_layout: layout,
                 new_layout: vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
@@ -941,7 +941,7 @@ impl VulkanDevice {
         };
 
         let shader_stages = self.shader_stages();
-        self.one_shot_submit(|dev, cmd| {
+        self.queues.run(|dev, cmd| {
             let to_transfer = vk::ImageMemoryBarrier {
                 old_layout: vk::ImageLayout::UNDEFINED,
                 new_layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
@@ -1048,7 +1048,7 @@ impl VulkanDevice {
         }
 
         let shader_stages = self.shader_stages();
-        self.one_shot_submit(|dev, cmd| {
+        self.queues.run(|dev, cmd| {
             let mut mip_width = extent.width as i32;
             let mut mip_height = extent.height as i32;
             let mut mip_depth = depth as i32;

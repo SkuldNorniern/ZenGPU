@@ -96,7 +96,7 @@ pub(crate) struct VideoLane {
     /// Whether it answers how a picture went.
     pub(super) tells_status: bool,
     queue: vk::Queue,
-    lock: Mutex<()>,
+    pub(in crate::device) lock: Mutex<()>,
     pub(super) instance: khr::video_queue::Instance,
     pub(super) coding: khr::video_queue::Device,
     pub(super) decoding: khr::video_decode_queue::Device,

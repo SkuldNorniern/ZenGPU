@@ -391,7 +391,7 @@ impl ApplicationHandler for App {
                         list.set_index_buffer(render.index_buffer, 0, IndexFormat::U32);
                         list.draw_indexed(0..CUBE_INDICES.len() as u32, 0, 0..1);
                         list.end_render_pass();
-                        let _ = render.surface.present(frame, list);
+                        let _ = render.surface.present(frame, list, &[]);
                     }
                     window.request_redraw();
                 }

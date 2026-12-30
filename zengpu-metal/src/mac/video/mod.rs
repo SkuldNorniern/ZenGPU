@@ -330,6 +330,6 @@ impl MetalDevice {
             let _ = &kept;
         });
         cmd.add_completed_handler(&done.copy());
-        self.inner.send(cmd)
+        self.inner.submissions.send(cmd)
     }
 }

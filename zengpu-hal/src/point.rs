@@ -189,6 +189,11 @@ impl<W: Clone> Timeline<W> {
         settled
     }
 
+    /// Highest value on `queue` known to be reached.
+    pub fn done(&self, queue: Queue) -> u64 {
+        self.lanes[queue as usize].done.load(Ordering::Acquire)
+    }
+
     /// Last point issued on `queue`, or [`Point::DONE`] with nothing open there.
     pub fn last(&self, queue: Queue) -> Point {
         let open = self.open(queue);

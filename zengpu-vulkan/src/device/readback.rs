@@ -14,7 +14,7 @@ use zengpu_hal::{
     TextureReadback, TextureRegion, UsageError,
 };
 
-use super::compute::MainWork;
+use super::submission::MainWork;
 use super::transfer::{buffer_image_copy, region_in, reject_packed, stale_texture, subresource};
 use super::{VulkanDevice, VulkanDeviceInner};
 use crate::barrier;
@@ -34,8 +34,8 @@ struct Staging {
     mapped: *mut u8,
     size: u64,
     coherent: bool,
-    /// Submission that last wrote it. Reusable once that is complete.
-    serial: u64,
+    /// Main queue value of the last copy into it. Reusable once that is done.
+    last: u64,
 }
 
 // SAFETY: owned handles and a mapping. Only the GPU writes it, and the host reads it after.
@@ -99,7 +99,7 @@ impl Staging {
                 mapped: mapped.cast(),
                 size,
                 coherent,
-                serial: 0,
+                last: 0,
             }),
             Err(e) => {
                 unsafe {
@@ -144,15 +144,20 @@ impl ReadPool {
         )
     }
 
+    /// How far the main queue is. Nothing more finishes on a lost device.
+    fn done(&self) -> u64 {
+        self.inner.reached(self.inner.timeline).unwrap_or(0)
+    }
+
     /// The smallest finished buffer that holds `len`, else a new one.
     fn take(&self, len: u64) -> Result<Staging> {
-        let completed = self.inner.serials.completed();
+        let done = self.done();
         {
             let mut idle = self.idle.lock().unwrap();
             let best = idle
                 .iter()
                 .enumerate()
-                .filter(|(_, s)| s.serial <= completed && s.size >= len)
+                .filter(|(_, s)| s.last <= done && s.size >= len)
                 .min_by_key(|(_, s)| s.size)
                 .map(|(i, _)| i);
             if let Some(i) = best {
@@ -166,13 +171,13 @@ impl ReadPool {
 
     /// Takes a buffer back, dropping the oldest finished ones past the cap.
     fn give(&self, staging: Staging) {
-        let completed = self.inner.serials.completed();
+        let done = self.done();
         let mut idle = self.idle.lock().unwrap();
         idle.push(staging);
         while idle.len() > IDLE_MAX_BUFFERS
             || idle.iter().map(|s| s.size).sum::<u64>() > IDLE_MAX_BYTES
         {
-            let Some(oldest) = idle.iter().position(|s| s.serial <= completed) else {
+            let Some(oldest) = idle.iter().position(|s| s.last <= done) else {
                 break;
             };
             idle.remove(oldest).destroy(&self.inner);
@@ -180,9 +185,10 @@ impl ReadPool {
     }
 
     /// Frees finished idle buffers and returns their bytes.
-    pub(super) fn trim(&self, completed: u64) -> u64 {
+    pub(super) fn trim(&self) -> u64 {
+        let done = self.done();
         let mut idle = self.idle.lock().unwrap();
-        let (free, busy): (Vec<_>, Vec<_>) = idle.drain(..).partition(|s| s.serial <= completed);
+        let (free, busy): (Vec<_>, Vec<_>) = idle.drain(..).partition(|s| s.last <= done);
         *idle = busy;
         free.into_iter()
             .map(|s| {
@@ -342,13 +348,13 @@ impl VulkanDevice {
     pub(super) fn land(
         &self,
         len: u64,
-        submit: impl FnOnce(vk::Buffer) -> Result<(Point, u64)>,
+        submit: impl FnOnce(vk::Buffer) -> Result<Point>,
     ) -> Result<Landing> {
         self.reap()?;
         let mut staging = self.read_pool.take(len)?;
         match submit(staging.buffer) {
-            Ok((point, serial)) => {
-                staging.serial = serial;
+            Ok(point) => {
+                staging.last = point.value();
                 Ok(Landing {
                     work: MainWork::new(&self.inner, point),
                     pool: Arc::clone(&self.read_pool),
@@ -369,7 +375,7 @@ impl VulkanDevice {
         spans: &[(u64, usize)],
         buffer: vk::Buffer,
         total: u64,
-    ) -> Result<(Point, u64)> {
+    ) -> Result<Point> {
         // held through the submit, so a destroy on another thread cannot free an image first
         let mut textures = self.textures.lock().unwrap();
         let mut sources: Vec<Source> = Vec::new();
@@ -403,7 +409,7 @@ impl VulkanDevice {
         }
 
         let graphics = self.inner.graphics;
-        let submitted = self.submit_recorded(&[], None, |dev, cmd| {
+        let submitted = self.submit_recorded(&[], |dev, cmd| {
             let wide = vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE;
             let before: Vec<_> = sources
                 .iter()

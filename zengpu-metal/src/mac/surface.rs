@@ -10,7 +10,7 @@ use objc::runtime::{Class, NO, Object, YES};
 use objc::{msg_send, sel, sel_impl};
 use zen_window_handle::WindowHandle;
 use zengpu_hal::{
-    Acquire, Format, Frame, GpuError, GraphicsDevice, GraphicsPipelineDesc, PipelineHandle,
+    Acquire, Format, Frame, GpuError, GraphicsDevice, GraphicsPipelineDesc, PipelineHandle, Point,
     PresentMode, QueryPoolHandle, Result, Surface, SurfaceConfig, TargetHandle, WindowHandles,
 };
 
@@ -240,16 +240,14 @@ impl Surface for MetalSurface {
         }))
     }
 
-    fn present(&self, frame: Self::Frame, list: Self::CommandList) -> Result<()> {
-        // a failed list skipped draws, so its drawable holds undefined pixels: the layer keeps its
-        // last good contents and the error is returned
-        let list = list.finish();
-        if list.error.is_none() {
-            list.cmd.present_drawable(&frame.drawable);
-        }
-        self.inner.commit_list(&list)?;
-        drop(frame);
-        list.error.map_or(Ok(()), Err)
+    fn present(
+        &self,
+        frame: Self::Frame,
+        list: Self::CommandList,
+        waits: &[Point],
+    ) -> Result<Point> {
+        // without a present the layer keeps its last good contents
+        list.submit_frame(waits, |cmd| cmd.present_drawable(&frame.drawable))
     }
 }
 
@@ -297,6 +295,10 @@ impl GraphicsDevice for MetalDevice {
 
     fn create_command_list(&self) -> Result<Self::CommandList> {
         Ok(MetalCommandList::new(Arc::clone(&self.inner)))
+    }
+
+    fn submit_list(&self, list: Self::CommandList, waits: &[Point]) -> Result<Point> {
+        list.submit(waits)
     }
 
     fn create_query_pool(&self, count: u32) -> Result<QueryPoolHandle> {

@@ -194,7 +194,7 @@ impl GpuDevice for VulkanDevice {
     }
 
     fn trim_memory(&self) -> u64 {
-        let reads = self.read_pool.trim(self.inner.serials.completed());
+        let reads = self.read_pool.trim();
         let staging = self.trim_staging_memory() + self.trim_buffer_staging();
         // after staging, whose buffers may have been the last in a block. Buffer blocks are not
         // counted: that staging already was.
@@ -325,7 +325,6 @@ impl GpuDevice for VulkanDevice {
             self.write_waits.fetch_add(1, Ordering::Relaxed);
         }
         let buffers = self.buffers.lock().unwrap();
-        self.recover_raw_waits()?;
         let buf = buffers.get(buffer).ok_or_else(|| stale(buffer, &buffers))?;
 
         let start = offset as usize;
@@ -356,7 +355,6 @@ impl GpuDevice for VulkanDevice {
     fn read_buffer(&self, buffer: BufferHandle, offset: u64, len: u64) -> Result<Vec<u8>> {
         self.settle_host_access(buffer)?;
         let buffers = self.buffers.lock().unwrap();
-        self.recover_raw_waits()?;
         let buf = buffers.get(buffer).ok_or_else(|| stale(buffer, &buffers))?;
 
         if !buf.usage.contains(BufferUsage::READBACK) {
@@ -394,7 +392,6 @@ impl GpuDevice for VulkanDevice {
     fn read_buffer_into(&self, buffer: BufferHandle, offset: u64, dst: &mut [u8]) -> Result<()> {
         self.settle_host_access(buffer)?;
         let buffers = self.buffers.lock().unwrap();
-        self.recover_raw_waits()?;
         let buf = buffers.get(buffer).ok_or_else(|| stale(buffer, &buffers))?;
         if !buf.usage.contains(BufferUsage::READBACK) {
             return Err(GpuError::InvalidUsage(UsageError::MissingUsage {
@@ -430,17 +427,15 @@ impl GpuDevice for VulkanDevice {
     fn destroy_buffer(&self, buffer: BufferHandle) {
         self.collect_garbage();
         let mut buffers = self.buffers.lock().unwrap();
-        let mut lifetime = self.lifetime.lock().unwrap();
+        let mut lifetime = self.queues.lifetime.lock().unwrap();
         let key = ListRef::Buffer(buffer.index());
-        if lifetime.is_open(key) || !self.inner.serials.idle() {
+        if lifetime.is_open(key) || !self.queues.idle() {
             if let Some(buf) = buffers.retire(buffer) {
                 let resource = DeferredVulkanResource::Buffer(buffer.index(), buf);
                 if lifetime.is_open(key) {
                     lifetime.park(key, resource);
                 } else {
-                    lifetime
-                        .deferred
-                        .push((self.inner.serials.submitted(), resource));
+                    lifetime.deferred.push((self.queues.submitted(), resource));
                 }
             }
         } else if let Some(buf) = buffers.remove(buffer) {
@@ -596,17 +591,15 @@ impl GpuDevice for VulkanDevice {
         self.collect_garbage();
         let mut textures = self.textures.lock().unwrap();
         let mut bound_textures = self.bindless.bound_textures.lock().unwrap();
-        let mut lifetime = self.lifetime.lock().unwrap();
+        let mut lifetime = self.queues.lifetime.lock().unwrap();
         let key = ListRef::Texture(texture.index());
-        let (removed, tex) = if lifetime.is_open(key) || !self.inner.serials.idle() {
+        let (removed, tex) = if lifetime.is_open(key) || !self.queues.idle() {
             if let Some(tex) = textures.retire(texture) {
                 let resource = DeferredVulkanResource::Texture(texture.index(), tex);
                 if lifetime.is_open(key) {
                     lifetime.park(key, resource);
                 } else {
-                    lifetime
-                        .deferred
-                        .push((self.inner.serials.submitted(), resource));
+                    lifetime.deferred.push((self.queues.submitted(), resource));
                 }
                 (true, None)
             } else {
@@ -696,11 +689,11 @@ impl GpuDevice for VulkanDevice {
     fn destroy_sampler(&self, sampler: SamplerHandle) {
         self.collect_garbage();
         let mut samplers = self.samplers.lock().unwrap();
-        let mut lifetime = self.lifetime.lock().unwrap();
-        if !self.inner.serials.idle() {
+        let mut lifetime = self.queues.lifetime.lock().unwrap();
+        if !self.queues.idle() {
             if let Some(s) = samplers.retire(sampler) {
                 lifetime.deferred.push((
-                    self.inner.serials.submitted(),
+                    self.queues.submitted(),
                     DeferredVulkanResource::Sampler(sampler.index(), s),
                 ));
             }
@@ -1000,17 +993,15 @@ impl GpuDevice for VulkanDevice {
     fn destroy_pipeline(&self, pipeline: PipelineHandle) {
         self.collect_garbage();
         let mut pipelines = self.pipelines.lock().unwrap();
-        let mut lifetime = self.lifetime.lock().unwrap();
+        let mut lifetime = self.queues.lifetime.lock().unwrap();
         let key = ListRef::Pipeline(pipeline.index());
-        if lifetime.is_open(key) || !self.inner.serials.idle() {
+        if lifetime.is_open(key) || !self.queues.idle() {
             if let Some(p) = pipelines.retire(pipeline) {
                 let resource = DeferredVulkanResource::Pipeline(pipeline.index(), p);
                 if lifetime.is_open(key) {
                     lifetime.park(key, resource);
                 } else {
-                    lifetime
-                        .deferred
-                        .push((self.inner.serials.submitted(), resource));
+                    lifetime.deferred.push((self.queues.submitted(), resource));
                 }
             }
         } else if let Some(p) = pipelines.remove(pipeline) {

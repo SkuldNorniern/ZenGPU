@@ -5,36 +5,34 @@ use std::collections::HashMap;
 use std::mem::{discriminant, take};
 use std::ptr::copy_nonoverlapping;
 use std::str::from_utf8;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::Duration;
 
-use block::ConcreteBlock;
 use metal::{
-    BlitCommandEncoderRef, Buffer, CommandBuffer, CommandBufferRef, CommandQueue,
-    ComputePipelineState, CounterSampleBuffer, DepthStencilState, Device, Library, MTLBlitOption,
-    MTLCommandBufferStatus, MTLGPUFamily, MTLOrigin, MTLPrimitiveType, MTLResourceOptions, MTLSize,
-    MTLStorageMode, MTLTextureType, MTLTextureUsage, NSRange, RenderPipelineState,
-    SamplerDescriptor, SamplerState, Texture, TextureDescriptor,
+    BlitCommandEncoderRef, Buffer, CommandBuffer, CommandQueue, ComputePipelineState,
+    CounterSampleBuffer, DepthStencilState, Device, Library, MTLBlitOption, MTLGPUFamily,
+    MTLOrigin, MTLPrimitiveType, MTLResourceOptions, MTLSize, MTLStorageMode, MTLTextureType,
+    MTLTextureUsage, NSRange, RenderPipelineState, SamplerDescriptor, SamplerState, Texture,
+    TextureDescriptor,
 };
 use objc::rc::autoreleasepool;
-use objc::runtime::{BOOL, NO, Object};
+use objc::runtime::{BOOL, NO};
 use objc::{msg_send, sel, sel_impl};
 use zengpu_hal::{
     BackendPreference, BufferCopyOp, BufferDesc, BufferHandle, BufferUsage, ComputeCaps,
     ComputePipelineDesc, DType, DeviceLimits, Features, Format, FormatCaps, GpuDevice, GpuError,
-    HalCapabilities, Handle, MathMode, MemoryBudget, MmaShape, Op, Pending, PipelineHandle, Point,
+    HalCapabilities, Handle, MathMode, MemoryBudget, MmaShape, Op, PipelineHandle, Point,
     QueryPoolHandle, Queue, ReadbackStats, Reduction, Result, SamplerDesc, SamplerHandle, Scalar,
     ShaderDesc, ShaderHandle, ShaderSource, SlotMap, TargetHandle, TexDim, TextureDesc,
     TextureHandle, TextureRead, TextureReadback, TextureRegion, TextureUsage, TextureWrite,
-    Timeline, Timelines, TransferCaps, UsageError, VideoCodec, VideoDecodeCaps, VideoDecoderHandle,
-    VideoInfo, VideoPlanes, marker,
+    TransferCaps, UsageError, VideoCodec, VideoDecodeCaps, VideoDecoderHandle, VideoInfo,
+    VideoPlanes, marker,
 };
 
-use super::command::FinishedList;
 use super::compute::ResolvedDispatch;
 use super::convert;
 use super::readback::ReadPool;
+use super::submission::Submissions;
 use super::table::{TABLE_CAPACITY, TextureTable};
 use super::timestamps::{self, MetalQueryPool};
 use super::video::VideoUnit;
@@ -154,20 +152,10 @@ pub(crate) struct Inner {
     /// Depth textures for `sample_compare`, at their slot numbers. `None` on tier 1.
     pub(crate) depth_table: Mutex<Option<TextureTable>>,
     pub(crate) level_views: Mutex<LevelViews>,
-    /// Last committed buffer. Earlier ones finish first, so waiting on it waits for the device.
-    /// The buffers of the last submit, for `wait_idle`.
-    pub(crate) last_submit: Mutex<Vec<CommandBuffer>>,
-    pub(crate) lost: AtomicBool,
-    /// Signalled as each command buffer completes.
-    pub(crate) completions: Arc<Completions>,
-    /// Buffers committed so far. A destroyed texture's slot waits for the next one to finish.
-    pub(crate) committed: AtomicU64,
+    /// All work given to `queue`.
+    pub(crate) submissions: Submissions,
     /// Destroyed textures whose slots may still be read by work in flight.
     pub(crate) retired: Mutex<Vec<RetiredTexture>>,
-    /// Async submissions and their buffer slots. The host must not touch those buffers until done.
-    pub(crate) in_flight: Mutex<Vec<(CommandBuffer, Vec<u32>)>>,
-    /// Submitted compute work, all on one queue.
-    points: Arc<Timeline<CommandBuffer>>,
     /// The kernel count driven draws clamp their arguments with, built on first use.
     pub(crate) count_clamp: OnceLock<Option<ComputePipelineState>>,
     pub(crate) query_pools: Mutex<SlotMap<marker::QueryPool, MetalQueryPool>>,
@@ -179,48 +167,18 @@ pub(crate) struct Inner {
     pub(crate) video: Option<VideoUnit>,
 }
 
-/// A destroyed texture. Its slot index stays taken, and the texture alive, until `after` buffers
-/// have completed: a command list recorded before the destroy may sample the slot, and it
-/// commits as the next buffer or later.
+/// A destroyed texture. Its slot index stays taken, and the texture alive, until the point `after`
+/// is reached: a command list recorded before the destroy may sample the slot, and it is submitted
+/// as the next work or later.
 pub(crate) struct RetiredTexture {
     index: u32,
     _tex: Texture,
     after: u64,
 }
 
-/// Completed-buffer count. Waiters block on the condvar instead of polling.
-#[derive(Default)]
-pub(crate) struct Completions {
-    count: Mutex<u64>,
-    rung: Condvar,
-}
-
-impl Completions {
-    fn done(&self) -> u64 {
-        self.count.lock().map_or(0, |count| *count)
-    }
-
-    fn ring(&self) {
-        if let Ok(mut count) = self.count.lock() {
-            *count += 1;
-        }
-        self.rung.notify_all();
-    }
-}
-
 // SAFETY: Metal objects are thread-safe. Rust-side tables sit behind a Mutex.
 unsafe impl Send for Inner {}
 unsafe impl Sync for Inner {}
-
-/// Open devices, so one can wait for a point of another.
-static TIMELINES: Timelines<CommandBuffer> = Timelines::new();
-
-fn is_done(cmd: &CommandBufferRef) -> bool {
-    matches!(
-        cmd.status(),
-        MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
-    )
-}
 
 /// Locks the table. A poisoned lock is treated as a lost device.
 pub(crate) fn lock<T>(m: &Mutex<T>) -> Result<MutexGuard<'_, T>> {
@@ -242,49 +200,6 @@ impl Inner {
         autoreleasepool(|| self.queue.new_command_buffer().to_owned())
     }
 
-    pub(crate) fn commit(&self, cmd: &CommandBufferRef) {
-        self.commit_after(&[], cmd);
-    }
-
-    /// Commits `parts`, then `cmd`. They count as one submit, done when `cmd` is.
-    fn commit_after(&self, parts: &[CommandBuffer], cmd: &CommandBufferRef) {
-        self.committed.fetch_add(1, Ordering::AcqRel);
-        let completions = Arc::clone(&self.completions);
-        let handler = ConcreteBlock::new(move |_: &CommandBufferRef| completions.ring()).copy();
-        cmd.add_completed_handler(&handler);
-        let last = self.last_submit.lock();
-        for part in parts {
-            part.commit();
-        }
-        cmd.commit();
-        if let Ok(mut last) = last {
-            last.clear();
-            last.extend_from_slice(parts);
-            last.push(cmd.to_owned());
-        }
-    }
-
-    /// Commits a finished list. Its buffers are busy until every part is done.
-    pub(crate) fn commit_list(&self, list: &FinishedList) -> Result<()> {
-        // tracked first: no window where a buffer reads free
-        for cmd in list.parts.iter().chain([&list.cmd]) {
-            self.track(cmd, list.used.clone())?;
-        }
-        self.commit_after(&list.parts, &list.cmd);
-        Ok(())
-    }
-
-    /// Marks `slots` busy until `cmd` completes. Finished entries are dropped first.
-    pub(crate) fn track(&self, cmd: &CommandBufferRef, slots: Vec<u32>) -> Result<()> {
-        if slots.is_empty() {
-            return Ok(());
-        }
-        let mut in_flight = lock(&self.in_flight)?;
-        in_flight.retain(|(cmd, _)| !is_done(cmd));
-        in_flight.push((cmd.to_owned(), slots));
-        Ok(())
-    }
-
     /// Destroys a texture handle. The slot index is not handed out again, and the texture lives,
     /// until work that may sample the slot is done.
     pub(crate) fn retire_texture(&self, handle: TextureHandle) -> Option<MetalTexture> {
@@ -301,7 +216,7 @@ impl Inner {
             retired.push(RetiredTexture {
                 index: handle.index(),
                 _tex: removed.tex.clone(),
-                after: self.committed.load(Ordering::Acquire) + 1,
+                after: self.submissions.next(),
             });
         }
         self.reap_textures();
@@ -310,7 +225,7 @@ impl Inner {
 
     /// Frees the slots of retired textures that no work in flight can read.
     pub(crate) fn reap_textures(&self) {
-        let done = self.completions.done();
+        let done = self.submissions.done();
         let freed: Vec<u32> = {
             let Ok(mut retired) = self.retired.lock() else {
                 return;
@@ -338,64 +253,6 @@ impl Inner {
                 textures.release_retired(index);
             }
         }
-    }
-
-    pub(crate) fn commit_and_wait(&self, cmd: &CommandBufferRef) -> Result<()> {
-        self.commit(cmd);
-        self.wait_for(cmd)
-    }
-
-    pub(crate) fn wait_for(&self, cmd: &CommandBufferRef) -> Result<()> {
-        cmd.wait_until_completed();
-        self.check(cmd)
-    }
-
-    /// GPU faults are errors. Some mean the device is lost.
-    pub(crate) fn check(&self, cmd: &CommandBufferRef) -> Result<()> {
-        if cmd.status() != MTLCommandBufferStatus::Error {
-            return Ok(());
-        }
-        let code: i64 = unsafe {
-            let err: *mut Object = msg_send![cmd, error];
-            if err.is_null() {
-                0
-            } else {
-                msg_send![err, code]
-            }
-        };
-        if code == 11 {
-            self.lost.store(true, Ordering::Release);
-            return Err(GpuError::DeviceLost);
-        }
-        Err(GpuError::Backend(format!(
-            "metal: command buffer failed (MTLCommandBufferError {code})"
-        )))
-    }
-
-    /// Settles finished work up to `point`. Whether that was all of it. Buffers that share nothing
-    /// may finish out of order, so each one counts.
-    fn settle(&self, point: Point) -> Result<bool> {
-        let open = self.points.up_to(point)?;
-        let finished = open.iter().take_while(|cmd| is_done(cmd)).count();
-        let running = open.len() - finished;
-        let last = point.value() - running as u64;
-        let settled = self.points.settle(self.points.at(Queue::Main, last));
-        for cmd in &settled {
-            self.check(cmd)?;
-        }
-        Ok(running == 0)
-    }
-
-    /// Commits `cmd` and returns the point where it is done.
-    pub(crate) fn send(&self, cmd: CommandBuffer) -> Result<Point> {
-        self.settle(self.points.last(Queue::Main))?;
-        self.commit(&cmd);
-        Ok(self.points.push(Queue::Main, cmd))
-    }
-
-    pub(crate) fn wait_idle(&self) -> Result<()> {
-        let last = take(&mut *lock(&self.last_submit)?);
-        last.iter().try_for_each(|cmd| self.wait_for(cmd))
     }
 
     fn texture_storage(&self, desc: &TextureDesc) -> MTLStorageMode {
@@ -464,68 +321,6 @@ impl Drop for DepthTarget {
     }
 }
 
-/// Committed work, which keeps its resources alive.
-///
-/// Dropping one never waits.
-pub(crate) struct MetalSubmission {
-    inner: Arc<Inner>,
-    cmds: Vec<CommandBuffer>,
-}
-
-impl MetalSubmission {
-    pub(crate) fn new(inner: &Arc<Inner>, cmds: Vec<CommandBuffer>) -> Self {
-        Self {
-            inner: Arc::clone(inner),
-            cmds,
-        }
-    }
-}
-
-impl Pending for MetalSubmission {
-    fn is_done(&self) -> Result<bool> {
-        let mut done = true;
-        for cmd in &self.cmds {
-            match cmd.status() {
-                MTLCommandBufferStatus::Completed => {}
-                MTLCommandBufferStatus::Error => self.inner.check(cmd)?,
-                _ => done = false,
-            }
-        }
-        Ok(done)
-    }
-
-    /// A timeout too long to add to the clock waits with no deadline.
-    fn wait(&self, timeout: Duration) -> Result<()> {
-        let Some(deadline) = Instant::now().checked_add(timeout) else {
-            for cmd in &self.cmds {
-                self.inner.wait_for(cmd)?;
-            }
-            return Ok(());
-        };
-        let completions = &self.inner.completions;
-        let mut count = lock(&completions.count)?;
-        while !self.is_done()? {
-            let now = Instant::now();
-            if now >= deadline {
-                return Err(GpuError::Timeout);
-            }
-            let seen = *count;
-            while *count == seen {
-                let left = deadline.saturating_duration_since(Instant::now());
-                if left.is_zero() {
-                    break;
-                }
-                count = completions
-                    .rung
-                    .wait_timeout(count, left)
-                    .map_err(|_| GpuError::DeviceLost)?
-                    .0;
-            }
-        }
-        Ok(())
-    }
-}
-
 pub struct MetalDevice {
     pub(crate) inner: Arc<Inner>,
 }
@@ -571,13 +366,8 @@ impl MetalDevice {
                 table: Mutex::new(table),
                 depth_table: Mutex::new(depth_table),
                 level_views: Mutex::new(LevelViews::default()),
-                last_submit: Mutex::default(),
-                lost: AtomicBool::new(false),
-                completions: Arc::default(),
-                committed: AtomicU64::new(0),
+                submissions: Submissions::new(),
                 retired: Mutex::new(Vec::new()),
-                in_flight: Mutex::new(Vec::new()),
-                points: TIMELINES.open(),
                 count_clamp: OnceLock::new(),
                 query_pools: Mutex::new(SlotMap::default()),
                 tick_ns: OnceLock::new(),
@@ -596,33 +386,14 @@ impl MetalDevice {
     }
 
     pub fn wait_idle(&self) -> Result<()> {
-        self.inner.wait_idle()
+        self.inner.submissions.wait_idle()
     }
 
-    /// Commits without waiting. The queue runs work in order, so later commits and presents see
-    /// it finished. The serial is for [`Self::wait_serial`].
-    ///
-    /// A command the list could not record is returned as the error, after what was recorded
-    /// before it is committed.
-    pub fn submit_list(&self, list: super::command::MetalCommandList) -> Result<u64> {
-        let list = list.finish();
-        self.inner.commit_list(&list)?;
-        list.error.map_or(Ok(0), Err)
-    }
-
-    /// Waits for the whole queue for now, never less than asked.
-    pub fn wait_serial(&self, _serial: u64) -> Result<()> {
-        self.wait_idle()
-    }
-
-    /// Errors as [`Self::submit_list`].
-    pub fn submit_and_wait(&self, list: super::command::MetalCommandList) -> Result<()> {
-        let list = list.finish();
-        self.inner.commit_list(&list)?;
-        for cmd in list.parts.iter().chain([&list.cmd]) {
-            self.inner.wait_for(cmd)?;
-        }
-        list.error.map_or(Ok(()), Err)
+    /// Submits `list` and waits for it.
+    #[cfg(test)]
+    pub(crate) fn run_list(&self, list: super::command::MetalCommandList) -> Result<()> {
+        let point = list.submit(&[])?;
+        self.inner.submissions.wait(point, Duration::MAX)
     }
 
     /// Puts `texture` at its own slot in the bindless table. Returns `None` for a stale handle or a
@@ -818,26 +589,6 @@ impl MetalDevice {
         Ok(())
     }
 
-    /// Whether async work still uses the buffer. Drops finished work first.
-    fn is_busy(&self, index: u32) -> Result<bool> {
-        let mut in_flight = lock(&self.inner.in_flight)?;
-        in_flight.retain(|(cmd, _)| !is_done(cmd));
-        Ok(in_flight.iter().any(|(_, slots)| slots.contains(&index)))
-    }
-
-    /// Blocks until the work that uses the buffer is done.
-    fn wait_for_slot(&self, index: u32) -> Result<()> {
-        let pending: Vec<CommandBuffer> = lock(&self.inner.in_flight)?
-            .iter()
-            .filter(|(_, slots)| slots.contains(&index))
-            .map(|(cmd, _)| cmd.clone())
-            .collect();
-        for cmd in pending {
-            cmd.wait_until_completed();
-        }
-        Ok(())
-    }
-
     fn in_bounds(offset: u64, len: u64, size: u64) -> Result<()> {
         match offset.checked_add(len) {
             Some(end) if end <= size => Ok(()),
@@ -847,14 +598,14 @@ impl MetalDevice {
         }
     }
 
-    /// Queues a checked upload after earlier GPU reads, for any storage mode.
+    /// Runs a checked upload after earlier GPU reads.
     fn stage_into(
         &self,
         tex: &Texture,
         layout: &transfer::Layout,
         region: TextureRegion,
         data: &[u8],
-    ) -> Result<CommandBuffer> {
+    ) -> Result<()> {
         let staging = self.stage_rows(layout, data)?;
         let cmd = self.inner.command_buffer();
         autoreleasepool(|| {
@@ -862,8 +613,7 @@ impl MetalDevice {
             Self::encode_upload(blit, &staging, tex, layout, region);
             blit.end_encoding();
         });
-        self.inner.commit(&cmd);
-        Ok(cmd)
+        self.inner.submissions.run(cmd)
     }
 
     fn stage_rows(&self, layout: &transfer::Layout, data: &[u8]) -> Result<Buffer> {
@@ -929,7 +679,8 @@ impl MetalDevice {
         );
     }
 
-    /// Write `data` into `handle`'s region and wait until it has landed.
+    /// Write `data` into `handle`'s region and wait until it has landed. Queue order and tracked
+    /// hazards keep the copy after earlier readers, for any storage mode.
     fn write_region(
         &self,
         handle: TextureHandle,
@@ -937,19 +688,6 @@ impl MetalDevice {
         data: &[u8],
         bytes_per_row: u32,
     ) -> Result<()> {
-        let cmd = self.queue_region(handle, region, data, bytes_per_row)?;
-        self.inner.wait_for(&cmd)
-    }
-
-    /// Queues a copy for any storage mode. Queue order and tracked hazards keep it after
-    /// earlier readers.
-    fn queue_region(
-        &self,
-        handle: TextureHandle,
-        region: TextureRegion,
-        data: &[u8],
-        bytes_per_row: u32,
-    ) -> Result<CommandBuffer> {
         let (tex, desc) = self.texture(handle)?;
         let layout = transfer::texture_layout(
             &desc,
@@ -978,11 +716,11 @@ impl MetalDevice {
         })
     }
 
-    /// Records ops into one command buffer and commits it. All ops are checked before
-    /// any is encoded.
+    /// Records ops into one command buffer and submits it after `waits`. All ops are checked
+    /// before any is encoded.
     ///
     /// Dispatches share a serial encoder, so later ops see earlier writes without a barrier.
-    fn commit_ops(&self, ops: &[Op<'_>]) -> Result<CommandBuffer> {
+    fn submit_ops(&self, ops: &[Op<'_>], waits: &[Point]) -> Result<Point> {
         let resolved = ops
             .iter()
             .map(|op| match op {
@@ -995,6 +733,19 @@ impl MetalDevice {
                 _ => Err(GpuError::Unsupported("metal: unknown compute op".into())),
             })
             .collect::<Result<Vec<_>>>()?;
+        let buffers = ops
+            .iter()
+            .flat_map(|op| match op {
+                Op::Dispatch(d) => d.bindings.buffers.to_vec(),
+                Op::DispatchIndirect(d) => {
+                    let mut slots = d.bindings.buffers.to_vec();
+                    slots.push(d.args.index());
+                    slots
+                }
+                Op::Copy(c) => vec![c.src.index(), c.dst.index()],
+                _ => Vec::new(),
+            })
+            .collect();
         let cmd = self.inner.command_buffer();
         autoreleasepool(|| {
             let mut rest = resolved.as_slice();
@@ -1036,7 +787,10 @@ impl MetalDevice {
                 }
             }
         });
-        self.inner.commit(&cmd);
+        let (point, _) = self
+            .inner
+            .submissions
+            .start(vec![cmd.clone()], buffers, waits)?;
         if let Ok(mut pools) = self.inner.query_pools.lock() {
             for r in &resolved {
                 if let Resolved::Timestamp((_, index, pool)) = r
@@ -1046,7 +800,7 @@ impl MetalDevice {
                 }
             }
         }
-        Ok(cmd)
+        Ok(point)
     }
 
     /// A timestamp op's samples, after checking the pool and index.
@@ -1208,7 +962,7 @@ impl GpuDevice for MetalDevice {
     }
 
     fn is_lost(&self) -> bool {
-        self.inner.lost.load(Ordering::Acquire)
+        self.inner.submissions.is_lost()
     }
 
     fn create_buffer(&self, desc: BufferDesc) -> Result<BufferHandle> {
@@ -1251,11 +1005,12 @@ impl GpuDevice for MetalDevice {
     }
 
     fn buffer_busy(&self, buffer: BufferHandle) -> bool {
-        self.is_busy(buffer.index()).unwrap_or(false)
+        let submissions = &self.inner.submissions;
+        submissions.uses_buffer(buffer.index()).unwrap_or(false)
     }
 
     fn write_buffer(&self, buffer: BufferHandle, offset: u64, data: &[u8]) -> Result<()> {
-        self.wait_for_slot(buffer.index())?;
+        self.inner.submissions.wait_buffer(buffer.index())?;
         let buffers = lock(&self.inner.buffers)?;
         let b = buffers
             .get(buffer)
@@ -1280,7 +1035,7 @@ impl GpuDevice for MetalDevice {
     }
 
     fn read_buffer_into(&self, buffer: BufferHandle, offset: u64, dst: &mut [u8]) -> Result<()> {
-        self.wait_for_slot(buffer.index())?;
+        self.inner.submissions.wait_buffer(buffer.index())?;
         let buffers = lock(&self.inner.buffers)?;
         let b = buffers
             .get(buffer)
@@ -1416,7 +1171,7 @@ impl GpuDevice for MetalDevice {
             }
             blit.end_encoding();
         });
-        self.inner.commit_and_wait(&cmd)
+        self.inner.submissions.run(cmd)
     }
 
     fn upload_texture_data_region(
@@ -1474,7 +1229,7 @@ impl GpuDevice for MetalDevice {
             }
             blit.end_encoding();
         });
-        self.inner.send(cmd)
+        self.inner.submissions.send(cmd)
     }
 
     fn video_decode_caps(&self, codec: VideoCodec) -> Option<VideoDecodeCaps> {
@@ -1567,7 +1322,7 @@ impl GpuDevice for MetalDevice {
             );
             blit.end_encoding();
         });
-        self.inner.send(cmd)
+        self.inner.submissions.send(cmd)
     }
 
     fn copy_texture_region_to_buffer(
@@ -1615,7 +1370,7 @@ impl GpuDevice for MetalDevice {
             );
             blit.end_encoding();
         });
-        self.inner.send(cmd)
+        self.inner.submissions.send(cmd)
     }
 
     fn generate_mipmaps(&self, texture: TextureHandle) -> Result<()> {
@@ -1626,7 +1381,7 @@ impl GpuDevice for MetalDevice {
             blit.generate_mipmaps(&tex);
             blit.end_encoding();
         });
-        self.inner.commit_and_wait(&cmd)
+        self.inner.submissions.run(cmd)
     }
 
     fn release_storage_levels(&self, texture: TextureHandle) -> Result<()> {
@@ -1852,45 +1607,15 @@ impl GpuDevice for MetalDevice {
 
     /// One queue runs everything in order, whichever was asked for.
     fn submit(&self, _queue: Queue, ops: &[Op<'_>], waits: &[Point]) -> Result<Point> {
-        let points = &self.inner.points;
-        self.inner.settle(points.last(Queue::Main))?;
-        for &point in waits
-            .iter()
-            .filter(|&&p| p != Point::DONE && !points.owns(p))
-        {
-            if let Some(other) = TIMELINES.of(point)? {
-                for cmd in other.up_to(point)? {
-                    cmd.wait_until_completed();
-                }
-            }
-        }
-        let cmd = self.commit_ops(ops)?;
-        let slots = ops
-            .iter()
-            .flat_map(|op| match op {
-                Op::Dispatch(d) => d.bindings.buffers.to_vec(),
-                Op::DispatchIndirect(d) => {
-                    let mut slots = d.bindings.buffers.to_vec();
-                    slots.push(d.args.index());
-                    slots
-                }
-                Op::Copy(c) => vec![c.src.index(), c.dst.index()],
-                _ => Vec::new(),
-            })
-            .collect();
-        self.inner.track(&cmd, slots)?;
-        Ok(points.push(Queue::Main, cmd))
+        self.submit_ops(ops, waits)
     }
 
     fn is_done(&self, point: Point) -> Result<bool> {
-        self.inner.settle(point)
+        self.inner.submissions.is_done(point)
     }
 
     fn wait(&self, point: Point, timeout: Duration) -> Result<()> {
-        let work = MetalSubmission::new(&self.inner, self.inner.points.up_to(point)?);
-        let waited = work.wait(timeout);
-        self.inner.settle(point)?;
-        waited
+        self.inner.submissions.wait(point, timeout)
     }
 }
 
@@ -1904,36 +1629,5 @@ mod tests {
             return;
         };
         assert_eq!(MetalDevice::new(device, false).is_err(), legacy_metal());
-    }
-
-    #[test]
-    fn a_tracked_list_keeps_its_buffers_busy_until_it_finishes() {
-        use zengpu_hal::{
-            BufferDesc, BufferUsage, GraphicsDevice, IndexFormat, MemoryUsage, RenderCommands,
-        };
-        let Some(device) = Device::system_default() else {
-            return;
-        };
-        let Ok(device) = MetalDevice::new(device, false) else {
-            return;
-        };
-        let desc = |usage| BufferDesc {
-            size: 64,
-            usage,
-            memory: MemoryUsage::Upload,
-        };
-        let indices = device.create_buffer(desc(BufferUsage::INDEX)).unwrap();
-        let other = device.create_buffer(desc(BufferUsage::INDEX)).unwrap();
-        let mut list = device.create_command_list().unwrap();
-        list.set_index_buffer(indices, 0, IndexFormat::U16);
-        let list = list.finish();
-        assert!(list.error.is_none());
-        let cmd = list.cmd;
-        device.inner.track(&cmd, list.used).unwrap();
-        // not committed yet, so it cannot be done
-        assert!(device.buffer_busy(indices));
-        assert!(!device.buffer_busy(other));
-        device.inner.commit_and_wait(&cmd).unwrap();
-        assert!(!device.buffer_busy(indices));
     }
 }

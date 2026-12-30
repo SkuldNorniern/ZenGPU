@@ -8,6 +8,7 @@ use crate::command::{Bindings, CheckedBindings};
 use crate::desc::{GraphicsPipelineDesc, SurfaceConfig};
 use crate::error::Result;
 use crate::handle::{BufferHandle, PipelineHandle, QueryPoolHandle, TargetHandle};
+use crate::point::Point;
 use crate::surface::WindowHandles;
 use crate::types::{Format, IndexFormat, Rect, Viewport};
 
@@ -80,6 +81,15 @@ pub trait GraphicsDevice: crate::GpuDevice {
     /// Pooled list that records straight into the backend command buffer.
     fn create_command_list(&self) -> Result<Self::CommandList>;
 
+    /// Starts `list` on the main queue after every point in `waits`, and returns the point where
+    /// it is done. Never waits on the host. Ordered with [`GpuDevice::submit`](crate::GpuDevice::submit)
+    /// by the same rules.
+    ///
+    /// The error of a command the list could not record comes back after what was recorded before
+    /// it is submitted. Resources the list uses stay alive until the work is done, even if
+    /// destroyed before the submit.
+    fn submit_list(&self, list: Self::CommandList, waits: &[Point]) -> Result<Point>;
+
     fn create_query_pool(&self, count: u32) -> Result<QueryPoolHandle>;
 
     /// Frees `pool` once the GPU is done with lists that wrote to it. Stale handles are ignored.
@@ -129,8 +139,15 @@ pub trait Surface {
     /// [`SurfaceError::Timeout`](crate::SurfaceError::Timeout): draw nothing and try again later.
     fn acquire(&self) -> Result<Acquire<Self::Frame>>;
 
-    /// The windowed path owns its synchronization. There is no public fence.
-    fn present(&self, frame: Self::Frame, list: Self::CommandList) -> Result<()>;
+    /// Starts `list`, which draws `frame`, after every point in `waits`, and shows the frame when it
+    /// is done. The point is where the drawing ends, not when the screen shows it. Errors as
+    /// [`GraphicsDevice::submit_list`].
+    fn present(
+        &self,
+        frame: Self::Frame,
+        list: Self::CommandList,
+        waits: &[Point],
+    ) -> Result<Point>;
 }
 
 /// Per-frame token. The rest of its state is internal to the backend.

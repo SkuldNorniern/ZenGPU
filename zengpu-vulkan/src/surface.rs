@@ -6,12 +6,12 @@ use std::sync::{Arc, Mutex};
 
 use ash::vk;
 use zengpu_hal::{
-    Acquire, Frame, GpuError, Result, SlotMap, Surface, SurfaceConfig, SurfaceError, TargetHandle,
-    UsageError, WindowHandles, marker,
+    Acquire, Frame, GpuError, Point, Result, SlotMap, Surface, SurfaceConfig, SurfaceError,
+    TargetHandle, UsageError, WindowHandles, marker,
 };
 
-use crate::command_list::{COLOR_SUBRESOURCE, CmdListPool, VulkanCommandList};
-use crate::device::{VulkanDevice, VulkanDeviceInner, VulkanRenderTarget};
+use crate::command_list::{COLOR_SUBRESOURCE, VulkanCommandList};
+use crate::device::{Lane, Queues, VulkanDevice, VulkanDeviceInner, VulkanRenderTarget};
 use crate::swapchain::{BeginFrame, Swapchain};
 
 /// Frames in flight. Three slots absorb one slow frame and bound the latency.
@@ -45,12 +45,9 @@ pub struct VulkanSurface {
     inner: Arc<VulkanDeviceInner>,
     swapchain: Swapchain,
     render_targets: Arc<Mutex<SlotMap<marker::RenderTarget, VulkanRenderTarget>>>,
-    cmd_list_pool: Arc<CmdListPool>,
+    queues: Arc<Queues>,
     /// One render-target handle per swapchain image, rebuilt on resize/recreate.
     targets: Mutex<Vec<TargetHandle>>,
-    /// Command buffer for in-flight slot `current`. Returned to the pool once that slot's
-    /// fence signals.
-    pending_cmd: Mutex<Vec<[Option<vk::CommandBuffer>; 2]>>,
     /// The frame handed out and not yet presented: `(current, index, token)`.
     outstanding: Mutex<Option<(usize, u32, FrameToken)>>,
     id: u64,
@@ -70,9 +67,8 @@ impl VulkanSurface {
             inner: Arc::clone(&device.inner),
             swapchain,
             render_targets: Arc::clone(&device.render_targets),
-            cmd_list_pool: Arc::clone(&device.cmd_list_pool),
+            queues: Arc::clone(&device.queues),
             targets: Mutex::new(Vec::new()),
-            pending_cmd: Mutex::new(vec![[None; 2]; FRAMES_IN_FLIGHT]),
             outstanding: Mutex::new(None),
             id: NEXT_SURFACE_ID.fetch_add(1, Ordering::Relaxed),
             generation: AtomicU64::new(0),
@@ -109,8 +105,6 @@ impl VulkanSurface {
         }
     }
 
-    /// Barrier `target` to `PRESENT_SRC_KHR` if needed. Dynamic rendering makes no automatic
-    /// transitions: do this before presenting.
     /// Presents a frame that was acquired and then dropped, so its image, semaphore and slot come
     /// back. What it shows is undefined; the next frame draws over it. When the queue does not take
     /// it, the next call tries again.
@@ -119,47 +113,37 @@ impl VulkanSurface {
             return Ok(());
         };
         let target = self.targets.lock().unwrap()[index as usize];
-        let cmd = self.cmd_list_pool.acquire()?;
-        if let Some(rt) = self.render_targets.lock().unwrap().get_mut(target) {
-            // the dropped recording never ran, so whatever layout it noted is not the image's
-            let barrier = vk::ImageMemoryBarrier {
-                old_layout: vk::ImageLayout::UNDEFINED,
-                new_layout: vk::ImageLayout::PRESENT_SRC_KHR,
-                image: rt.image,
-                subresource_range: COLOR_SUBRESOURCE,
-                src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
-                dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
-                ..Default::default()
-            };
-            rt.layout = vk::ImageLayout::PRESENT_SRC_KHR;
-            unsafe {
-                self.inner.device.cmd_pipeline_barrier(
-                    cmd,
-                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-                    vk::PipelineStageFlags::BOTTOM_OF_PIPE,
-                    vk::DependencyFlags::empty(),
-                    &[],
-                    &[],
-                    &[barrier],
-                );
+        let cmd = self.queues.record(Lane::Main, |dev, cmd| {
+            if let Some(rt) = self.render_targets.lock().unwrap().get_mut(target) {
+                // the dropped recording never ran, so whatever layout it noted is not the image's
+                let barrier = vk::ImageMemoryBarrier {
+                    old_layout: vk::ImageLayout::UNDEFINED,
+                    new_layout: vk::ImageLayout::PRESENT_SRC_KHR,
+                    image: rt.image,
+                    subresource_range: COLOR_SUBRESOURCE,
+                    src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+                    dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+                    ..Default::default()
+                };
+                rt.layout = vk::ImageLayout::PRESENT_SRC_KHR;
+                unsafe {
+                    dev.cmd_pipeline_barrier(
+                        cmd,
+                        vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                        vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        &[barrier],
+                    );
+                }
             }
-        }
-        if let Err(e) = unsafe { self.inner.device.end_command_buffer(cmd) } {
-            self.cmd_list_pool.release(cmd);
-            return Err(GpuError::Backend(format!("end_command_buffer: {e}")));
-        }
-        let mut submitted = false;
-        let frame = BeginFrame::Image { current, index };
-        let result = self
-            .swapchain
-            .end_frame_using(&frame, None, cmd, &[], &mut submitted);
-        if submitted {
-            self.outstanding.lock().unwrap().take();
-            self.pending_cmd.lock().unwrap()[current] = [Some(cmd), None];
-        } else {
-            self.cmd_list_pool.release(cmd);
-        }
-        if result? {
+            Ok(())
+        })?;
+        let handoff = Some(self.swapchain.handoff(current, index));
+        let point = self.queues.submit(Lane::Main, &[cmd], &[], handoff)?;
+        self.outstanding.lock().unwrap().take();
+        if self.swapchain.show(current, index, point)? {
             self.rebuild_targets();
         }
         Ok(())
@@ -204,12 +188,6 @@ impl Surface for VulkanSurface {
                 Ok(Acquire::Skip)
             }
             BeginFrame::Image { current, index } => {
-                for cmd in self.pending_cmd.lock().unwrap()[current]
-                    .iter_mut()
-                    .filter_map(Option::take)
-                {
-                    self.cmd_list_pool.release(cmd);
-                }
                 let target = self.targets.lock().unwrap()[index as usize];
                 let token = FrameToken {
                     surface: self.id,
@@ -226,7 +204,12 @@ impl Surface for VulkanSurface {
         }
     }
 
-    fn present(&self, frame: VulkanFrame, mut list: VulkanCommandList) -> Result<()> {
+    fn present(
+        &self,
+        frame: VulkanFrame,
+        mut list: VulkanCommandList,
+        waits: &[Point],
+    ) -> Result<Point> {
         // a stale or foreign token never reaches the swapchain; the list just drops
         if frame.token.surface != self.id {
             return Err(GpuError::InvalidUsage(UsageError::BindingMismatch(
@@ -242,51 +225,21 @@ impl Surface for VulkanSurface {
         if self.inner.lost.load(Ordering::Acquire) {
             return Err(GpuError::DeviceLost);
         }
-        let BeginFrame::Image { current, .. } = frame.state else {
+        let BeginFrame::Image { current, index } = frame.state else {
             return Err(GpuError::Backend(
                 "VulkanSurface::present called with a non-Image frame".to_string(),
             ));
         };
 
-        let uses = list.used_buffers();
-        list.close();
-        list.transition_to_present(frame.target);
-        let cmd = list.raw();
-        unsafe {
-            self.inner
-                .device
-                .end_command_buffer(cmd)
-                .map_err(|e| GpuError::Backend(format!("end_command_buffer: {e}")))?;
-        }
-
-        // until the queue takes it the frame stays outstanding: a failure before that leaves the
-        // image acquired and the slot's fence unsignaled, and the next acquire gets both back
-        let cmd = list.take_cmd();
-        let locks = match list.lock_targets() {
-            Ok(locks) => locks,
-            Err(error) => {
-                self.cmd_list_pool.release(cmd);
-                return Err(error);
-            }
-        };
-        let pre = locks.fixup;
-        let mut submitted = false;
-        let result = self
-            .swapchain
-            .end_frame_using(&frame.state, pre, cmd, &uses, &mut submitted);
-        if submitted {
-            self.outstanding.lock().unwrap().take();
-            locks.commit();
-            self.pending_cmd.lock().unwrap()[current] = [Some(cmd), pre];
-        } else {
-            locks.abort();
-            self.cmd_list_pool.release(cmd);
-        }
-        let recreated = result?;
-        if recreated {
+        // until the queue takes it the frame stays outstanding, and the next acquire gets its image
+        // and slot back
+        let handoff = self.swapchain.handoff(current, index);
+        let point = list.submit(waits, Some((frame.target, handoff)))?;
+        self.outstanding.lock().unwrap().take();
+        if self.swapchain.show(current, index, point)? {
             self.rebuild_targets();
         }
-        recorded.map_or(Ok(()), Err)
+        recorded.map_or(Ok(point), Err)
     }
 }
 
@@ -294,18 +247,6 @@ impl Drop for VulkanSurface {
     fn drop(&mut self) {
         // a dropped frame still holds an image and a signaled semaphore
         let _ = self.recover_dropped();
-        if self.swapchain.wait_idle().is_ok() {
-            for cmd in self
-                .pending_cmd
-                .get_mut()
-                .unwrap()
-                .iter_mut()
-                .flatten()
-                .filter_map(Option::take)
-            {
-                self.cmd_list_pool.release(cmd);
-            }
-        }
         let mut render_targets = self.render_targets.lock().unwrap();
         for handle in self.targets.lock().unwrap().drain(..) {
             render_targets.remove(handle);
@@ -405,7 +346,7 @@ mod tests {
                     })
                     .expect("drawable surface");
                 let mut list = device.create_command_list().expect("command list");
-                commands.insert(list.raw());
+                commands.insert(list.cmd);
                 list.begin_render_pass(&RenderPassDesc {
                     color: &[ColorAttachment {
                         target: frame.target(),
@@ -416,7 +357,7 @@ mod tests {
                     depth: None,
                 });
                 list.end_render_pass();
-                surface.present(frame, list).expect("present");
+                surface.present(frame, list, &[]).expect("present");
             }
             drop(surface);
             assert_eq!(
@@ -462,7 +403,7 @@ mod tests {
             depth: None,
         });
         list.end_render_pass();
-        surface.present(frame, list).expect("present");
+        surface.present(frame, list, &[]).expect("present");
     }
 
     #[test]
@@ -524,7 +465,7 @@ mod tests {
                 depth: None,
             });
             list.end_render_pass();
-            surface.present(frame, list).expect("present");
+            surface.present(frame, list, &[]).expect("present");
         };
         (0..4).for_each(|_| draw());
         surface.swapchain.lose_surface();
@@ -606,9 +547,9 @@ mod tests {
         let first = acquire(&surface);
         let first_list = draw(&first);
         let second = acquire(&surface);
-        assert!(surface.present(first, first_list).is_err());
+        assert!(surface.present(first, first_list, &[]).is_err());
         let second_list = draw(&second);
-        surface.present(second, second_list).expect("present");
+        surface.present(second, second_list, &[]).expect("present");
 
         // a token from another surface is rejected too
         let other = device.create_surface(&handles, config);
@@ -616,7 +557,7 @@ mod tests {
             let foreign = acquire(&other);
             let current = acquire(&surface);
             let list = draw(&current);
-            assert!(surface.present(foreign, list).is_err());
+            assert!(surface.present(foreign, list, &[]).is_err());
         }
     }
 }

@@ -138,9 +138,10 @@ mod zsl_parity_tests {
     use zengpu_hal::{
         Bindings, BufferDesc, BufferUsage, ColorAttachment, ColorTargetState, CullMode, DepthState,
         DeviceRequest, DispatchOp, Format, FrontFace, GpuDevice, GraphicsDevice,
-        GraphicsPipelineDesc, LoadOp, MemoryUsage, Op, PipelineHandle, PrimitiveTopology, Queue,
-        RasterState, RenderCommands, RenderPassDesc, SamplerDesc, Scalar, TexDim, TextureDesc,
-        TextureHandle, TextureRegion, TextureUsage, TextureWrite, Viewport, ViewportScissor,
+        GraphicsPipelineDesc, LoadOp, MemoryUsage, Op, PipelineHandle, Point, PrimitiveTopology,
+        Queue, RasterState, RenderCommands, RenderPassDesc, SamplerDesc, Scalar, TexDim,
+        TextureDesc, TextureHandle, TextureRegion, TextureUsage, TextureWrite, Viewport,
+        ViewportScissor,
     };
     use zengpu_shader::{ZslShader, zsl_shader};
 
@@ -229,7 +230,7 @@ mod zsl_parity_tests {
         cmd.bind(bindings);
         cmd.draw(vertices, instances);
         cmd.end_render_pass();
-        dev.submit_and_wait(cmd).expect("submit");
+        dev.run_list(cmd).expect("submit");
         let len = u64::from(w * h * 4);
         let buf = dev
             .create_buffer(BufferDesc {
@@ -308,7 +309,7 @@ mod zsl_parity_tests {
         });
         cmd.draw(0..6, 0..1);
         cmd.end_render_pass();
-        dev.submit_list(cmd).expect("submit");
+        dev.submit_list(cmd, &[]).expect("submit");
         let done = set(0.0);
         dev.wait(done, Duration::from_secs(10)).expect("wait");
         let len = u64::from(SIZE * SIZE * 4);
@@ -373,12 +374,13 @@ mod zsl_parity_tests {
             });
             cmd.draw(0..6, 0..1);
             cmd.end_render_pass();
-            dev.submit_list(cmd).expect("submit")
+            dev.submit_list(cmd, &[]).expect("submit")
         };
-        let serials: Vec<u64> = (0..8).map(|_| fill(1.0, 0.0)).collect();
-        assert!(serials.windows(2).all(|pair| pair[0] < pair[1]));
-        dev.wait_serial(serials[3]).expect("wait");
-        assert!(dev.in_flight_count() <= 4);
+        let points: Vec<Point> = (0..8).map(|_| fill(1.0, 0.0)).collect();
+        assert!(points.is_sorted_by_key(|point| point.value()));
+        dev.wait(points[3], Duration::from_secs(10)).expect("wait");
+        assert!(dev.is_done(points[0]).expect("done"));
+        assert!(dev.queues.open_count() <= 4);
         fill(0.0, 1.0);
         // the copy goes on the queue after them, so it sees the last one
         let buf = dev
@@ -397,14 +399,13 @@ mod zsl_parity_tests {
                 .all(|px| *px == [0, 255, 0, 255]),
             "{raw:?}"
         );
-        assert!(dev.in_flight_count() <= 9);
         dev.wait_idle().expect("idle");
-        assert_eq!(dev.in_flight_count(), 0);
+        assert_eq!(dev.queues.open_count(), 0);
         fill(1.0, 1.0);
         dev.wait_idle().expect("idle");
         fill(1.0, 1.0);
         // the earlier one was done, the next submit took it back
-        assert_eq!(dev.in_flight_count(), 1);
+        assert_eq!(dev.queues.open_count(), 1);
         dev.destroy_buffer(buf);
     }
 

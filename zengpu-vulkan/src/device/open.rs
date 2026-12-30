@@ -560,7 +560,6 @@ impl VulkanDevice {
             async_lane,
             video_lane,
             shared_families,
-            serials: QueueSerials::default(),
             lost: AtomicBool::new(false),
             probe,
             features: available_features,
@@ -601,11 +600,7 @@ impl VulkanDevice {
             u64_table: bindless.u64_table,
         };
         let stand_in = StandIn::new(&inner, bindless.set, tables)?;
-        let cmd_list_pool = Arc::new(CmdListPool::new(Arc::clone(&inner), queue_family)?);
-        let async_cmd_pool = async_family
-            .map(|family| CmdListPool::new(Arc::clone(&inner), family))
-            .transpose()?;
-        let fence_pool = FencePool::new(Arc::clone(&inner));
+        let queues = Arc::new(Queues::new(&inner, async_family));
         let initial_cache_data =
             pipeline_cache_path
                 .as_deref()
@@ -658,11 +653,7 @@ impl VulkanDevice {
             stand_in,
             pipeline_cache,
             pipeline_cache_path,
-            cmd_list_pool,
-            async_cmd_pool,
-            points: Timeline::new(),
-            fence_pool,
-            lifetime: Arc::new(Mutex::new(VulkanLifetimeState::default())),
+            queues,
             read_pool,
             staging: Mutex::new(transfer::StagingRing::default()),
             queued: Mutex::new(transfer::QueuedWrites::default()),
@@ -671,11 +662,9 @@ impl VulkanDevice {
             buffer_memory: Mutex::default(),
             write_waits: AtomicU64::new(0),
             transfer_slots: Mutex::new(None),
-            failed_raw: Mutex::new(Vec::new()),
-            in_flight: Mutex::new(Vec::new()),
             video_decoders: Mutex::default(),
         };
-        device.one_shot_submit(|_, cmd| {
+        device.queues.run(|_, cmd| {
             device.stand_in.record_clear(cmd);
             Ok(())
         })?;

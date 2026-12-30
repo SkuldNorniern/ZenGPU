@@ -1,6 +1,6 @@
 use std::{
     any::Any,
-    collections::{BTreeSet, HashMap},
+    collections::HashMap,
     ffi::{CStr, CString, c_char, c_void},
     fs,
     io::ErrorKind,
@@ -35,6 +35,7 @@ mod bindless;
 pub(crate) mod format;
 mod graphics;
 mod hal_impl;
+mod lifetime;
 mod loss;
 mod memory;
 mod open;
@@ -52,12 +53,14 @@ mod video;
 
 use bindless::*;
 pub(crate) use bindless::{LevelSlots, kernel_textures};
+use lifetime::*;
+pub(crate) use lifetime::{ListRef, VulkanLifetimeState};
 #[cfg(test)]
 use open::SHARED_QUEUES_ONLY;
 pub(crate) use open::{physical_device_limits, queue_family};
 use stand_in::{StandIn, Tables};
 use submission::*;
-pub(crate) use submission::{ListRef, VulkanLifetimeState};
+pub(crate) use submission::{Handoff, Lane, Queues};
 
 use format::*;
 
@@ -167,8 +170,6 @@ pub(crate) struct VulkanDeviceInner {
     pub video_lane: Option<video::VideoLane>,
     /// Families that use shared resources. Two or more means CONCURRENT sharing.
     pub shared_families: Vec<u32>,
-    /// Numbers submissions to `queue` for deferred frees.
-    pub serials: QueueSerials,
     /// Set once the device is seen lost; it never comes back.
     pub lost: AtomicBool,
     /// Unsignalled fence, whose status is the one thing that reports device loss.
@@ -442,12 +443,7 @@ pub struct VulkanDevice {
     stand_in: StandIn,
     pipeline_cache: vk::PipelineCache,
     pipeline_cache_path: Option<PathBuf>,
-    pub(crate) cmd_list_pool: Arc<CmdListPool>,
-    /// Command buffers for the async queue's family.
-    async_cmd_pool: Option<CmdListPool>,
-    points: Timeline<compute::Work>,
-    fence_pool: FencePool,
-    lifetime: Arc<Mutex<VulkanLifetimeState>>,
+    pub(crate) queues: Arc<Queues>,
     /// Staging of `read_textures`.
     read_pool: Arc<readback::ReadPool>,
     /// Reused for host-visible uploads.
@@ -461,11 +457,6 @@ pub struct VulkanDevice {
     /// See `UploadStats::write_waits`.
     write_waits: AtomicU64,
     transfer_slots: Mutex<Option<dispatch::TransferSlots>>,
-    /// Raw synchronous waits can fail without proving the GPU finished. Retain
-    /// their fence/command buffer and block host access until a retry completes.
-    failed_raw: Mutex<Vec<dispatch::RawSubmit>>,
-    /// Lists from [`VulkanDevice::submit_list`] the GPU may still run.
-    in_flight: Mutex<Vec<dispatch::RawSubmit>>,
     video_decoders: video::Decoders,
 }
 
@@ -479,25 +470,16 @@ impl VulkanDevice {
         self.inner.lost.store(true, Ordering::Release);
     }
 
-    /// Reaps finished lists first, so work that is done no longer counts. Does not block.
+    /// Looks what the GPU has reached first. Does not block.
     pub(crate) fn slot_busy(&self, index: u32) -> bool {
-        let _ = self.reap_in_flight();
-        let _ = self.settle_reached();
-        let completed = self.inner.serials.completed();
-        self.lifetime.lock().unwrap().buffer_busy(index, completed)
-    }
-
-    /// For surfaces, which number their frames on the device's serials.
-    pub(crate) fn lifetime(&self) -> Arc<Mutex<VulkanLifetimeState>> {
-        Arc::clone(&self.lifetime)
+        let _ = self.queues.settle_reached();
+        let used = self.queues.lifetime.lock().unwrap().last_use(index);
+        !used.reached_by(self.queues.done())
     }
 
     pub(crate) fn collect_garbage(&self) {
-        let ready = self
-            .lifetime
-            .lock()
-            .unwrap()
-            .take_ready(self.inner.serials.completed());
+        let done = self.queues.done();
+        let ready = self.queues.lifetime.lock().unwrap().take_ready(done);
         if ready.is_empty() {
             return;
         }
@@ -603,31 +585,12 @@ pub(crate) fn hal_texture_usage(usage: vk::ImageUsageFlags) -> TextureUsage {
 
 impl Drop for VulkanDevice {
     fn drop(&mut self) {
-        let idle_through = self.inner.serials.submitted();
-        unsafe {
-            if self.inner.device.device_wait_idle().is_ok() {
-                self.inner.serials.complete_all(idle_through);
-            }
-        }
-        self.drain_in_flight(u64::MAX);
-        self.settle_all();
+        let _ = self.queues.wait_idle();
+        // nothing runs on a lost device either
+        self.queues.settle_all();
         self.destroy_video_decoders();
         // destroyed while work ran: idle now, so free them before the device goes
-        let deferred = self
-            .lifetime
-            .lock()
-            .unwrap()
-            .take_ready(self.inner.serials.completed());
-        destroy_deferred_vulkan(
-            &self.inner,
-            &self.buffers,
-            &self.textures,
-            &self.samplers,
-            &self.pipelines,
-            (&*self.bindless.level_slots, &self.stand_in),
-            deferred,
-        );
-        let _ = self.recover_raw_waits();
+        self.collect_garbage();
         for pool in [&mut self.image_memory, &mut self.buffer_memory] {
             if let Ok(pool) = pool.get_mut() {
                 pool.release_all();
@@ -657,11 +620,8 @@ impl Drop for VulkanDevice {
             if Arc::strong_count(&self.query_pools) > 1 {
                 outstanding.push("query_pools");
             }
-            if Arc::strong_count(&self.cmd_list_pool) > 1 {
-                outstanding.push("cmd_list_pool");
-            }
-            if Arc::strong_count(&self.lifetime) > 1 {
-                outstanding.push("lifetime");
+            if Arc::strong_count(&self.queues) > 1 {
+                outstanding.push("queues");
             }
             if !outstanding.is_empty() {
                 panic!(
@@ -671,14 +631,6 @@ impl Drop for VulkanDevice {
             }
         }
 
-        let _queue = self
-            .inner
-            .queue_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        unsafe {
-            let _ = self.inner.device.device_wait_idle();
-        }
         let mut buffers = self.buffers.lock().unwrap();
         for buf in buffers.drain() {
             unsafe { buf.destroy(&self.inner.device) };
@@ -767,29 +719,6 @@ mod tests {
     fn run_ops(dev: &dyn GpuDevice, ops: &[Op<'_>]) {
         let done = dev.submit(Queue::Main, ops, &[]).unwrap();
         dev.wait(done, Duration::from_secs(30)).unwrap();
-    }
-
-    /// A list submitted from the main lane after `wait_idle` read its serials is not recycled by
-    /// it: another thread's submission may still run, its fence and command buffer stay in use.
-    #[test]
-    fn wait_idle_keeps_a_list_submitted_after_it_began() {
-        let Some((dev, _guard)) = try_async_device(false) else {
-            return;
-        };
-        dev.wait_idle().unwrap();
-        assert_eq!(dev.in_flight_count(), 0);
-        dev.wait_idle_then(|| {
-            let list = dev.create_command_list().unwrap();
-            dev.submit_list(list).unwrap();
-        })
-        .unwrap();
-        assert_eq!(
-            dev.in_flight_count(),
-            1,
-            "a later list was recycled by the wait"
-        );
-        dev.wait_idle().unwrap();
-        assert_eq!(dev.in_flight_count(), 0);
     }
 
     /// Shift counts mask to the width, and a literal shifted into a u64 store is a u64 shift.
@@ -1800,7 +1729,7 @@ mod tests {
         });
         cmd.draw(0..6, 0..1);
         cmd.end_render_pass();
-        device.submit_and_wait(cmd).unwrap();
+        device.run_list(cmd).unwrap();
     }
 
     fn clear_round_trip(device: &VulkanDevice, format: Format) {
@@ -1817,7 +1746,7 @@ mod tests {
             depth: None,
         });
         cmd.end_render_pass();
-        device.submit_and_wait(cmd).unwrap();
+        device.run_list(cmd).unwrap();
         let got = read_texels(device, tex, format, 2, 2);
         assert_texels(format, &got, &[CLEAR; 4]);
         device.destroy_texture(tex);
@@ -1994,7 +1923,7 @@ mod tests {
             depth: None,
         });
         cmd.end_render_pass();
-        assert!(device.submit_and_wait(cmd).is_err());
+        assert!(device.run_list(cmd).is_err());
         for (tex, _) in made {
             device.destroy_texture(tex);
         }
@@ -2035,7 +1964,7 @@ mod tests {
             if in_pass {
                 cmd.end_render_pass();
             }
-            let submitted = device.submit_and_wait(cmd);
+            let submitted = device.run_list(cmd);
             assert!(
                 matches!(
                     submitted,
@@ -2089,7 +2018,7 @@ mod tests {
             depth: None,
         });
         cmd.end_render_pass();
-        assert!(device.submit_and_wait(cmd).is_err());
+        assert!(device.run_list(cmd).is_err());
         device.destroy_texture(a);
         device.destroy_texture(b);
     }
@@ -2110,25 +2039,8 @@ mod tests {
         cmd.begin_render_pass(&desc);
         cmd.begin_render_pass(&desc);
         cmd.end_render_pass();
-        assert!(device.submit_and_wait(cmd).is_err());
+        assert!(device.run_list(cmd).is_err());
         device.destroy_texture(tex);
-    }
-
-    #[test]
-    fn fence_released_during_a_wait_is_parked_until_it_ends() {
-        let Some(dev) = try_graphics_device() else {
-            return;
-        };
-        let device = vulkan(&dev);
-        let pool = &device.fence_pool;
-        let fence = pool.acquire().unwrap();
-        pool.begin_wait();
-        pool.release(fence);
-        assert_eq!(pool.parked_count(), 1);
-        pool.end_wait();
-        assert_eq!(pool.parked_count(), 0);
-        assert_eq!(pool.acquire().unwrap(), fence);
-        pool.release(fence);
     }
 
     fn clear_pass(
@@ -2190,7 +2102,7 @@ mod tests {
         ));
         assert_eq!(tracked_layout(device, target), vk::ImageLayout::UNDEFINED);
         device
-            .submit_and_wait(clear_pass(device, target, LoadOp::Clear(CLEAR), true))
+            .run_list(clear_pass(device, target, LoadOp::Clear(CLEAR), true))
             .unwrap();
         assert_eq!(
             tracked_layout(device, target),
@@ -2212,12 +2124,12 @@ mod tests {
         let (tex, target) = render_target(device, format, 2, 2);
         let a = clear_pass(device, target, LoadOp::Clear(CLEAR), true);
         let b = clear_pass(device, target, LoadOp::Clear([0.0, 1.0, 0.0, 1.0]), false);
-        device.submit_and_wait(b).unwrap();
+        device.run_list(b).unwrap();
         assert_eq!(
             tracked_layout(device, target),
             vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
         );
-        device.submit_and_wait(a).unwrap();
+        device.run_list(a).unwrap();
         assert_eq!(
             tracked_layout(device, target),
             resting_layout(device, target)
@@ -2251,8 +2163,8 @@ mod tests {
         let target = device.register_color_target(tex).unwrap();
         let a = clear_pass(device, target, LoadOp::Clear(CLEAR), false);
         let b = clear_pass(device, target, LoadOp::Load, true);
-        device.submit_and_wait(a).unwrap();
-        device.submit_and_wait(b).unwrap();
+        device.run_list(a).unwrap();
+        device.run_list(b).unwrap();
         assert_texels(format, &read_texels(device, tex, format, 2, 2), &[CLEAR; 4]);
         device.destroy_texture(tex);
     }
@@ -2347,7 +2259,7 @@ mod tests {
         cmd.set_index_buffer(indices, 0, IndexFormat::U32);
         cmd.draw_indexed_indirect(draws, 0, 2, 0);
         cmd.end_render_pass();
-        device.submit_and_wait(cmd).unwrap();
+        device.run_list(cmd).unwrap();
         let got = read_texels(device, tex, format, 2, 2);
         assert_texels(format, &got, &[[1.0, 0.0, 0.0, 1.0]; 4]);
         device.destroy_pipeline(pipeline);
@@ -2465,7 +2377,7 @@ mod tests {
             cmd.set_index_buffer(indices, 0, IndexFormat::U32);
             cmd.draw_indexed_indirect_count(draws, 0, counts, 0, 2, 0);
             cmd.end_render_pass();
-            device.submit_and_wait(cmd).unwrap();
+            device.run_list(cmd).unwrap();
             let got = read_texels(device, tex, format, 2, 2);
             assert_texels(format, &got, &[want; 4]);
             device.destroy_texture(tex);
@@ -2580,7 +2492,7 @@ mod tests {
         cmd.set_index_buffer(indices, 4, IndexFormat::U16);
         cmd.draw_indexed(0..6, 3, 0..1);
         cmd.end_render_pass();
-        device.submit_and_wait(cmd).unwrap();
+        device.run_list(cmd).unwrap();
         let got = read_texels(device, tex, format, 2, 2);
         assert_texels(format, &got, &[[1.0, 0.0, 0.0, 1.0]; 4]);
         device.destroy_pipeline(pipeline);
@@ -2643,7 +2555,7 @@ mod tests {
             cmd.draw(0..6, 0..1);
         }
         cmd.end_render_pass();
-        dev.submit_and_wait(cmd).unwrap();
+        dev.run_list(cmd).unwrap();
         let raw = dev.read_buffer(counter, 0, 64).unwrap();
         dev.destroy_buffer(counter);
         dev.destroy_pipeline(pipeline);
@@ -2767,7 +2679,7 @@ mod tests {
             cmd.draw(0..6, 0..1);
         }
         cmd.end_render_pass();
-        dev.submit_and_wait(cmd).unwrap();
+        dev.run_list(cmd).unwrap();
         let raw = dev.read_buffer(vis, 0, 16 * 8).unwrap();
         dev.destroy_buffer(vis);
         dev.destroy_pipeline(pipeline);
@@ -2900,7 +2812,7 @@ mod tests {
         let mut list = device.create_command_list().unwrap();
         list.insert_debug_label("sky");
         list.insert_debug_label("water");
-        device.submit_and_wait(list).unwrap();
+        device.run_list(list).unwrap();
         assert_eq!(written.reached().map(|at| marks.label(at)), ["water"; 2]);
     }
 
@@ -2922,7 +2834,7 @@ mod tests {
         let mut list = device.create_command_list().unwrap();
         list.set_vertex_buffer(0, buffer, 0);
         list.draw(0..3, 0..1);
-        let submitted = device.submit_and_wait(list);
+        let submitted = device.run_list(list);
         assert!(
             matches!(
                 submitted,
@@ -2931,7 +2843,7 @@ mod tests {
             "{submitted:?}"
         );
         let list = device.create_command_list().unwrap();
-        device.submit_and_wait(list).unwrap();
+        device.run_list(list).unwrap();
     }
 
     /// A resource destroyed while a list holds it keeps its native object until the list is gone
@@ -2960,28 +2872,28 @@ mod tests {
         device.destroy_buffer(submitted);
         device.destroy_query_pool(pool);
         {
-            let lifetime = device.lifetime.lock().unwrap();
+            let lifetime = device.queues.lifetime.lock().unwrap();
             assert_eq!(lifetime.held.len(), 2);
             assert!(lifetime.deferred.is_empty());
         }
         // the native objects are valid, so the recorded work is safe to run
-        let serial = device.submit_list(list).unwrap();
+        let point = device.submit_list(list, &[]).unwrap();
         {
-            let lifetime = device.lifetime.lock().unwrap();
+            let lifetime = device.queues.lifetime.lock().unwrap();
             assert!(lifetime.held.is_empty() && lifetime.open.is_empty());
             assert_eq!(lifetime.deferred.len(), 2);
         }
-        device.wait_serial(serial).unwrap();
+        device.wait(point, Duration::from_secs(5)).unwrap();
         device.wait_idle().unwrap();
-        assert!(device.lifetime.lock().unwrap().deferred.is_empty());
+        assert!(device.queues.lifetime.lock().unwrap().deferred.is_empty());
 
         let mut list = device.create_command_list().unwrap();
         list.set_vertex_buffer(0, dropped, 0);
         device.destroy_buffer(dropped);
-        assert_eq!(device.lifetime.lock().unwrap().held.len(), 1);
+        assert_eq!(device.queues.lifetime.lock().unwrap().held.len(), 1);
         drop(list);
         device.wait_idle().unwrap();
-        let lifetime = device.lifetime.lock().unwrap();
+        let lifetime = device.queues.lifetime.lock().unwrap();
         assert!(lifetime.held.is_empty() && lifetime.deferred.is_empty());
     }
 
@@ -3012,16 +2924,14 @@ mod tests {
         let mut list = device.create_command_list().unwrap();
         list.set_vertex_buffer(0, vertex, 0);
         list.set_index_buffer(index, 0, zengpu_hal::IndexFormat::U16);
-        let serial = device.submit_list(list).unwrap();
-        // no reap has run, so the serial is still open here
-        let completed = device.inner.serials.completed();
-        let lifetime = device.lifetime.lock().unwrap();
-        assert!(lifetime.buffer_busy(vertex.index(), completed));
-        assert!(lifetime.buffer_busy(index.index(), completed));
-        assert!(!lifetime.buffer_busy(dropped.index(), completed));
-        drop(lifetime);
+        let point = device.submit_list(list, &[]).unwrap();
+        // nothing has looked at the queue since, so the point is still open here
+        let used = |buffer: BufferHandle| device.queues.open_use(buffer.index(), super::Lane::Main);
+        assert_eq!(used(vertex), Some(point));
+        assert_eq!(used(index), Some(point));
+        assert_eq!(used(dropped), None);
 
-        device.wait_serial(serial).unwrap();
+        device.wait(point, Duration::from_secs(5)).unwrap();
         assert!(!device.buffer_busy(vertex));
         assert!(!device.buffer_busy(index));
         for buffer in [vertex, index, dropped] {
@@ -3045,11 +2955,11 @@ mod tests {
             .unwrap();
         let mut list = device.create_command_list().unwrap();
         list.set_vertex_buffer(0, vertex, 0);
-        let serial = device.submit_list(list).unwrap();
+        let point = device.submit_list(list, &[]).unwrap();
         let data: Vec<u8> = (1..=16).collect();
         let write = device.submit_write_buffer(vertex, 0, &data).unwrap();
         device.wait(write, Duration::from_secs(5)).unwrap();
-        device.wait_serial(serial).unwrap();
+        device.wait(point, Duration::from_secs(5)).unwrap();
         assert_eq!(device.read_buffer(vertex, 0, 16).unwrap(), data);
         device.destroy_buffer(vertex);
     }
@@ -3099,7 +3009,7 @@ mod tests {
         for _ in 0..8 {
             drop(device.create_command_list().unwrap());
         }
-        assert_eq!(device.cmd_list_pool.pool_count(), 1);
+        assert_eq!(device.queues.pool(super::Lane::Main).pool_count(), 1);
     }
 
     fn storage_buffer(device: &VulkanDevice) -> BufferHandle {
@@ -3202,7 +3112,7 @@ mod tests {
         cmd.draw(0..6, 0..1);
         cmd.end_render_pass();
         after();
-        let submitted = device.submit_and_wait(cmd);
+        let submitted = device.run_list(cmd);
         device.destroy_pipeline(pipeline);
         device.destroy_texture(out);
         submitted
@@ -3263,7 +3173,7 @@ mod tests {
                 depth: None,
             });
             cmd.end_render_pass();
-            device.submit_and_wait(cmd).unwrap();
+            device.run_list(cmd).unwrap();
         };
 
         let offscreen = OffscreenTarget::new(device, format, 2, 2).unwrap();
@@ -3359,7 +3269,7 @@ mod tests {
                 }),
             });
             cmd.end_render_pass();
-            device.submit_and_wait(cmd).unwrap();
+            device.run_list(cmd).unwrap();
             draw_quad(
                 device,
                 out_target,
@@ -3502,7 +3412,7 @@ mod tests {
             });
             cmd.draw(0..6, 0..1);
             cmd.end_render_pass();
-            device.submit_and_wait(cmd).unwrap();
+            device.run_list(cmd).unwrap();
         }
 
         let sampler = device
@@ -3870,7 +3780,7 @@ mod tests {
             list.draw(0..6, 0..1);
             list.end_render_pass();
             list.dispatch(double, bindings, [1, 1, 1]);
-            device.submit_and_wait(list).unwrap();
+            device.run_list(list).unwrap();
             let got = read_texels(device, tex, format, 4, 4);
             assert_texels(format, &got, &[[1.0, 1.0, 0.0, 1.0]; 16]);
         }
@@ -4033,7 +3943,7 @@ mod tests {
         let pool = device.create_query_pool(1).unwrap();
         let mut commands = device.create_command_list().unwrap();
         commands.write_timestamp(pool, 0);
-        device.submit_and_wait(commands).unwrap();
+        device.run_list(commands).unwrap();
 
         let timestamps = device.resolve_query_pool(pool).unwrap();
         assert_eq!(timestamps.len(), 1);
@@ -4056,13 +3966,13 @@ mod tests {
         let pool = device.create_query_pool(2).unwrap();
         let mut commands = device.create_command_list().unwrap();
         commands.write_timestamp(pool, 0);
-        device.submit_list(commands).unwrap();
+        device.submit_list(commands, &[]).unwrap();
         device.destroy_query_pool(pool);
         device.destroy_query_pool(pool);
         assert!(device.read_timestamps(pool).is_err());
         device.wait_idle().unwrap();
         device.collect_garbage();
-        assert!(device.lifetime.lock().unwrap().deferred.is_empty());
+        assert!(device.queues.lifetime.lock().unwrap().deferred.is_empty());
         let again = device.create_query_pool(1).unwrap();
         assert_ne!(again, pool);
     }
@@ -4260,8 +4170,8 @@ mod tests {
             commands.reset_queries(pool, 0, 2);
             commands.write_timestamp(pool, 0);
             commands.write_timestamp(pool, 1);
-            let serial = device.submit_list(commands).unwrap();
-            device.wait_serial(serial).unwrap();
+            let point = device.submit_list(commands, &[]).unwrap();
+            device.wait(point, Duration::from_secs(5)).unwrap();
             let times = device.read_timestamps(pool).unwrap().unwrap();
             assert_eq!(times.len(), 2);
             assert!(
@@ -4273,7 +4183,7 @@ mod tests {
         // reset and not written again reads as not ready, never a wait
         let mut commands = device.create_command_list().unwrap();
         commands.reset_queries(pool, 0, 2);
-        device.submit_and_wait(commands).unwrap();
+        device.run_list(commands).unwrap();
         assert_eq!(device.read_timestamps(pool).unwrap(), None);
     }
 
@@ -4849,9 +4759,9 @@ mod tests {
         };
         assert_texels(format, &look(), &[[1.0; 4]; 4]);
         // one goes while work is out, the other after it
-        let serial = device.inner.serials.next();
+        let work = device.queues.pretend_work();
         device.destroy_texture(texture);
-        device.inner.serials.complete(serial);
+        device.queues.pretend_done(work);
         device.collect_garbage();
         device.wait_idle().unwrap();
         device.destroy_buffer(gone);
@@ -4877,15 +4787,14 @@ mod tests {
             .unwrap();
         let slot = dev.storage_level(texture, 1).unwrap();
         native.wait_idle().unwrap();
-        // A logical in-flight serial gives a deterministic retirement test even
-        // when a tiny kernel completes before the host can inspect its slots.
-        let serial = native.inner.serials.next();
+        // real work could be done before the slots are looked at
+        let work = native.queues.pretend_work();
         dev.destroy_texture(texture);
         assert_eq!(
             native.bindless.level_slots.lock().unwrap().owner(slot),
             Some(texture.index())
         );
-        native.inner.serials.complete(serial);
+        native.queues.pretend_done(work);
         native.collect_garbage();
         assert_eq!(
             native.bindless.level_slots.lock().unwrap().owner(slot),
@@ -5601,7 +5510,7 @@ mod tests {
                 cmd.draw(0..6, 0..1);
             }
             cmd.end_render_pass();
-            device.submit_and_wait(cmd).unwrap();
+            device.run_list(cmd).unwrap();
         });
         out.push(("sampled draw 16x 2048^2 rgba8".to_string(), ms));
         device.destroy_pipeline(pipeline);
@@ -6029,7 +5938,7 @@ mod tests {
         );
         list.dispatch(write, only(&[args.index()]), [1, 1, 1]);
         list.dispatch_indirect(count, only(&[counter.index()]), args, 0);
-        dev.submit_and_wait(list).unwrap();
+        dev.run_list(list).unwrap();
         let word = |buffer| dev.read_buffer(buffer, 0, 4).unwrap().try_into().unwrap();
         assert_eq!(f32::from_ne_bytes(word(out)), 0.375);
         assert_eq!(u32::from_ne_bytes(word(counter)), 2 * 64);

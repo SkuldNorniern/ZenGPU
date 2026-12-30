@@ -35,13 +35,13 @@ const SPARE_MAX_BUFFERS: usize = 32;
 #[derive(Clone, Copy, Debug)]
 struct Span {
     start: u64,
-    serial: u64,
+    last: u64,
 }
 
 struct Spare {
     buffer: BufferHandle,
     size: u64,
-    serial: u64,
+    last: u64,
 }
 
 /// One staging buffer cut into spans, oldest first. Offsets wrap to the start when the tail is full.
@@ -70,9 +70,9 @@ impl StagingRing {
         let spare = self
             .spares
             .iter_mut()
-            .filter(|s| s.serial != PENDING && s.serial <= completed && s.size >= len)
+            .filter(|s| s.last != PENDING && s.last <= completed && s.size >= len)
             .min_by_key(|s| s.size)?;
-        spare.serial = PENDING;
+        spare.last = PENDING;
         Some(spare.buffer)
     }
 
@@ -89,7 +89,7 @@ impl StagingRing {
         if size > SPARE_MAX_BYTES {
             return released;
         }
-        let busy = |s: &&Spare| s.serial == PENDING || s.serial > completed;
+        let busy = |s: &&Spare| s.last == PENDING || s.last > completed;
         if self.spares.iter().filter(busy).count() >= SPARE_MAX_BUFFERS
             || self.spares.iter().filter(busy).map(|s| s.size).sum::<u64>() > SPARE_MAX_BYTES - size
         {
@@ -100,7 +100,7 @@ impl StagingRing {
                 .spares
                 .iter()
                 .enumerate()
-                .filter(|(_, s)| s.serial != PENDING && s.serial <= completed)
+                .filter(|(_, s)| s.last != PENDING && s.last <= completed)
                 .min_by_key(|(_, s)| s.size)
             else {
                 break;
@@ -110,11 +110,11 @@ impl StagingRing {
         released
     }
 
-    fn settle_spare(&mut self, buffer: BufferHandle, serial: u64) -> bool {
+    fn settle_spare(&mut self, buffer: BufferHandle, last: u64) -> bool {
         let Some(spare) = self.spares.iter_mut().find(|s| s.buffer == buffer) else {
             return false;
         };
-        spare.serial = serial;
+        spare.last = last;
         true
     }
 
@@ -134,9 +134,9 @@ impl StagingRing {
     }
 
     /// Ties the span at `start` in `buffer` to the submission that reads it.
-    fn settle(&mut self, buffer: BufferHandle, start: u64, serial: u64) {
+    fn settle(&mut self, buffer: BufferHandle, start: u64, last: u64) {
         if let Some(block) = self.blocks.iter_mut().find(|b| b.buffer == buffer) {
-            block.cursor.settle(start, serial);
+            block.cursor.settle(start, last);
         }
     }
 
@@ -150,7 +150,7 @@ impl Cursor {
         while self
             .in_use
             .front()
-            .is_some_and(|span| span.serial <= completed)
+            .is_some_and(|span| span.last <= completed)
         {
             self.in_use.pop_front();
         }
@@ -173,20 +173,20 @@ impl Cursor {
         (start + len <= oldest.start).then_some(start)
     }
 
-    fn take(&mut self, start: u64, len: u64, serial: u64) {
+    fn take(&mut self, start: u64, len: u64, last: u64) {
         self.head = start + len;
-        self.in_use.push_back(Span { start, serial });
+        self.in_use.push_back(Span { start, last });
     }
 
-    /// Ties the span at `start` to the submission that reads it. Serial `0` returns it at once, for
+    /// Ties the span at `start` to the submission that reads it. Value `0` returns it at once, for
     /// a write never submitted.
-    fn settle(&mut self, start: u64, serial: u64) {
+    fn settle(&mut self, start: u64, last: u64) {
         if let Some(span) = self
             .in_use
             .iter_mut()
-            .find(|span| span.start == start && span.serial == PENDING)
+            .find(|span| span.start == start && span.last == PENDING)
         {
-            span.serial = serial;
+            span.last = last;
         }
     }
 }
@@ -208,7 +208,7 @@ struct QueuedGroup {
 /// Queued bytes that force a submit, so a long queue cannot pin unbounded staging.
 const QUEUE_FLUSH_BYTES: u64 = 32 << 20;
 
-/// Serial of a span reserved for a submission not yet made: never completes until settled.
+/// Value of a span reserved for a submission not yet made: never completes until settled.
 const PENDING: u64 = u64::MAX;
 
 struct Placed {
@@ -241,7 +241,7 @@ impl VulkanDevice {
     pub fn trim_staging_memory(&self) -> u64 {
         // what a lost device still holds stays
         let _ = self.reap();
-        let completed = self.inner.serials.completed();
+        let completed = self.queues.done().main;
         let mut ring = self.staging.lock().unwrap();
         ring.reclaim(completed);
         let mut released = Vec::new();
@@ -254,7 +254,7 @@ impl VulkanDevice {
             }
         });
         ring.spares.retain(|spare| {
-            if spare.serial != PENDING && spare.serial <= completed {
+            if spare.last != PENDING && spare.last <= completed {
                 released.push((spare.buffer, spare.size));
                 false
             } else {
@@ -295,16 +295,16 @@ impl VulkanDevice {
         self.flush_queued_writes()?;
         let (staging, base, own_buffer) = self.stage(total)?;
         let submitted = self.fill_and_submit(writes, &sizes, (staging, base));
-        let serial = submitted.as_ref().map_or(0, |(_, serial)| *serial);
+        let last = submitted.as_ref().map_or(0, |point| point.value());
         if own_buffer {
-            let kept = self.staging.lock().unwrap().settle_spare(staging, serial);
+            let kept = self.staging.lock().unwrap().settle_spare(staging, last);
             if !kept {
                 self.destroy_buffer(staging);
             }
         } else {
-            self.staging.lock().unwrap().settle(staging, base, serial);
+            self.staging.lock().unwrap().settle(staging, base, last);
         }
-        let (point, _) = submitted?;
+        let point = submitted?;
         for write in writes {
             self.mark_ready(write.texture, write.region);
         }
@@ -364,15 +364,15 @@ impl VulkanDevice {
         staging: BufferHandle,
         base: u64,
         own_buffer: bool,
-        serial: u64,
+        last: u64,
     ) {
         if own_buffer {
-            let kept = self.staging.lock().unwrap().settle_spare(staging, serial);
+            let kept = self.staging.lock().unwrap().settle_spare(staging, last);
             if !kept {
                 self.destroy_buffer(staging);
             }
         } else {
-            self.staging.lock().unwrap().settle(staging, base, serial);
+            self.staging.lock().unwrap().settle(staging, base, last);
         }
     }
 
@@ -431,11 +431,11 @@ impl VulkanDevice {
             }
             Ok(())
         });
-        let serial = submitted.as_ref().map_or(0, |(_, serial)| *serial);
+        let last = submitted.as_ref().map_or(0, |point| point.value());
         for group in &queued.groups {
-            self.settle_staging(group.staging, group.base, group.own_buffer, serial);
+            self.settle_staging(group.staging, group.base, group.own_buffer, last);
         }
-        let (point, _) = submitted?;
+        let point = submitted?;
         for (texture, region) in done {
             self.mark_ready(texture, region);
         }
@@ -447,7 +447,7 @@ impl VulkanDevice {
         writes: &[TextureWrite<'_>],
         sizes: &[u64],
         (staging, base): (BufferHandle, u64),
-    ) -> Result<(Point, u64)> {
+    ) -> Result<Point> {
         let mut placed = Vec::with_capacity(writes.len());
         let mut initialized = HashSet::with_capacity(writes.len());
         let mut at = base;
@@ -511,7 +511,7 @@ impl VulkanDevice {
         }];
         let vk_buffer = self.vk_buffer(buffer)?;
         let graphics = self.inner.graphics;
-        let (point, _) = self.submit_transfer(&[buffer.index()], |dev, cmd| {
+        let point = self.submit_transfer(&[buffer.index()], |dev, cmd| {
             let staged = barrier::buffer(
                 vk_buffer,
                 offset,
@@ -557,7 +557,7 @@ impl VulkanDevice {
         let was_ready = self.is_ready(texture, region);
         let vk_buffer = self.vk_buffer(buffer)?;
         let graphics = self.inner.graphics;
-        let (point, _) = self.submit_transfer(&[buffer.index()], |dev, cmd| {
+        let point = self.submit_transfer(&[buffer.index()], |dev, cmd| {
             let from = if was_ready {
                 resting
             } else {
@@ -685,7 +685,7 @@ impl VulkanDevice {
             layer_count: layers,
         };
         let graphics = self.inner.graphics;
-        let (point, _) = self.submit_transfer(&[], |dev, cmd| {
+        let point = self.submit_transfer(&[], |dev, cmd| {
             let wide = vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE;
             let before = [
                 barrier::image(
@@ -896,7 +896,7 @@ impl VulkanDevice {
     /// The boolean marks overflow buffers, which are settled separately from ring spans.
     pub(super) fn stage(&self, len: u64) -> Result<(BufferHandle, u64, bool)> {
         self.reap()?;
-        let completed = self.inner.serials.completed();
+        let completed = self.queues.done().main;
         let mut ring = self.staging.lock().unwrap();
         ring.reclaim(completed);
         if let Some((buffer, at)) = ring.place(len) {
@@ -941,7 +941,7 @@ impl VulkanDevice {
             ring.spares.push(Spare {
                 buffer,
                 size: len,
-                serial: PENDING,
+                last: PENDING,
             });
         }
         drop(ring);
@@ -1295,12 +1295,12 @@ mod tests {
             Spare {
                 buffer: a,
                 size: 1024,
-                serial: 3,
+                last: 3,
             },
             Spare {
                 buffer: b,
                 size: 512,
-                serial: 4,
+                last: 4,
             },
         ];
         assert_eq!(ring.take_spare(256, 2), None);
@@ -1330,7 +1330,7 @@ mod tests {
                 .map(|i| Spare {
                     buffer: BufferHandle::from_parts(i as u32, 0),
                     size: 16,
-                    serial: if i == 0 { PENDING } else { 4 },
+                    last: if i == 0 { PENDING } else { 4 },
                 })
                 .collect(),
             ..Default::default()
@@ -1359,7 +1359,7 @@ mod tests {
             count,
             "do not discard spares when replacement cannot fit"
         );
-        ring.spares[0].serial = 4;
+        ring.spares[0].last = 4;
         assert_eq!(ring.make_spare_room(SPARE_MAX_BYTES, 4).len(), count);
         assert!(ring.can_keep_spare(SPARE_MAX_BYTES));
     }
@@ -1372,14 +1372,14 @@ mod tests {
         ring.spares.push(Spare {
             buffer: BufferHandle::from_parts(1, 0),
             size: SPARE_MAX_BYTES,
-            serial: 0,
+            last: 0,
         });
         assert!(!ring.can_keep_spare(1));
         ring.spares = (0..SPARE_MAX_BUFFERS)
             .map(|i| Spare {
                 buffer: BufferHandle::from_parts(i as u32, 0),
                 size: 16,
-                serial: 0,
+                last: 0,
             })
             .collect();
         assert!(!ring.can_keep_spare(16));

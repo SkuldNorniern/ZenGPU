@@ -10,13 +10,14 @@
 
 use std::mem;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use ash::vk::Handle;
 use ash::{Device, khr, vk};
-use zengpu_hal::{GpuError, PresentMode, Result, SurfaceError};
+use zengpu_hal::{GpuError, Point, PresentMode, Result, SurfaceError};
 
 use crate::device::format::hal_format_to_vk;
-use crate::device::{VulkanDevice, VulkanDeviceInner, VulkanLifetimeState};
+use crate::device::{Handoff, Queues, VulkanDevice, VulkanDeviceInner};
 use crate::instance::VulkanShared;
 #[cfg(target_os = "macos")]
 use crate::metal_layer::metal_layer_for;
@@ -25,7 +26,7 @@ use ash::ext;
 
 /// Most time one frame waits for the GPU, and again for an image. The caller is often a UI thread,
 /// and a driver that never answers must not hold it for good.
-const FRAME_WAIT_NS: u64 = 500_000_000;
+const FRAME_WAIT: Duration = Duration::from_millis(500);
 
 /// Per-image state, rebuilt on resize or surface loss.
 struct SwapchainResources {
@@ -45,8 +46,8 @@ struct SwapchainResources {
 
 struct FrameState {
     current: usize,
-    /// Queue serial of the last frame submitted from each slot, for the fence wait.
-    serials: Vec<u64>,
+    /// End of the last frame submitted from each slot.
+    points: Vec<Point>,
 }
 
 #[derive(Copy, Clone)]
@@ -62,7 +63,7 @@ pub enum BeginFrame {
 
 pub struct Swapchain {
     inner: Arc<VulkanDeviceInner>,
-    lifetime: Arc<Mutex<VulkanLifetimeState>>,
+    queues: Arc<Queues>,
     surface_loader: khr::surface::Instance,
     swapchain_loader: khr::swapchain::Device,
     /// Makes the surface again when it is lost.
@@ -70,7 +71,6 @@ pub struct Swapchain {
     cmd_pool: vk::CommandPool,
     cmd_buffers: Vec<vk::CommandBuffer>,
     image_available: Vec<vk::Semaphore>,
-    in_flight: Vec<vk::Fence>,
     frames_in_flight: usize,
     resources: Mutex<SwapchainResources>,
     frame_state: Mutex<FrameState>,
@@ -176,20 +176,18 @@ impl Swapchain {
         let FrameSync {
             image_available,
             render_finished,
-            in_flight,
         } = mem::take(&mut made.sync);
         drop(made);
 
         Ok(Self {
             inner,
-            lifetime: device.lifetime(),
+            queues: Arc::clone(&device.queues),
             surface_loader,
             swapchain_loader,
             handles: *handles,
             cmd_pool,
             cmd_buffers,
             image_available,
-            in_flight,
             frames_in_flight,
             resources: Mutex::new(SwapchainResources {
                 surface,
@@ -203,7 +201,7 @@ impl Swapchain {
             }),
             frame_state: Mutex::new(FrameState {
                 current: 0,
-                serials: vec![0; frames_in_flight],
+                points: vec![Point::DONE; frames_in_flight],
             }),
         })
     }
@@ -211,9 +209,7 @@ impl Swapchain {
     /// Raw handles for building render-pass-shaped resources on this swapchain.
     /// See `DeviceContext`.
     pub fn context(&self) -> DeviceContext {
-        DeviceContext {
-            inner: Arc::clone(&self.inner),
-        }
+        DeviceContext::new(Arc::clone(&self.queues))
     }
 
     pub fn format(&self) -> zengpu_hal::Format {
@@ -264,21 +260,16 @@ impl Swapchain {
     /// both mean skip the frame, with no `end_frame` call. Fails with [`SurfaceError::Timeout`] when
     /// either takes longer than half a second; the next call waits again.
     pub fn begin_frame(&self) -> Result<BeginFrame> {
-        let (current, last_serial) = {
+        let (current, last) = {
             let state = self.frame_state.lock().unwrap();
-            (state.current, state.serials[state.current])
+            (state.current, state.points[state.current])
         };
-
-        unsafe {
-            self.inner
-                .device
-                .wait_for_fences(&[self.in_flight[current]], true, FRAME_WAIT_NS)
-                .map_err(|e| match e {
-                    vk::Result::TIMEOUT => SurfaceError::Timeout.into(),
-                    e => map_vk_err("wait_for_fences", e),
-                })?;
-        }
-        self.inner.serials.complete(last_serial);
+        self.queues
+            .wait(last, FRAME_WAIT)
+            .map_err(|error| match error {
+                GpuError::Timeout => SurfaceError::Timeout.into(),
+                error => error,
+            })?;
 
         let mut res = self.resources.lock().unwrap();
         if res.extent.width == 0 || res.extent.height == 0 {
@@ -294,7 +285,7 @@ impl Swapchain {
         let index = match unsafe {
             self.swapchain_loader.acquire_next_image(
                 res.swapchain,
-                FRAME_WAIT_NS,
+                FRAME_WAIT.as_nanos() as u64,
                 self.image_available[current],
                 vk::Fence::null(),
             )
@@ -308,67 +299,39 @@ impl Swapchain {
             Err(e) => return Err(map_surface_err(e)),
         };
 
-        // the fence is reset at submit, so a frame dropped before it leaves the slot signaled
         Ok(BeginFrame::Image { current, index })
     }
 
     /// Submit `cmd` and present. `true` if the swapchain was recreated: rebuild framebuffers and
     /// depth before the next frame. No-op (`Ok(false)`) for `Skip` and `Recreated`.
     pub fn end_frame(&self, frame: &BeginFrame, cmd: u64) -> Result<bool> {
+        let BeginFrame::Image { current, index } = *frame else {
+            return Ok(false);
+        };
+        let handoff = Some(self.handoff(current, index));
         let cmd = vk::CommandBuffer::from_raw(cmd);
-        self.end_frame_using(frame, None, cmd, &[], &mut false)
+        let point = self.queues.submit_borrowed(cmd, handoff)?;
+        self.show(current, index, point)
     }
 
-    /// `end_frame` that also marks the buffer slots `uses` busy until this frame's serial
-    /// finishes, which `begin_frame` completes when the slot comes round again. `pre` runs
-    /// ahead of `cmd` in the same submit. `submitted` says whether the queue took the work, which
-    /// an error after the submit (a failed present) leaves true.
-    pub(crate) fn end_frame_using(
-        &self,
-        frame: &BeginFrame,
-        pre: Option<vk::CommandBuffer>,
-        cmd: vk::CommandBuffer,
-        uses: &[u32],
-        submitted: &mut bool,
-    ) -> Result<bool> {
-        let (current, index) = match *frame {
-            BeginFrame::Image { current, index } => (current, index),
-            _ => return Ok(false),
-        };
+    /// What the submit of an acquired frame waits for and signals besides its point.
+    pub(crate) fn handoff(&self, current: usize, index: u32) -> Handoff {
+        Handoff {
+            wait: (self.image_available[current], 0),
+            stage: vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+            signal: (
+                self.resources.lock().unwrap().render_finished[index as usize],
+                0,
+            ),
+        }
+    }
 
-        let wait_semaphores = [self.image_available[current]];
-        let signal_semaphores = [self.resources.lock().unwrap().render_finished[index as usize]];
-        let wait_stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
-        let cmd_bufs = [pre.unwrap_or(cmd), cmd];
-        let submit_info = vk::SubmitInfo {
-            wait_semaphore_count: 1,
-            p_wait_semaphores: wait_semaphores.as_ptr(),
-            p_wait_dst_stage_mask: wait_stages.as_ptr(),
-            command_buffer_count: if pre.is_some() { 2 } else { 1 },
-            p_command_buffers: cmd_bufs[usize::from(pre.is_none())..].as_ptr(),
-            signal_semaphore_count: 1,
-            p_signal_semaphores: signal_semaphores.as_ptr(),
-            ..Default::default()
-        };
-        let serial = {
-            let _queue = self.inner.queue_lock.lock().unwrap();
-            unsafe {
-                self.inner
-                    .device
-                    .reset_fences(&[self.in_flight[current]])
-                    .map_err(|e| GpuError::Backend(format!("reset_fences: {e}")))?;
-                self.inner
-                    .device
-                    .queue_submit(self.inner.queue, &[submit_info], self.in_flight[current])
-                    .map_err(|e| map_vk_err("queue_submit", e))?;
-            }
-            *submitted = true;
-            self.inner.serials.next()
-        };
-        self.lifetime.lock().unwrap().mark_used(uses, serial);
-        self.frame_state.lock().unwrap().serials[current] = serial;
-
+    /// Presents the acquired frame whose submitted work ends at `point`. `true` as
+    /// [`Self::end_frame`].
+    pub(crate) fn show(&self, current: usize, index: u32, point: Point) -> Result<bool> {
+        self.frame_state.lock().unwrap().points[current] = point;
         let mut res = self.resources.lock().unwrap();
+        let signal_semaphores = [res.render_finished[index as usize]];
         let swapchains = [res.swapchain];
         let image_indices = [index];
         let present_info = vk::PresentInfoKHR {
@@ -437,20 +400,6 @@ impl Swapchain {
         made
     }
 
-    pub(crate) fn wait_idle(&self) -> Result<()> {
-        let _queue = self.inner.queue_lock.lock().unwrap();
-        unsafe {
-            self.inner
-                .device
-                .device_wait_idle()
-                .map_err(|e| map_vk_err("device_wait_idle", e))?;
-        }
-        self.inner
-            .serials
-            .complete_all(self.inner.serials.submitted());
-        Ok(())
-    }
-
     /// Recreate the swapchain and views in place, keeping format and present mode. The surface is
     /// kept too unless it is lost.
     fn recreate(&self, res: &mut SwapchainResources, width: u32, height: u32) -> Result<()> {
@@ -474,9 +423,8 @@ impl Swapchain {
 
     /// A window has one surface at a time, so the old one goes first.
     fn drop_surface(&self, res: &mut SwapchainResources) {
-        let _queue = self.inner.queue_lock.lock().unwrap();
+        let _ = self.queues.wait_idle();
         unsafe {
-            let _ = self.inner.device.device_wait_idle();
             for view in res.image_views.drain(..) {
                 self.inner.device.destroy_image_view(view, None);
             }
@@ -494,10 +442,7 @@ impl Swapchain {
     }
 
     fn rebuild(&self, res: &mut SwapchainResources, width: u32, height: u32) -> Result<()> {
-        let _queue = self.inner.queue_lock.lock().unwrap();
-        unsafe {
-            let _ = self.inner.device.device_wait_idle();
-        }
+        let _ = self.queues.wait_idle();
         let old_swapchain = res.swapchain;
         let (swapchain, images, extent) = create_swapchain(
             &self.surface_loader,
@@ -551,7 +496,7 @@ impl Swapchain {
 
 impl Drop for Swapchain {
     fn drop(&mut self) {
-        let _ = self.wait_idle();
+        let _ = self.queues.wait_idle();
         let dev = &self.inner.device;
         unsafe {
             let res = self.resources.lock().unwrap();
@@ -567,9 +512,8 @@ impl Drop for Swapchain {
 
             dev.free_command_buffers(self.cmd_pool, &self.cmd_buffers);
             dev.destroy_command_pool(self.cmd_pool, None);
-            for i in 0..self.frames_in_flight {
-                dev.destroy_semaphore(self.image_available[i], None);
-                dev.destroy_fence(self.in_flight[i], None);
+            for &sem in &self.image_available {
+                dev.destroy_semaphore(sem, None);
             }
         }
     }
@@ -584,14 +528,18 @@ impl Drop for Swapchain {
 #[derive(Clone)]
 pub struct DeviceContext {
     pub(crate) inner: Arc<VulkanDeviceInner>,
+    queues: Arc<Queues>,
 }
 
 unsafe impl Send for DeviceContext {}
 unsafe impl Sync for DeviceContext {}
 
 impl DeviceContext {
-    pub(crate) fn from_inner(inner: Arc<VulkanDeviceInner>) -> Self {
-        Self { inner }
+    pub(crate) fn new(queues: Arc<Queues>) -> Self {
+        Self {
+            inner: queues.device(),
+            queues,
+        }
     }
 
     pub(crate) fn device(&self) -> &ash::Device {
@@ -659,81 +607,7 @@ impl DeviceContext {
     where
         F: FnOnce(u64) -> Result<()>,
     {
-        let dev = &self.inner.device;
-        let pool = unsafe {
-            dev.create_command_pool(
-                &vk::CommandPoolCreateInfo {
-                    queue_family_index: self.inner.queue_family,
-                    flags: vk::CommandPoolCreateFlags::TRANSIENT,
-                    ..Default::default()
-                },
-                None,
-            )
-            .map_err(|e| GpuError::Backend(format!("one_shot create_command_pool: {e}")))?
-        };
-        let cmd = unsafe {
-            match dev.allocate_command_buffers(&vk::CommandBufferAllocateInfo {
-                command_pool: pool,
-                level: vk::CommandBufferLevel::PRIMARY,
-                command_buffer_count: 1,
-                ..Default::default()
-            }) {
-                Ok(v) => v[0],
-                Err(e) => {
-                    dev.destroy_command_pool(pool, None);
-                    return Err(GpuError::Backend(format!(
-                        "one_shot allocate_command_buffers: {e}"
-                    )));
-                }
-            }
-        };
-        if let Err(e) = unsafe {
-            dev.begin_command_buffer(
-                cmd,
-                &vk::CommandBufferBeginInfo {
-                    flags: vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT,
-                    ..Default::default()
-                },
-            )
-        } {
-            unsafe { dev.destroy_command_pool(pool, None) };
-            return Err(GpuError::Backend(format!(
-                "one_shot begin_command_buffer: {e}"
-            )));
-        }
-        let result = record(cmd.as_raw());
-        unsafe {
-            let _ = dev.end_command_buffer(cmd);
-        }
-        if let Err(e) = result {
-            unsafe { dev.destroy_command_pool(pool, None) };
-            return Err(e);
-        }
-        let _queue = self.inner.queue_lock.lock().unwrap();
-        let submit_result = unsafe {
-            dev.queue_submit(
-                self.inner.queue,
-                &[vk::SubmitInfo {
-                    command_buffer_count: 1,
-                    p_command_buffers: &cmd,
-                    ..Default::default()
-                }],
-                vk::Fence::null(),
-            )
-            .map_err(|e| map_vk_err("one_shot queue_submit", e))
-        };
-        if submit_result.is_ok() {
-            self.inner.serials.next();
-        }
-        unsafe {
-            if dev.device_wait_idle().is_ok() {
-                self.inner
-                    .serials
-                    .complete_all(self.inner.serials.submitted());
-            }
-            dev.destroy_command_pool(pool, None);
-        }
-        submit_result
+        self.queues.run(|_, cmd| record(cmd.as_raw()))
     }
 }
 
@@ -996,7 +870,6 @@ fn allocate_cmd_buffers(
 struct FrameSync {
     image_available: Vec<vk::Semaphore>,
     render_finished: Vec<vk::Semaphore>,
-    in_flight: Vec<vk::Fence>,
 }
 
 impl FrameSync {
@@ -1007,41 +880,15 @@ impl FrameSync {
             for semaphore in self.image_available.into_iter().chain(self.render_finished) {
                 device.destroy_semaphore(semaphore, None);
             }
-            for fence in self.in_flight {
-                device.destroy_fence(fence, None);
-            }
         }
     }
 }
 
 fn create_sync(device: &Device, slots: usize, images: usize) -> Result<FrameSync> {
-    let sem_info = vk::SemaphoreCreateInfo::default();
-    let fence_info = vk::FenceCreateInfo {
-        flags: vk::FenceCreateFlags::SIGNALED,
-        ..Default::default()
-    };
     let mut sync = FrameSync {
-        image_available: Vec::with_capacity(slots),
+        image_available: create_semaphores(device, slots)?,
         render_finished: Vec::new(),
-        in_flight: Vec::with_capacity(slots),
     };
-    for _ in 0..slots {
-        let made = unsafe {
-            device
-                .create_semaphore(&sem_info, None)
-                .and_then(|available| {
-                    sync.image_available.push(available);
-                    device.create_fence(&fence_info, None)
-                })
-        };
-        match made {
-            Ok(fence) => sync.in_flight.push(fence),
-            Err(e) => {
-                unsafe { sync.destroy(device) };
-                return Err(GpuError::Backend(format!("create sync objects: {e}")));
-            }
-        }
-    }
     match create_semaphores(device, images) {
         Ok(finished) => sync.render_finished = finished,
         Err(e) => {

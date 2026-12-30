@@ -1705,7 +1705,7 @@ mod graphics_tests {
         cmd.draw(0..3, 0..1);
         cmd.write_timestamp(pool, 1);
         cmd.end_render_pass();
-        dev.submit_and_wait(cmd).expect("submit");
+        dev.run_list(cmd).expect("submit");
         let times = dev
             .read_timestamps(pool)
             .expect("read")
@@ -1714,7 +1714,7 @@ mod graphics_tests {
         let mut cmd = dev.create_command_list().expect("list");
         cmd.reset_queries(pool, 0, 2);
         assert_eq!(dev.read_timestamps(pool).expect("read"), None);
-        dev.submit_and_wait(cmd).expect("submit");
+        dev.run_list(cmd).expect("submit");
     }
 
     #[test]
@@ -1789,7 +1789,7 @@ mod graphics_tests {
                     cmd.draw_indirect_count(draws, 0, counts, 0, 2, 0);
                 }
                 cmd.end_render_pass();
-                dev.submit_and_wait(cmd).expect("submit");
+                dev.run_list(cmd).expect("submit");
                 for (i, px) in pixels(&dev, tex, 4, 4).iter().enumerate() {
                     let lit = if i % 4 < 2 { left } else { right };
                     let want = if lit { RED } else { BLACK };
@@ -1848,7 +1848,7 @@ mod graphics_tests {
         });
         cmd.draw(0..3, 0..1);
         cmd.end_render_pass();
-        dev.submit_and_wait(cmd).expect("submit");
+        dev.run_list(cmd).expect("submit");
         let raw = dev.read_buffer(hits, 0, 4).expect("read hits");
         assert_eq!(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]), 16);
     }
@@ -1903,7 +1903,7 @@ mod graphics_tests {
         });
         cmd.draw(0..6, 0..1);
         cmd.end_render_pass();
-        dev.submit_and_wait(cmd).expect("submit");
+        dev.run_list(cmd).expect("submit");
         for (i, px) in pixels(&dev, tex, 4, 4).iter().enumerate() {
             assert_eq!(*px, [0, 255, 0, 255], "pixel {i}");
         }
@@ -1951,7 +1951,7 @@ mod graphics_tests {
             cmd.set_viewport_scissor(viewport(4, 4));
             cmd.draw(0..3, 0..1);
             cmd.end_render_pass();
-            dev.submit_and_wait(cmd).expect("submit");
+            dev.run_list(cmd).expect("submit");
             let px = pixels(&dev, tex, 4, 4);
             assert!(px.iter().all(|p| *p == want), "{front_face:?}: {px:?}");
         }
@@ -1985,7 +1985,7 @@ mod graphics_tests {
         cmd.set_viewport_scissor(viewport(4, 4));
         cmd.draw(0..6, 0..1);
         cmd.end_render_pass();
-        dev.submit_and_wait(cmd).expect("submit");
+        dev.run_list(cmd).expect("submit");
         let px = pixels(&dev, tex, 4, 4);
         for (i, p) in px.iter().enumerate() {
             let want = if i / 4 < 2 { RED } else { BLACK };
@@ -2019,7 +2019,7 @@ mod graphics_tests {
         cmd.set_viewport_scissor(viewport(4, 4));
         cmd.draw(0..3, 0..1);
         cmd.end_render_pass();
-        assert!(dev.submit_and_wait(cmd).is_err());
+        assert!(dev.run_list(cmd).is_err());
         assert!(pixels(&dev, tex, 4, 4).iter().all(|p| *p == BLACK));
     }
 
@@ -2059,7 +2059,7 @@ mod graphics_tests {
             cmd.draw(0..3, 0..1);
             cmd.end_render_pass();
             after();
-            dev.submit_and_wait(cmd)
+            dev.run_list(cmd)
         };
         let stale = |r: Result<(), GpuError>| {
             matches!(
@@ -2147,7 +2147,7 @@ mod graphics_tests {
         });
         cmd.draw(0..6, 0..1);
         cmd.end_render_pass();
-        dev.submit_and_wait(cmd).expect("submit");
+        dev.run_list(cmd).expect("submit");
         assert_eq!(pixels(&dev, tex, 2, 2), texels.to_vec());
     }
 
@@ -2205,7 +2205,7 @@ mod graphics_tests {
         });
         cmd.draw(0..6, 0..1);
         cmd.end_render_pass();
-        dev.submit_and_wait(cmd).expect("submit");
+        dev.run_list(cmd).expect("submit");
         assert!(
             pixels(&dev, tex, 2, 2)
                 .iter()
@@ -2272,7 +2272,7 @@ mod graphics_tests {
         });
         cmd.draw(0..6, 0..1);
         cmd.end_render_pass();
-        dev.submit_and_wait(cmd).expect("submit");
+        dev.run_list(cmd).expect("submit");
         assert!(
             pixels(&dev, tex, 2, 2)
                 .iter()
@@ -2323,7 +2323,7 @@ mod graphics_tests {
         cmd.set_index_buffer(indices, 0, IndexFormat::U32);
         cmd.draw_indexed(0..6, 0, 0..2);
         cmd.end_render_pass();
-        dev.submit_and_wait(cmd).expect("submit");
+        dev.run_list(cmd).expect("submit");
         assert!(pixels(&dev, tex, 4, 2).iter().all(|p| *p == RED));
     }
 
@@ -2365,7 +2365,7 @@ mod graphics_tests {
         cmd.set_viewport_scissor(viewport(2, 2));
         cmd.draw(0..6, 0..1);
         cmd.end_render_pass();
-        dev.submit_and_wait(cmd).expect("submit");
+        dev.run_list(cmd).expect("submit");
         for p in pixels(&dev, tex, 2, 2) {
             assert!(
                 p[0].abs_diff(128) <= 1 && p[1] == 0 && p[2].abs_diff(127) <= 1,
@@ -2436,7 +2436,7 @@ mod graphics_tests {
             cmd.draw(0..6, 0..1);
         }
         cmd.end_render_pass();
-        dev.submit_and_wait(cmd).expect("submit");
+        dev.run_list(cmd).expect("submit");
         assert!(
             pixels(&dev, tex, 2, 2)
                 .iter()
@@ -2479,7 +2479,7 @@ mod graphics_tests {
             }),
         });
         cmd.end_render_pass();
-        dev.submit_and_wait(cmd).expect("depth pass");
+        dev.run_list(cmd).expect("depth pass");
 
         let sampler = dev
             .create_sampler(SamplerDesc {
@@ -2512,7 +2512,7 @@ mod graphics_tests {
             });
             cmd.draw(0..6, 0..1);
             cmd.end_render_pass();
-            dev.submit_and_wait(cmd).expect("compare pass");
+            dev.run_list(cmd).expect("compare pass");
             for (i, px) in pixels(&dev, tex, 4, 4).iter().enumerate() {
                 assert_eq!(*px, want, "pixel {i} for ref {dref}");
             }
@@ -2535,7 +2535,7 @@ mod graphics_tests {
             }),
         });
         cmd.end_render_pass();
-        dev.submit_and_wait(cmd).expect("submit");
+        dev.run_list(cmd).expect("submit");
         let color = texture(&dev, Format::Rgba8Unorm, 2, 2, both);
         assert!(dev.register_depth_texture(color).is_none());
         let drawn = TextureUsage::RENDER_TARGET;
@@ -2770,7 +2770,7 @@ mod graphics_tests {
         list.dispatch(read, bindings, [1, 1, 1]);
         list.dispatch(write, only(&[args.index()]), [1, 1, 1]);
         list.dispatch_indirect(count, only(&[counter.index()]), args, 0);
-        dev.submit_and_wait(list).expect("submit");
+        dev.run_list(list).expect("submit");
         assert_eq!(dev.read_buffer(out, 0, 4).unwrap(), 0.375f32.to_le_bytes());
         assert_eq!(dev.read_buffer(counter, 0, 4).unwrap(), 6u32.to_le_bytes());
     }
@@ -2824,7 +2824,7 @@ mod graphics_tests {
             list.draw_indirect_count(args, 0, counts, 0, 1, 0);
             list.end_render_pass();
         }
-        dev.submit_and_wait(list).expect("submit");
+        dev.run_list(list).expect("submit");
         assert_eq!(pixels(&dev, targets[0].0, 2, 2), [RED; 4]);
         assert_eq!(pixels(&dev, targets[1].0, 2, 2), [BLACK; 4]);
     }
@@ -2898,7 +2898,7 @@ mod graphics_tests {
             });
             list.draw(0..6, 0..1);
             list.end_render_pass();
-            dev.submit_and_wait(list).expect("submit");
+            dev.run_list(list).expect("submit");
             assert_eq!(pixels(&dev, out, 4, 4), [want; 16], "bias {bias}");
         }
     }

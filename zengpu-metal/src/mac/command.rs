@@ -7,16 +7,16 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use metal::{
-    Buffer, CommandBuffer, ComputeCommandEncoder, MTLClearColor, MTLIndexType, MTLLoadAction,
-    MTLPrimitiveType, MTLResourceUsage, MTLScissorRect, MTLStoreAction, MTLViewport,
+    Buffer, CommandBuffer, CommandBufferRef, ComputeCommandEncoder, MTLClearColor, MTLIndexType,
+    MTLLoadAction, MTLPrimitiveType, MTLResourceUsage, MTLScissorRect, MTLStoreAction, MTLViewport,
     RenderCommandEncoder, RenderCommandEncoderRef, RenderPassDescriptor, ResourceRef, Texture,
 };
 use objc::rc::autoreleasepool;
 use objc::{msg_send, sel, sel_impl};
 use zengpu_hal::{
     Bindings, BufferHandle, BufferUsage, CheckedBindings, DispatchOp, GpuError, IndexFormat,
-    IndirectDispatchOp, LoadOp, PipelineHandle, QueryPoolHandle, RenderCommands, RenderPassDesc,
-    Scalar, TargetHandle, TextureHandle, TextureUsage, UsageError, ViewportScissor,
+    IndirectDispatchOp, LoadOp, PipelineHandle, Point, QueryPoolHandle, RenderCommands,
+    RenderPassDesc, Scalar, TargetHandle, TextureHandle, TextureUsage, UsageError, ViewportScissor,
 };
 
 use super::compute::ResolvedDispatch;
@@ -78,17 +78,6 @@ fn require(held: bool, resource: &'static str, needed: &'static str) -> Result<(
             needed,
         }))
     }
-}
-
-/// A list ready to commit.
-pub(crate) struct FinishedList {
-    /// To commit before `cmd`, in order.
-    pub(crate) parts: Vec<CommandBuffer>,
-    pub(crate) cmd: CommandBuffer,
-    /// What the submit returns after the list runs.
-    pub(crate) error: Option<GpuError>,
-    /// Buffer slots the list references.
-    pub(crate) used: Vec<u32>,
 }
 
 // SAFETY: used only through `&mut self`, so one thread encodes at a time.
@@ -174,8 +163,21 @@ impl MetalCommandList {
         Ok(())
     }
 
-    /// Closes the list. Handles from `bind_checked` must still be live.
-    pub(crate) fn finish(mut self) -> FinishedList {
+    /// Closes the list and submits it after `waits`. Handles from `bind_checked` must still be live.
+    ///
+    /// The error of a command the list could not record comes back after what was recorded before
+    /// it is submitted.
+    pub(crate) fn submit(self, waits: &[Point]) -> Result<Point, GpuError> {
+        self.submit_frame(waits, |_| {})
+    }
+
+    /// [`Self::submit`] of a list that draws a frame. `show` adds the present, unless the list
+    /// failed: it skipped draws, so its drawable holds undefined pixels.
+    pub(crate) fn submit_frame(
+        mut self,
+        waits: &[Point],
+        show: impl FnOnce(&CommandBufferRef),
+    ) -> Result<Point, GpuError> {
         if self.error.is_none()
             && let Err(error) = self.recheck()
         {
@@ -186,21 +188,21 @@ impl MetalCommandList {
         }
         self.end_encoder();
         self.end_compute();
-        let mut parts = take(&mut self.parts);
-        parts.extend(self.pre.take());
-        let cmd = match self.cmd.take() {
+        let last = match self.cmd.take() {
             Some(cmd) => cmd,
             None => self.inner.command_buffer(),
         };
+        if self.error.is_none() {
+            show(&last);
+        }
+        let mut cmds = take(&mut self.parts);
+        cmds.extend(self.pre.take());
+        cmds.push(last);
         let mut used = take(&mut self.used);
         used.sort_unstable();
         used.dedup();
-        FinishedList {
-            parts,
-            cmd,
-            error: self.error.take(),
-            used,
-        }
+        let (point, _) = self.inner.submissions.start(cmds, used, waits)?;
+        self.error.take().map_or(Ok(point), Err)
     }
 
     fn end_compute(&mut self) {

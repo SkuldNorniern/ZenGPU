@@ -229,7 +229,7 @@ impl VulkanDevice {
             vk::AccessFlags::TRANSFER_READ,
             vk::AccessFlags::TRANSFER_WRITE,
         );
-        let (point, _) = self.submit_recorded(&[], Some(link), |dev, cmd| {
+        let cmd = self.queues.record(Lane::Main, |dev, cmd| {
             let undefined = vk::ImageLayout::UNDEFINED;
             let mut before = vec![barrier::image(
                 source.image,
@@ -287,6 +287,8 @@ impl VulkanDevice {
             }
             Ok(())
         })?;
+        let handoff = Some(link.into());
+        let point = self.queues.submit(Lane::Main, &[cmd], &[], handoff)?;
         for target in targets {
             let vk::Extent2D { width, height } = target.extent;
             self.mark_ready(

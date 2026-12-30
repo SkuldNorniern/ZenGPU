@@ -58,6 +58,16 @@ pub(super) struct Link {
     pub(super) signal: u64,
 }
 
+impl From<Link> for Handoff {
+    fn from(link: Link) -> Self {
+        Self {
+            wait: (link.timeline, link.wait),
+            stage: vk::PipelineStageFlags::ALL_COMMANDS,
+            signal: (link.timeline, link.signal),
+        }
+    }
+}
+
 /// One stream's decoder. Codecs left out of the build are empty, so sizes can differ a lot.
 #[allow(clippy::large_enum_variant)]
 pub(super) enum Decoder {

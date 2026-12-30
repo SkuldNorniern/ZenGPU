@@ -118,9 +118,9 @@ impl VulkanDevice {
         let len = data.len() as u64;
         let (staging, at, own_buffer) = self.stage(len)?;
         let submitted = self.copy_staged(target, offset, data, (staging, at));
-        let serial = submitted.as_ref().map_or(0, |(_, serial)| *serial);
-        self.settle_staging(staging, at, own_buffer, serial);
-        submitted.map(|(point, _)| point)
+        let last = submitted.as_ref().map_or(0, |point| point.value());
+        self.settle_staging(staging, at, own_buffer, last);
+        submitted
     }
 
     /// Fills the staging span at `staging` with `data` and queues its copy into `target`.
@@ -130,7 +130,7 @@ impl VulkanDevice {
         offset: u64,
         data: &[u8],
         (staging, at): (BufferHandle, u64),
-    ) -> Result<(Point, u64)> {
+    ) -> Result<Point> {
         let len = data.len() as u64;
         let (input, mapped) = {
             let buffers = self.buffers.lock().unwrap();
@@ -151,7 +151,7 @@ impl VulkanDevice {
             .ok_or_else(|| stale(target, &buffers))?
             .buffer;
         let graphics = self.inner.graphics;
-        self.submit_recorded(&[target.index(), staging.index()], None, |device, cmd| {
+        self.submit_recorded(&[target.index(), staging.index()], |device, cmd| {
             let (users, access) = barrier::buffer_users(graphics);
             barrier::before_write(device, cmd, output, offset, len);
             let after =
@@ -209,7 +209,7 @@ impl VulkanDevice {
             let buffers = self.buffers.lock().unwrap();
             validate(&buffers)?;
             let input = buffers.get(source).expect("source was validated").buffer;
-            self.submit_recorded(&[source.index()], None, |device, cmd| {
+            self.submit_recorded(&[source.index()], |device, cmd| {
                 // Earlier writers of the source range are unknown here, so the source stage stays broad.
                 let before = barrier::buffer(
                     input,
@@ -399,6 +399,6 @@ mod tests {
         device.destroy_buffer(source);
         let native = device.as_any().downcast_ref::<VulkanDevice>().unwrap();
         native.wait_idle().unwrap();
-        assert_eq!(native.points.last(Queue::Main), Point::DONE);
+        assert!(native.queues.idle());
     }
 }

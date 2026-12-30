@@ -9,6 +9,7 @@ mod instance;
 mod offscreen;
 mod pipeline;
 mod readback;
+mod submission;
 mod surface;
 mod table;
 mod timestamps;

@@ -1,5 +1,3 @@
-use std::mem;
-
 use super::*;
 use crate::barrier;
 
@@ -7,402 +5,14 @@ use crate::barrier;
 /// (which spans VRAM).
 const SMALL_BAR_HEAP: u64 = 512 << 20;
 
-#[cfg(test)]
-static FORCED_RAW_WAIT_ERROR: Mutex<Option<vk::Result>> = Mutex::new(None);
-
 impl VulkanDevice {
     pub fn context(&self) -> DeviceContext {
-        DeviceContext::from_inner(Arc::clone(&self.inner))
+        DeviceContext::new(Arc::clone(&self.queues))
     }
 
     pub fn wait_idle(&self) -> Result<()> {
-        self.wait_idle_then(|| {})
-    }
-
-    /// `wait_idle` with `between` run after the serials it may complete are read, before the
-    /// wait. Async submissions on a dedicated queue don't take `queue_lock`, so one can be
-    /// numbered during the wait. Only serials read first were submitted before the wait.
-    pub(crate) fn wait_idle_then(&self, between: impl FnOnce()) -> Result<()> {
-        let idle_through = self.inner.serials.submitted();
-        between();
-        {
-            let _queue = self.inner.queue_lock.lock().unwrap();
-            unsafe {
-                self.inner
-                    .device
-                    .device_wait_idle()
-                    .map_err(|e| GpuError::Backend(format!("device_wait_idle: {e}")))?;
-            }
-            self.inner.serials.complete_all(idle_through);
-        }
-        self.drain_in_flight(idle_through);
-        self.settle_reached()?;
-        self.recover_raw_waits()?;
+        self.queues.wait_idle()?;
         self.collect_garbage();
-        Ok(())
-    }
-
-    /// Submits without waiting and returns its serial for [`Self::wait_serial`]. The queue runs
-    /// work in order, so later submits and presents see it finished. Its command buffer and
-    /// fence come back on a later `submit_list` or [`Self::wait_idle`].
-    ///
-    /// A command the list could not record, or a handle destroyed since, is returned as the
-    /// error, after what was recorded is submitted. Resources the list recorded against stay
-    /// alive until the work is done, even if destroyed before the submit.
-    pub fn submit_list(&self, mut list: VulkanCommandList) -> Result<u64> {
-        self.flush_queued_writes()?;
-        let recorded = list.take_error();
-        let uses = list.used_buffers();
-        self.reap_in_flight()?;
-        list.close();
-        let cmd = list.take_cmd();
-        let pool = Arc::clone(&list.pool);
-        let ended = unsafe { self.inner.device.end_command_buffer(cmd) }
-            .map_err(|e| map_vk_err("vkEndCommandBuffer", e));
-        if let Err(error) = ended {
-            pool.release(cmd);
-            return Err(error);
-        }
-        let fence = match self.fence_pool.acquire() {
-            Ok(fence) => fence,
-            Err(error) => {
-                pool.release(cmd);
-                return Err(error);
-            }
-        };
-        let locks = match list.lock_targets() {
-            Ok(locks) => locks,
-            Err(error) => {
-                self.fence_pool.release(fence);
-                pool.release(cmd);
-                return Err(error);
-            }
-        };
-        let pre = locks.fixup;
-        let cmds = [pre.unwrap_or(cmd), cmd];
-        let submit_info = vk::SubmitInfo {
-            command_buffer_count: if pre.is_some() { 2 } else { 1 },
-            p_command_buffers: cmds[usize::from(pre.is_none())..].as_ptr(),
-            ..Default::default()
-        };
-        let submitted = {
-            let _queue = self.inner.queue_lock.lock().unwrap();
-            unsafe {
-                self.inner
-                    .device
-                    .queue_submit(self.inner.queue, &[submit_info], fence)
-            }
-            .map_err(|e| map_vk_err("vkQueueSubmit", e))
-            .map(|()| self.inner.serials.next())
-        };
-        match submitted {
-            Ok(serial) => {
-                locks.commit();
-                self.lifetime.lock().unwrap().mark_used(&uses, serial);
-                self.in_flight.lock().unwrap().push(RawSubmit {
-                    cmd,
-                    pre,
-                    fence,
-                    serial,
-                    pool,
-                });
-                recorded.map_or(Ok(serial), Err)
-            }
-            Err(error) => {
-                locks.abort();
-                self.fence_pool.release(fence);
-                pool.release(cmd);
-                Err(error)
-            }
-        }
-    }
-
-    /// Blocks until the list `submit_list` gave `serial` for, and all before it, are done.
-    pub fn wait_serial(&self, serial: u64) -> Result<()> {
-        // registered under the in-flight lock, so a reap that recycles one of these fences
-        // afterwards parks it until this wait is over
-        let fences: Vec<vk::Fence> = {
-            let pending = self.in_flight.lock().unwrap();
-            self.fence_pool.begin_wait();
-            pending
-                .iter()
-                .filter(|pending| pending.serial <= serial)
-                .map(|pending| pending.fence)
-                .collect()
-        };
-        let waited = if fences.is_empty() {
-            Ok(())
-        } else {
-            unsafe {
-                self.inner
-                    .device
-                    .wait_for_fences(&fences, true, u64::MAX)
-                    .map_err(|e| map_vk_err("vkWaitForFences", e))
-            }
-        };
-        self.fence_pool.end_wait();
-        waited?;
-        self.reap_in_flight()
-    }
-
-    /// Takes back finished lists from [`Self::submit_list`] without blocking.
-    pub(super) fn reap_in_flight(&self) -> Result<()> {
-        let mut pending = self.in_flight.lock().unwrap();
-        let mut index = 0;
-        while index < pending.len() {
-            let status = unsafe { self.inner.device.get_fence_status(pending[index].fence) };
-            match status {
-                Ok(true) => {
-                    let done = pending.swap_remove(index);
-                    self.recycle_raw(done);
-                }
-                Ok(false) => index += 1,
-                Err(vk::Result::ERROR_DEVICE_LOST) => {
-                    let lost = pending.swap_remove(index);
-                    self.abandon_raw(lost);
-                    return Err(GpuError::DeviceLost);
-                }
-                Err(e) => return Err(map_vk_err("vkGetFenceStatus", e)),
-            }
-        }
-        Ok(())
-    }
-
-    /// After the device is idle every list from [`Self::submit_list`] is done.
-    pub(super) fn drain_in_flight(&self, through: u64) {
-        // a list another thread submitted after the wait may still run: it stays for the reap
-        let done: Vec<RawSubmit> = {
-            let mut pending = self.in_flight.lock().unwrap();
-            let (done, later) = mem::take(&mut *pending)
-                .into_iter()
-                .partition(|submit| submit.serial <= through);
-            *pending = later;
-            done
-        };
-        for pending in done {
-            self.recycle_raw(pending);
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn in_flight_count(&self) -> usize {
-        self.in_flight.lock().unwrap().len()
-    }
-
-    /// Blocks until the GPU finishes it. Errors as [`Self::submit_list`].
-    pub fn submit_and_wait(&self, mut list: VulkanCommandList) -> Result<()> {
-        self.flush_queued_writes()?;
-        let recorded = list.take_error();
-        let uses = list.used_buffers();
-        list.close();
-        let cmd = list.take_cmd();
-        let pool = Arc::clone(&list.pool);
-        let ended = unsafe { self.inner.device.end_command_buffer(cmd) }
-            .map_err(|e| map_vk_err("vkEndCommandBuffer", e));
-        if let Err(error) = ended {
-            pool.release(cmd);
-            return Err(error);
-        }
-        let fence = match self.fence_pool.acquire() {
-            Ok(fence) => fence,
-            Err(error) => {
-                pool.release(cmd);
-                return Err(error);
-            }
-        };
-        let locks = match list.lock_targets() {
-            Ok(locks) => locks,
-            Err(error) => {
-                self.fence_pool.release(fence);
-                pool.release(cmd);
-                return Err(error);
-            }
-        };
-        let pre = locks.fixup;
-        let cmds = [pre.unwrap_or(cmd), cmd];
-        let submit_info = vk::SubmitInfo {
-            command_buffer_count: if pre.is_some() { 2 } else { 1 },
-            p_command_buffers: cmds[usize::from(pre.is_none())..].as_ptr(),
-            ..Default::default()
-        };
-        let submitted = {
-            let _queue = self.inner.queue_lock.lock().unwrap();
-            unsafe {
-                self.inner
-                    .device
-                    .queue_submit(self.inner.queue, &[submit_info], fence)
-            }
-            .map_err(|e| map_vk_err("vkQueueSubmit", e))
-            .map(|()| self.inner.serials.next())
-        };
-        match submitted {
-            Ok(serial) => {
-                locks.commit();
-                self.lifetime.lock().unwrap().mark_used(&uses, serial);
-                self.finish_raw(RawSubmit {
-                    cmd,
-                    pre,
-                    fence,
-                    serial,
-                    pool,
-                })?;
-                recorded.map_or(Ok(()), Err)
-            }
-            Err(error) => {
-                locks.abort();
-                self.fence_pool.release(fence);
-                pool.release(cmd);
-                Err(error)
-            }
-        }
-    }
-
-    /// Records a one-shot command buffer with `f` and waits for it to complete.
-    ///
-    /// For staging uploads and layout transitions.
-    pub(crate) fn one_shot_submit<F>(&self, record: F) -> Result<()>
-    where
-        F: FnOnce(&Device, vk::CommandBuffer) -> Result<()>,
-    {
-        let pending = self.submit_raw(record)?;
-        self.finish_raw(pending)
-    }
-
-    /// A command buffer of `pool`, filled by `record` and ended.
-    pub(super) fn record<F>(&self, pool: &CmdListPool, record: F) -> Result<vk::CommandBuffer>
-    where
-        F: FnOnce(&Device, vk::CommandBuffer) -> Result<()>,
-    {
-        let cmd = pool.acquire()?;
-        let recorded = record(&self.inner.device, cmd);
-        let ended = unsafe { self.inner.device.end_command_buffer(cmd) }
-            .map_err(|e| GpuError::Backend(format!("vkEndCommandBuffer: {e}")));
-        match recorded.and(ended) {
-            Ok(()) => Ok(cmd),
-            Err(e) => {
-                pool.release(cmd);
-                Err(e)
-            }
-        }
-    }
-
-    /// Submits a one-shot command buffer without waiting.
-    ///
-    /// Completion never destroys deferred resources, so it is safe while resource
-    /// tables are locked.
-    pub(crate) fn submit_raw<F>(&self, record: F) -> Result<RawSubmit>
-    where
-        F: FnOnce(&Device, vk::CommandBuffer) -> Result<()>,
-    {
-        self.recover_raw_waits()?;
-        let cmd = self.record(&self.cmd_list_pool, record)?;
-        let fence = match self.fence_pool.acquire() {
-            Ok(fence) => fence,
-            Err(e) => {
-                self.cmd_list_pool.release(cmd);
-                return Err(e);
-            }
-        };
-        let submit_info = vk::SubmitInfo {
-            command_buffer_count: 1,
-            p_command_buffers: &cmd,
-            ..Default::default()
-        };
-        let submitted = {
-            let _queue = self.inner.queue_lock.lock().unwrap();
-            unsafe {
-                self.inner
-                    .device
-                    .queue_submit(self.inner.queue, &[submit_info], fence)
-                    .map_err(|e| map_vk_err("vkQueueSubmit", e))
-            }
-            .map(|()| self.inner.serials.next())
-        };
-        match submitted {
-            Ok(serial) => Ok(RawSubmit {
-                cmd,
-                pre: None,
-                fence,
-                serial,
-                pool: Arc::clone(&self.cmd_list_pool),
-            }),
-            Err(e) => {
-                self.fence_pool.release(fence);
-                self.cmd_list_pool.release(cmd);
-                Err(e)
-            }
-        }
-    }
-
-    pub(crate) fn finish_raw(&self, pending: RawSubmit) -> Result<()> {
-        match self.wait_raw(&pending) {
-            Ok(()) => {
-                self.recycle_raw(pending);
-                Ok(())
-            }
-            Err(GpuError::DeviceLost) => {
-                self.abandon_raw(pending);
-                Err(GpuError::DeviceLost)
-            }
-            Err(e) => {
-                self.failed_raw.lock().unwrap().push(pending);
-                Err(e)
-            }
-        }
-    }
-
-    fn wait_raw(&self, pending: &RawSubmit) -> Result<()> {
-        if self.inner.serials.completed() >= pending.serial {
-            return Ok(());
-        }
-        #[cfg(test)]
-        if let Some(error) = FORCED_RAW_WAIT_ERROR.lock().unwrap().take() {
-            return Err(map_vk_err("vkWaitForFences", error));
-        }
-        unsafe {
-            self.inner
-                .device
-                .wait_for_fences(&[pending.fence], true, u64::MAX)
-                .map_err(|e| map_vk_err("vkWaitForFences", e))
-        }
-    }
-
-    fn recycle_raw(&self, pending: RawSubmit) {
-        self.inner.serials.complete(pending.serial);
-        self.fence_pool.release(pending.fence);
-        pending.pool.release(pending.cmd);
-        if let Some(pre) = pending.pre {
-            pending.pool.release(pre);
-        }
-    }
-
-    fn abandon_raw(&self, pending: RawSubmit) {
-        // Device loss stops its work; unlike a transient host error it cannot
-        // recover. Do not keep shared pool owners alive through device teardown.
-        self.inner.lost.store(true, Ordering::Release);
-        self.inner.serials.complete(pending.serial);
-        unsafe { self.inner.device.destroy_fence(pending.fence, None) };
-        pending.pool.release(pending.cmd);
-        if let Some(pre) = pending.pre {
-            pending.pool.release(pre);
-        }
-    }
-
-    /// Does not touch resource tables or deferred frees: callers can hold their
-    /// buffer-table / transfer-slot locks while establishing safe host access.
-    pub(super) fn recover_raw_waits(&self) -> Result<()> {
-        let mut pending = self.failed_raw.lock().unwrap();
-        while let Some(work) = pending.last() {
-            if let Err(error) = self.wait_raw(work) {
-                if matches!(error, GpuError::DeviceLost) {
-                    for work in pending.drain(..) {
-                        self.abandon_raw(work);
-                    }
-                }
-                return Err(error);
-            }
-            self.recycle_raw(pending.pop().expect("last entry exists"));
-        }
         Ok(())
     }
 
@@ -428,7 +38,7 @@ impl VulkanDevice {
             && offset.is_multiple_of(4)
             && data.len().is_multiple_of(4)
         {
-            return self.one_shot_submit(|dev, cmd| {
+            return self.queues.run(|dev, cmd| {
                 let (users, access) = barrier::buffer_users(graphics);
                 let range = barrier::buffer(
                     dst,
@@ -454,60 +64,51 @@ impl VulkanDevice {
             });
         }
         let mut slots = self.transfer_slots.lock().unwrap();
-        self.recover_raw_waits()?;
         let slots = transfer_slots(self, &mut slots, false, data.len() as u64)?;
-        let mut in_flight: [Option<RawSubmit>; 2] = [None, None];
-        let result = (|| {
-            for (i, chunk) in data.chunks(STAGING_CHUNK as usize).enumerate() {
-                let slot = &slots[i % 2];
-                if let Some(pending) = in_flight[i % 2].take() {
-                    self.finish_raw(pending)?;
-                }
-                unsafe { copy_nonoverlapping(chunk.as_ptr(), slot.mapped, chunk.len()) };
-                let dst_offset = offset + (i as u64) * STAGING_CHUNK;
-                let len = chunk.len() as u64;
-                in_flight[i % 2] = Some(self.submit_raw(|dev, cmd| {
-                    let (users, access) = barrier::buffer_users(graphics);
-                    let range = barrier::buffer(
+        for (i, chunk) in data.chunks(STAGING_CHUNK as usize).enumerate() {
+            let slot = &mut slots[i % 2];
+            self.queues.wait(slot.last, Duration::MAX)?;
+            unsafe { copy_nonoverlapping(chunk.as_ptr(), slot.mapped, chunk.len()) };
+            let dst_offset = offset + (i as u64) * STAGING_CHUNK;
+            let len = chunk.len() as u64;
+            slot.last = self.queues.send(|dev, cmd| {
+                let (users, access) = barrier::buffer_users(graphics);
+                let range = barrier::buffer(
+                    dst,
+                    dst_offset,
+                    len,
+                    vk::AccessFlags::TRANSFER_WRITE,
+                    access,
+                );
+                barrier::before_write(dev, cmd, dst, dst_offset, len);
+                unsafe {
+                    dev.cmd_copy_buffer(
+                        cmd,
+                        slot.buffer,
                         dst,
-                        dst_offset,
-                        len,
-                        vk::AccessFlags::TRANSFER_WRITE,
-                        access,
+                        &[vk::BufferCopy {
+                            src_offset: 0,
+                            dst_offset,
+                            size: len,
+                        }],
                     );
-                    barrier::before_write(dev, cmd, dst, dst_offset, len);
-                    unsafe {
-                        dev.cmd_copy_buffer(
-                            cmd,
-                            slot.buffer,
-                            dst,
-                            &[vk::BufferCopy {
-                                src_offset: 0,
-                                dst_offset,
-                                size: len,
-                            }],
-                        );
-                        barrier::submit(
-                            dev,
-                            cmd,
-                            vk::PipelineStageFlags::TRANSFER,
-                            users,
-                            &[],
-                            &[range],
-                            &[],
-                        );
-                    }
-                    Ok(())
-                })?);
-            }
-            Ok(())
-        })();
-        let drained = in_flight
-            .into_iter()
-            .flatten()
-            .map(|pending| self.finish_raw(pending))
-            .fold(Ok(()), Result::and);
-        result.and(drained)
+                    barrier::submit(
+                        dev,
+                        cmd,
+                        vk::PipelineStageFlags::TRANSFER,
+                        users,
+                        &[],
+                        &[range],
+                        &[],
+                    );
+                }
+                Ok(())
+            })?;
+        }
+        for slot in slots {
+            self.queues.wait(slot.last, Duration::MAX)?;
+        }
+        Ok(())
     }
 
     pub(super) fn staged_read(&self, src: vk::Buffer, offset: u64, out: &mut [u8]) -> Result<()> {
@@ -515,15 +116,13 @@ impl VulkanDevice {
             return Ok(());
         }
         let mut slots = self.transfer_slots.lock().unwrap();
-        self.recover_raw_waits()?;
         let slots = transfer_slots(self, &mut slots, true, out.len() as u64)?;
         let total = out.len() as u64;
         let chunks = total.div_ceil(STAGING_CHUNK) as usize;
-        let enqueue = |i: usize| -> Result<RawSubmit> {
-            let slot = &slots[i % 2];
+        let enqueue = |slot: &mut HostSlot, i: usize| -> Result<()> {
             let src_offset = offset + i as u64 * STAGING_CHUNK;
             let len = STAGING_CHUNK.min(total - i as u64 * STAGING_CHUNK);
-            self.submit_raw(|dev, cmd| {
+            slot.last = self.queues.send(|dev, cmd| {
                 // Earlier writers of the source range are unknown here, so the source stage stays broad.
                 let range = barrier::buffer(
                     src,
@@ -567,29 +166,19 @@ impl VulkanDevice {
                     );
                 }
                 Ok(())
-            })
-        };
-        let mut in_flight: [Option<RawSubmit>; 2] = [None, None];
-        let result = (|| {
-            in_flight[0] = Some(enqueue(0)?);
-            for (i, chunk) in out.chunks_mut(STAGING_CHUNK as usize).enumerate() {
-                if i + 1 < chunks {
-                    in_flight[(i + 1) % 2] = Some(enqueue(i + 1)?);
-                }
-                if let Some(pending) = in_flight[i % 2].take() {
-                    self.finish_raw(pending)?;
-                }
-                let slot = &slots[i % 2];
-                unsafe { copy_nonoverlapping(slot.mapped, chunk.as_mut_ptr(), chunk.len()) };
-            }
+            })?;
             Ok(())
-        })();
-        let drained = in_flight
-            .into_iter()
-            .flatten()
-            .map(|pending| self.finish_raw(pending))
-            .fold(Ok(()), Result::and);
-        result.and(drained)
+        };
+        enqueue(&mut slots[0], 0)?;
+        for (i, chunk) in out.chunks_mut(STAGING_CHUNK as usize).enumerate() {
+            if i + 1 < chunks {
+                enqueue(&mut slots[(i + 1) % 2], i + 1)?;
+            }
+            let slot = &slots[i % 2];
+            self.queues.wait(slot.last, Duration::MAX)?;
+            unsafe { copy_nonoverlapping(slot.mapped, chunk.as_mut_ptr(), chunk.len()) };
+        }
+        Ok(())
     }
 
     /// Memory types for a buffer of `size` bytes, best first.
@@ -649,10 +238,10 @@ impl VulkanDevice {
 
     /// Pooled [`VulkanCommandList`], already recording.
     pub(crate) fn create_command_list_impl(&self) -> Result<VulkanCommandList> {
-        let cmd = self.cmd_list_pool.acquire()?;
+        let cmd = self.queues.pool(Lane::Main).acquire()?;
         Ok(VulkanCommandList::new(
             Arc::clone(&self.inner),
-            Arc::clone(&self.cmd_list_pool),
+            Arc::clone(&self.queues),
             cmd,
             Arc::clone(&self.pipelines),
             Arc::clone(&self.render_targets),
@@ -660,7 +249,6 @@ impl VulkanDevice {
             Arc::clone(&self.buffers),
             Arc::clone(&self.query_pools),
             self.bindless.set,
-            Arc::clone(&self.lifetime),
             Arc::clone(&self.bindless.level_slots),
         ))
     }
@@ -739,15 +327,6 @@ pub(crate) fn push_constants(
     Ok((pc, pc_len))
 }
 
-pub(crate) struct RawSubmit {
-    cmd: vk::CommandBuffer,
-    /// Layout fix-up buffer submitted ahead of `cmd`.
-    pre: Option<vk::CommandBuffer>,
-    fence: vk::Fence,
-    serial: u64,
-    pool: Arc<CmdListPool>,
-}
-
 /// Largest write sent inline with vkCmdUpdateBuffer (the Vulkan limit).
 const INLINE_UPDATE_MAX: u64 = 65536;
 
@@ -758,6 +337,8 @@ pub(crate) struct HostSlot {
     buffer: vk::Buffer,
     memory: vk::DeviceMemory,
     mapped: *mut u8,
+    /// The last copy from or to it. The host waits for that before it touches the memory.
+    last: Point,
 }
 
 /// Staging for buffers the host cannot map: two write-combined upload slots, two host-cached
@@ -782,22 +363,40 @@ impl TransferSlots {
 }
 
 impl VulkanDevice {
-    /// Releases idle synchronous buffer staging without waiting for an active
-    /// transfer or for a failed fence wait. Returns buffer capacities in bytes.
+    /// Submits without waiting. Errors as [`GraphicsDevice::submit_list`].
+    pub(super) fn submit_list_impl(
+        &self,
+        mut list: VulkanCommandList,
+        waits: &[Point],
+    ) -> Result<Point> {
+        self.flush_queued_writes()?;
+        let recorded = list.take_error();
+        self.reap()?;
+        let point = list.submit(waits, None)?;
+        recorded.map_or(Ok(point), Err)
+    }
+
+    /// Submits `list` and waits for it.
+    #[cfg(test)]
+    pub(crate) fn run_list(&self, list: VulkanCommandList) -> Result<()> {
+        let point = self.submit_list_impl(list, &[])?;
+        self.wait_point(point, Duration::MAX)
+    }
+
+    /// Releases idle synchronous buffer staging without waiting for an active transfer. Returns
+    /// buffer capacities in bytes.
     pub(crate) fn trim_buffer_staging(&self) -> u64 {
         let Ok(mut slots) = self.transfer_slots.try_lock() else {
             return 0;
         };
-        let Ok(pending) = self.failed_raw.try_lock() else {
+        let done = self.queues.done();
+        let idle = |slots: &mut TransferSlots| {
+            let mut all = slots.upload.iter().chain(&slots.readback);
+            all.all(|slot| Stamp::of(slot.last).reached_by(done))
+        };
+        let Some(slots) = slots.take_if(idle) else {
             return 0;
         };
-        if pending
-            .iter()
-            .any(|work| work.serial > self.inner.serials.completed())
-        {
-            return 0;
-        }
-        let Some(slots) = slots.take() else { return 0 };
         let bytes = (slots.upload.len() + slots.readback.len()) as u64 * STAGING_CHUNK;
         slots.destroy(&self.inner.device);
         bytes
@@ -809,7 +408,7 @@ fn transfer_slots<'a>(
     slots: &'a mut Option<TransferSlots>,
     readback: bool,
     bytes: u64,
-) -> Result<&'a [HostSlot]> {
+) -> Result<&'a mut [HostSlot]> {
     let slots = slots.get_or_insert_with(TransferSlots::default);
     let direction = if readback {
         &mut slots.readback
@@ -821,6 +420,10 @@ fn transfer_slots<'a>(
         // Keep successfully created slots if a later allocation fails. No GPU work
         // has been submitted yet, and the next transfer can reuse them.
         direction.push(HostSlot::new(device, readback)?);
+    }
+    // left open only by a transfer that failed half way
+    for slot in &*direction {
+        device.queues.wait(slot.last, Duration::MAX)?;
     }
     Ok(direction)
 }
@@ -880,6 +483,7 @@ impl HostSlot {
                 buffer,
                 memory,
                 mapped: mapped as *mut u8,
+                last: Point::DONE,
             }),
             Err(e) => {
                 unsafe {
@@ -905,36 +509,6 @@ mod transfer_slot_tests {
     use super::*;
     use crate::instance::VulkanInstance;
     use zengpu_hal::{AdapterRequest, BufferDesc, DeviceRequest, GpuInstance};
-
-    #[test]
-    fn a_lost_device_does_not_retain_raw_pool_owners() {
-        let _guard = crate::test_gpu_lock();
-        let Ok(instance) = VulkanInstance::new() else {
-            return;
-        };
-        let Some(adapter) = instance.request_adapter(AdapterRequest::default()) else {
-            return;
-        };
-        let device = adapter.open(DeviceRequest::default()).expect("device");
-        let native = device
-            .as_any()
-            .downcast_ref::<VulkanDevice>()
-            .expect("Vulkan");
-        let work = native.submit_raw(|_, _| Ok(())).expect("submit");
-        // Make the injected loss safe on real hardware without publishing the
-        // completed serial: the error branch must still dispose of this work.
-        unsafe {
-            native
-                .inner
-                .device
-                .wait_for_fences(&[work.fence], true, u64::MAX)
-                .expect("GPU idle");
-        }
-        *FORCED_RAW_WAIT_ERROR.lock().unwrap() = Some(vk::Result::ERROR_DEVICE_LOST);
-        assert!(matches!(native.finish_raw(work), Err(GpuError::DeviceLost)));
-        assert!(native.failed_raw.lock().unwrap().is_empty());
-        assert!(native.is_lost());
-    }
 
     #[test]
     fn buffer_transfer_slots_grow_only_for_the_direction_and_chunks_used() {
@@ -987,21 +561,18 @@ mod transfer_slot_tests {
             .staged_read(raw, 0, &mut back)
             .expect("small readback");
         assert_eq!(back, data[..65540]);
-        // A transient wait error must retain the live fence/command buffer and
-        // prevent both slot reuse and mapped public buffer access until recovery.
-        *FORCED_RAW_WAIT_ERROR.lock().unwrap() = Some(vk::Result::ERROR_OUT_OF_HOST_MEMORY);
-        assert!(native.staged_write(raw, 0, &data[..65540]).is_err());
-        assert_eq!(native.failed_raw.lock().unwrap().len(), 1);
-        assert_eq!(
-            native.trim_buffer_staging(),
-            0,
-            "failed waits still own staging"
-        );
-        *FORCED_RAW_WAIT_ERROR.lock().unwrap() = Some(vk::Result::ERROR_OUT_OF_HOST_MEMORY);
-        assert!(device.write_buffer(buffer, 0, &[42; 4]).is_err());
-        assert_eq!(native.failed_raw.lock().unwrap().len(), 1);
-        native.recover_raw_waits().expect("retry the fence wait");
-        assert!(native.failed_raw.lock().unwrap().is_empty());
+        // a slot the GPU may still copy from stays
+        let open = native.queues.pretend_work();
+        native
+            .transfer_slots
+            .lock()
+            .unwrap()
+            .as_mut()
+            .expect("slots")
+            .upload[0]
+            .last = open;
+        assert_eq!(native.trim_buffer_staging(), 0);
+        native.queues.pretend_done(open);
         {
             let slots = native.transfer_slots.lock().unwrap();
             let slots = slots.as_ref().expect("readback staging");

@@ -14,17 +14,18 @@ use std::{
 use ash::{khr, vk};
 use zengpu_hal::{
     Bindings, BufferHandle, BufferUsage, CheckedBindings, ColorAttachment, DepthAttachment,
-    Features, GpuError, IndexFormat, LoadOp, PipelineHandle, QueryPoolHandle, RenderCommands,
-    RenderPassDesc, Result, Scalar, SlotMap, TargetHandle, TextureHandle, TextureUsage, UsageError,
-    Viewport, ViewportScissor, marker,
+    Features, GpuError, IndexFormat, LoadOp, PipelineHandle, Point, QueryPoolHandle,
+    RenderCommands, RenderPassDesc, Result, Scalar, SlotMap, TargetHandle, TextureHandle,
+    TextureUsage, UsageError, Viewport, ViewportScissor, marker,
 };
 
 use crate::device::{
-    LevelSlots, ListRef, VulkanBuffer, VulkanDeviceInner, VulkanLifetimeState, VulkanPipeline,
-    VulkanQueryPool, VulkanRenderTarget, VulkanTexture, hal_texture_usage, kernel_buffers,
-    kernel_textures, push_constants, stale,
+    Handoff, Lane, LevelSlots, ListRef, Queues, VulkanBuffer, VulkanDeviceInner,
+    VulkanLifetimeState, VulkanPipeline, VulkanQueryPool, VulkanRenderTarget, VulkanTexture,
+    hal_texture_usage, kernel_buffers, kernel_textures, push_constants, stale,
 };
 use crate::order::{self, Key, Order, Scope, Use};
+use crate::swapchain::map_vk_err;
 
 pub(crate) const COLOR_SUBRESOURCE: vk::ImageSubresourceRange = vk::ImageSubresourceRange {
     aspect_mask: vk::ImageAspectFlags::COLOR,
@@ -53,13 +54,13 @@ pub(crate) struct CmdListPool {
 }
 
 impl CmdListPool {
-    pub(crate) fn new(inner: Arc<VulkanDeviceInner>, family: u32) -> Result<Self> {
-        Ok(Self {
+    pub(crate) fn new(inner: Arc<VulkanDeviceInner>, family: u32) -> Self {
+        Self {
             inner,
             family,
             free: Mutex::new(Vec::new()),
             pools: Mutex::new(Vec::new()),
-        })
+        }
     }
 
     pub(crate) fn acquire(&self) -> Result<vk::CommandBuffer> {
@@ -119,8 +120,7 @@ impl CmdListPool {
         Ok(cmd)
     }
 
-    /// The caller must wait until the GPU is done with `cmd` (for example, its frame-in-flight
-    /// fence is signaled).
+    /// The GPU must be done with `cmd`.
     pub(crate) fn release(&self, cmd: vk::CommandBuffer) {
         self.free.lock().unwrap().push(cmd);
     }
@@ -145,12 +145,12 @@ impl Drop for VulkanCommandList {
     fn drop(&mut self) {
         // never submitted, so the GPU never saw it; acquire resets it
         if !self.taken {
-            self.pool.release(self.cmd);
+            self.queues.pool(Lane::Main).release(self.cmd);
         }
         // after a submit has numbered the list, so held resources outlive its work
         if !self.refs.is_empty() {
-            let mut lifetime = self.lifetime.lock().unwrap();
-            lifetime.release(self.refs.drain(), self.inner.serials.submitted());
+            let mut lifetime = self.queues.lifetime.lock().unwrap();
+            lifetime.release(self.refs.drain(), self.queues.submitted());
         }
     }
 }
@@ -221,17 +221,17 @@ type RenderTargets = SlotMap<marker::RenderTarget, VulkanRenderTarget>;
 
 /// Target tables locked from fix-up to queue submit, so shared layouts publish in queue order.
 /// Lock order: textures, then render targets, then the queue.
-pub(crate) struct TargetLocks<'a> {
+struct TargetLocks<'a> {
     list: &'a VulkanCommandList,
     held: Option<(MutexGuard<'a, Textures>, MutexGuard<'a, RenderTargets>)>,
     /// Ended buffer that moves images from their actual layout to the one the list assumed.
     /// Submit it ahead of the list's own.
-    pub(crate) fixup: Option<vk::CommandBuffer>,
+    fixup: Option<vk::CommandBuffer>,
 }
 
 impl TargetLocks<'_> {
     /// The submit happened: the list's layouts and texels are now the shared state.
-    pub(crate) fn commit(mut self) {
+    fn commit(mut self) {
         let Some((mut textures, mut targets)) = self.held.take() else {
             return;
         };
@@ -244,13 +244,6 @@ impl TargetLocks<'_> {
             {
                 tex.mark_ready(0, 0);
             }
-        }
-    }
-
-    /// The submit failed: nothing publishes, the fix-up goes back.
-    pub(crate) fn abort(self) {
-        if let Some(fixup) = self.fixup {
-            self.list.pool.release(fixup);
         }
     }
 }
@@ -266,7 +259,7 @@ const MAX_VERTEX_BUFFERS: usize = 16;
 /// Shares the device's slotmaps (`Arc<Mutex<...>>`) to resolve handles.
 pub struct VulkanCommandList {
     pub(crate) inner: Arc<VulkanDeviceInner>,
-    pub(crate) pool: Arc<CmdListPool>,
+    queues: Arc<Queues>,
     pub(crate) cmd: vk::CommandBuffer,
     /// A submit took `cmd`; Drop returns it to the pool otherwise.
     taken: bool,
@@ -302,7 +295,6 @@ pub struct VulkanCommandList {
     checked_textures: HashSet<TextureHandle>,
     /// Buffer slots recorded commands read or write, marked busy at submit.
     used: HashSet<u32>,
-    lifetime: Arc<Mutex<VulkanLifetimeState>>,
     order: Order,
     /// A pipeline of the open pass writes buffers.
     pass_writes: bool,
@@ -349,7 +341,7 @@ impl VulkanCommandList {
                 buffers,
             }) => {
                 hold(
-                    &self.lifetime,
+                    &self.queues.lifetime,
                     &mut self.refs,
                     ListRef::Pipeline(pipeline.index()),
                 );
@@ -411,7 +403,7 @@ impl VulkanCommandList {
     }
 
     /// Hands the writes of this list on to later work. Call before the command buffer ends.
-    pub(crate) fn close(&mut self) {
+    fn close(&mut self) {
         if self.in_pass {
             return;
         }
@@ -434,7 +426,7 @@ impl VulkanCommandList {
             .ok_or_else(|| stale(handle, &buffers));
         if found.is_ok() {
             hold(
-                &self.lifetime,
+                &self.queues.lifetime,
                 &mut self.refs,
                 ListRef::Buffer(handle.index()),
             );
@@ -450,7 +442,7 @@ impl VulkanCommandList {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         inner: Arc<VulkanDeviceInner>,
-        pool: Arc<CmdListPool>,
+        queues: Arc<Queues>,
         cmd: vk::CommandBuffer,
         pipelines: Arc<Mutex<SlotMap<marker::Pipeline, VulkanPipeline>>>,
         render_targets: Arc<Mutex<SlotMap<marker::RenderTarget, VulkanRenderTarget>>>,
@@ -458,12 +450,11 @@ impl VulkanCommandList {
         buffers: Arc<Mutex<SlotMap<marker::Buffer, VulkanBuffer>>>,
         query_pools: Arc<Mutex<SlotMap<marker::QueryPool, VulkanQueryPool>>>,
         bindless_set: vk::DescriptorSet,
-        lifetime: Arc<Mutex<VulkanLifetimeState>>,
         level_slots: Arc<Mutex<LevelSlots>>,
     ) -> Self {
         Self {
             inner,
-            pool,
+            queues,
             cmd,
             taken: false,
             pipelines,
@@ -485,7 +476,6 @@ impl VulkanCommandList {
             checked_buffers: HashSet::new(),
             checked_textures: HashSet::new(),
             used: HashSet::new(),
-            lifetime,
             order: Order::new(true),
             pass_writes: false,
             level_slots,
@@ -497,15 +487,23 @@ impl VulkanCommandList {
     fn use_bindings(&mut self, bindings: &Bindings<'_>) {
         self.used.extend(bindings.buffers);
         for &index in bindings.buffers {
-            hold(&self.lifetime, &mut self.refs, ListRef::Buffer(index));
+            hold(
+                &self.queues.lifetime,
+                &mut self.refs,
+                ListRef::Buffer(index),
+            );
         }
         for &index in bindings.textures.iter().chain(bindings.images) {
-            hold(&self.lifetime, &mut self.refs, ListRef::Texture(index));
+            hold(
+                &self.queues.lifetime,
+                &mut self.refs,
+                ListRef::Texture(index),
+            );
         }
     }
 
     /// Buffer slots this list's recorded commands use.
-    pub(crate) fn used_buffers(&self) -> Vec<u32> {
+    fn used_buffers(&self) -> Vec<u32> {
         self.used.iter().copied().collect()
     }
 
@@ -637,15 +635,31 @@ impl VulkanCommandList {
         Ok(())
     }
 
-    /// The raw command buffer, for `surface` to end and submit.
-    pub(crate) fn raw(&self) -> vk::CommandBuffer {
-        self.cmd
-    }
-
-    /// Hands the buffer to a submit, which then owns returning it to the pool.
-    pub(crate) fn take_cmd(&mut self) -> vk::CommandBuffer {
+    /// Ends the list and puts it on the main queue after `waits`. A frame's list also moves its
+    /// target to where the screen reads it. The caller takes the error first.
+    pub(crate) fn submit(
+        mut self,
+        waits: &[Point],
+        frame: Option<(TargetHandle, Handoff)>,
+    ) -> Result<Point> {
+        self.close();
+        if let Some((target, _)) = frame {
+            self.transition_to_present(target);
+        }
+        unsafe { self.inner.device.end_command_buffer(self.cmd) }
+            .map_err(|e| map_vk_err("vkEndCommandBuffer", e))?;
+        // from here the submit owns `cmd`, unless the targets fail before it
         self.taken = true;
-        self.cmd
+        let locks = self.lock_targets().inspect_err(|_| {
+            self.queues.pool(Lane::Main).release(self.cmd);
+        })?;
+        let handoff = frame.map(|(_, handoff)| handoff);
+        let both = [locks.fixup.unwrap_or_default(), self.cmd];
+        let cmds = &both[usize::from(locks.fixup.is_none())..];
+        let point = self.queues.submit(Lane::Main, cmds, waits, handoff)?;
+        locks.commit();
+        self.queues.mark_used(&self.used_buffers(), point);
+        Ok(point)
     }
 
     /// Index of `target`'s entry, made on first use from the layout shared state shows now.
@@ -674,7 +688,7 @@ impl VulkanCommandList {
 
     /// Locks the tables and records what the shared layouts need before this list runs. Call after
     /// `take_cmd`, hold across the queue submit, then `commit` or `abort`.
-    pub(crate) fn lock_targets(&self) -> Result<TargetLocks<'_>> {
+    fn lock_targets(&self) -> Result<TargetLocks<'_>> {
         if self.tracked.is_empty() {
             return Ok(TargetLocks {
                 list: self,
@@ -707,7 +721,7 @@ impl VulkanCommandList {
             }
             let cmd = match fixup {
                 Some(cmd) => cmd,
-                None => match self.pool.acquire() {
+                None => match self.queues.pool(Lane::Main).acquire() {
                     Ok(cmd) => *fixup.insert(cmd),
                     Err(e) => {
                         recorded = Err(e);
@@ -757,7 +771,7 @@ impl VulkanCommandList {
         }
         if let Err(e) = recorded {
             if let Some(cmd) = fixup {
-                self.pool.release(cmd);
+                self.queues.pool(Lane::Main).release(cmd);
             }
             return Err(e);
         }
@@ -770,7 +784,7 @@ impl VulkanCommandList {
 
     /// Moves a swapchain target to `PRESENT_SRC_KHR`. Dynamic rendering makes no automatic
     /// transitions: do this before ending the list for a present.
-    pub(crate) fn transition_to_present(&mut self, target: TargetHandle) {
+    fn transition_to_present(&mut self, target: TargetHandle) {
         let render_targets = Arc::clone(&self.render_targets);
         let targets = render_targets.lock().unwrap();
         let Some(rt) = targets.get(target) else {
@@ -1115,7 +1129,7 @@ impl RenderCommands for VulkanCommandList {
             return;
         };
         hold(
-            &self.lifetime,
+            &self.queues.lifetime,
             &mut self.refs,
             ListRef::QueryPool(pool.index()),
         );
@@ -1147,7 +1161,7 @@ impl RenderCommands for VulkanCommandList {
             return;
         };
         hold(
-            &self.lifetime,
+            &self.queues.lifetime,
             &mut self.refs,
             ListRef::QueryPool(pool.index()),
         );
@@ -1270,7 +1284,7 @@ impl RenderCommands for VulkanCommandList {
             for texture in backing {
                 if textures.get(texture).is_some() {
                     hold(
-                        &self.lifetime,
+                        &self.queues.lifetime,
                         &mut self.refs,
                         ListRef::Texture(texture.index()),
                     );
@@ -1325,7 +1339,7 @@ impl RenderCommands for VulkanCommandList {
             }) => {
                 self.pass_writes |= *writes;
                 hold(
-                    &self.lifetime,
+                    &self.queues.lifetime,
                     &mut self.refs,
                     ListRef::Pipeline(pipeline.index()),
                 );
@@ -1720,7 +1734,7 @@ impl RenderCommands for VulkanCommandList {
             }
             Some(b) => {
                 hold(
-                    &self.lifetime,
+                    &self.queues.lifetime,
                     &mut self.refs,
                     ListRef::Buffer(args.index()),
                 );
