@@ -31,11 +31,10 @@ impl From<f32> for F16 {
         } else if exponent >= 113 {
             // the bias goes from 127 to 15, and a carry past the largest value is infinity
             round_shift(magnitude - (112 << 23), 13)
-        } else if exponent >= 102 {
-            // subnormal, in units of 2^-24
-            round_shift((magnitude & 0x7f_ffff) | 0x80_0000, 126 - exponent)
         } else {
-            0
+            // subnormal, in units of 2^-24, the step of floats at 0.5. Shifts here come out wrong
+            // for some negative values with optimizations, rustc 1.99 to 1.101
+            (f32::from_bits(magnitude) + 0.5).to_bits() - 0x3f00_0000
         };
         Self(((bits >> 16) & 0x8000 | half) as u16)
     }
