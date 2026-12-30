@@ -1168,9 +1168,35 @@ fn plan_key(plan: &[Launch]) -> Vec<u64> {
     key
 }
 
+/// The launches before each launch, as bit sets.
+#[derive(Default)]
+struct Ancestors(Vec<Vec<u64>>);
+
+impl Ancestors {
+    /// Adds a launch waiting for `deps` (sorted), dropping those another of them waits for.
+    fn add(&mut self, deps: &mut Vec<usize>) {
+        let mut before = vec![0u64; self.0.len().div_ceil(64)];
+        // latest first: only a later launch can have an earlier one before it
+        for i in (0..deps.len()).rev() {
+            let dep = deps[i];
+            let (word, bit) = (dep / 64, 1 << (dep % 64));
+            if before[word] & bit != 0 {
+                deps.remove(i);
+                continue;
+            }
+            before[word] |= bit;
+            for (mine, theirs) in before.iter_mut().zip(&self.0[dep]) {
+                *mine |= theirs;
+            }
+        }
+        self.0.push(before);
+    }
+}
+
 /// For each launch of `plan`, the earlier launches it must wait for: last writer of each buffer it
 /// touches (RAW, WAW), and readers since that writer (WAR). A timestamp is a full barrier: it
-/// waits for everything before it and everything after it waits for it. Sorted, unique.
+/// waits for everything before it and everything after it waits for it. Sorted, and without those
+/// another one already waits for: each edge can cost the device a sync.
 fn launch_deps(plan: &[Launch]) -> Vec<Vec<usize>> {
     #[derive(Default)]
     struct Resource {
@@ -1182,11 +1208,13 @@ fn launch_deps(plan: &[Launch]) -> Vec<Vec<usize>> {
     let mut all_deps = Vec::with_capacity(plan.len());
     let mut barrier: Option<usize> = None;
     let mut since_barrier: Vec<usize> = Vec::new();
+    let mut ancestors = Ancestors::default();
     for (i, launch) in plan.iter().enumerate() {
         if matches!(launch, Launch::Timestamp { .. }) {
             let mut deps = take(&mut since_barrier);
             deps.extend(barrier);
             deps.sort_unstable();
+            ancestors.add(&mut deps);
             all_deps.push(deps);
             barrier = Some(i);
             continue;
@@ -1204,6 +1232,7 @@ fn launch_deps(plan: &[Launch]) -> Vec<Vec<usize>> {
         }
         deps.sort_unstable();
         deps.dedup();
+        ancestors.add(&mut deps);
         all_deps.push(deps);
         for &(base, written) in &accesses {
             let res = resources.entry(base).or_default();
@@ -1218,9 +1247,6 @@ fn launch_deps(plan: &[Launch]) -> Vec<Vec<usize>> {
     all_deps
 }
 
-/// Pointer params of kernel `entry` in CUDA C++ `src`: whether each may be written (read-only only
-/// if `const` precedes `*`). None if unreliable: no such kernel, or templates, macros, arrays or
-/// function pointers in the list.
 /// Marker zslc writes in a kernel that takes its shared arrays from dynamic shared memory,
 /// followed by the entry name and the bytes.
 const DYNAMIC_SHARED_MARKER: &str = "zsl dynamic shared:";
@@ -1240,6 +1266,9 @@ fn dynamic_shared(src: &str, entry: &str) -> u32 {
         .unwrap_or(0)
 }
 
+/// Pointer params of kernel `entry` in CUDA C++ `src`: whether each may be written (read-only only
+/// if `const` precedes `*`). None if unreliable: no such kernel, or templates, macros, arrays or
+/// function pointers in the list.
 fn kernel_pointer_writes(src: &str, entry: &str) -> Option<Vec<bool>> {
     const GLOBAL: &str = "__global__";
     let mut from = 0;
@@ -5256,7 +5285,7 @@ void trig(
                 vec![],
                 vec![0],
                 vec![0],
-                vec![0, 1, 2],
+                vec![1, 2],
                 vec![],
                 vec![3, 4],
                 vec![],
